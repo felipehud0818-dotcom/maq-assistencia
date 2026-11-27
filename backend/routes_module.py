@@ -388,6 +388,24 @@ async def _sync_routes_coords(db, routes: list) -> list:
     return routes
 
 
+async def _sync_orders_coords(db, orders: list, with_complement: bool = False) -> list:
+    """Coordenadas (e, se pedido, complemento atual) das OSs de um roteiro em uma consulta."""
+    nums = list({str(o.get("os_number")) for o in orders if o.get("os_number")})
+    if not nums:
+        return orders
+    proj = {**_OS_GEO_PROJECTION, "complement": 1} if with_complement else _OS_GEO_PROJECTION
+    sos = await db.service_orders.find({"os_number": {"$in": nums}}, proj).to_list(len(nums))
+    by_num = {str(so.get("os_number")): so for so in sos}
+    for order in orders:
+        so = by_num.get(str(order.get("os_number")))
+        coords = _validated_coords(so) if so else None
+        order["lat"], order["lng"] = coords if coords else (None, None)
+        order["geo_status"] = "approved" if coords else ((so or {}).get("geolocation") or {}).get("status", "pending")
+        if with_complement and so is not None:
+            order["complement"] = so.get("complement") or ""
+    return orders
+
+
 # ─── Cache de geocode ──────────────────────────────────────────────────
 async def _get_cached_geocode(db, addr_hash: str):
     """Busca no cache pela chave completa do endereço (inclui CEP, bairro, cidade, UF)."""
@@ -463,6 +481,67 @@ async def _own_route(db, route_id: str, payload: dict) -> dict:
     if not _is_own(route.get("technician"), payload):
         raise HTTPException(status_code=403, detail="Acesso restrito a roteiros do próprio técnico")
     return route
+
+_search_cache = {"ts": 0.0, "routes": [], "os": {}}
+_SEARCH_OS_FIELDS = {"_id": 0, "os_number": 1, "customer_name": 1, "address": 1, "number": 1, "complement": 1,
+                     "neighborhood": 1, "city": 1, "cep": 1, "phone1": 1, "phone2": 1, "brand": 1, "model": 1,
+                     "product": 1, "serial_number": 1, "reported_defect": 1, "status": 1, "technician": 1,
+                     "service_type": 1, "source": 1, "email": 1}
+
+
+def _fold(s) -> str:
+    return "".join(c for c in unicodedata.normalize("NFD", str(s or "").lower()) if unicodedata.category(c) != "Mn")
+
+
+@router.get("/search-os")
+async def search_os_in_routes(q: str, payload: dict = Depends(verify_token)):
+    """Onde uma OS est\u00e1: em quais roteiros, sequ\u00eancia, t\u00e9cnico, se j\u00e1 foi atendida e quando. Busca em qualquer campo."""
+    q = (q or "").strip()
+    if len(q) < 2:
+        return []
+    db = get_db()
+    # Anti-egress: roteiros e fichas leves das OSs roteirizadas ficam 2 min em mem\u00f3ria.
+    if time.time() - _search_cache["ts"] > 120:
+        routes = await db.routes.find({}, {"_id": 0}).sort("date", -1).to_list(5000)
+        nums = list({str(o.get("os_number")) for r in routes for o in (r.get("orders") or []) if o.get("os_number")})
+        osmap = {}
+        for i in range(0, len(nums), 200):
+            for so in await db.service_orders.find({"os_number": {"$in": nums[i:i + 200]}}, _SEARCH_OS_FIELDS).to_list(200):
+                osmap[str(so.get("os_number"))] = so
+        _search_cache.update(ts=time.time(), routes=routes, os=osmap)
+    routes = [r for r in _search_cache["routes"] if _is_own(r.get("technician"), payload)] \
+        if (payload or {}).get("role") == "technician" else _search_cache["routes"]
+    terms = [t for t in _fold(q).split() if t]
+    found = {}
+    for r in routes:
+        for o in r.get("orders") or []:
+            num = str(o.get("os_number") or "")
+            so = _search_cache["os"].get(num) or {}
+            blob = _fold(" ".join(str(v) for v in list(o.values()) + list(so.values()) if v and not isinstance(v, (dict, list))))
+            if not all(t in blob for t in terms):
+                continue
+            done = o.get("stop_status") == "completed" or bool((o.get("conclusion") or "").strip())
+            item = found.setdefault(num, {
+                "os_number": num, "customer_name": so.get("customer_name") or o.get("customer_name") or "",
+                "address": " ".join(x for x in [so.get("address") or o.get("address"), so.get("number") or o.get("number")] if x),
+                "complement": so.get("complement") or "", "neighborhood": so.get("neighborhood") or o.get("neighborhood") or "",
+                "city": so.get("city") or o.get("city") or "", "os_status": so.get("status") or "",
+                "product": " ".join(x for x in [so.get("product"), so.get("brand")] if x), "appearances": []})
+            item["appearances"].append({
+                "route_id": r.get("id"), "route_name": r.get("name") or "", "date": str(r.get("date") or "")[:10],
+                "technician": r.get("technician") or "", "route_status": r.get("status") or "", "sequence": o.get("sequence"),
+                "stop_status": o.get("stop_status") or "pendente", "conclusion": o.get("conclusion") or "",
+                "attended": done, "attended_at": o.get("stop_status_at") if done else None})
+    out = []
+    for it in found.values():
+        it["appearances"].sort(key=lambda a: a["date"], reverse=True)
+        att = [a for a in it["appearances"] if a["attended"]]
+        it["attended"] = bool(att)
+        it["last_attended"] = (att[0]["attended_at"] or att[0]["date"]) if att else None
+        out.append(it)
+    out.sort(key=lambda x: x["appearances"][0]["date"], reverse=True)
+    return out[:60]
+
 
 @router.get("/")
 async def list_routes(payload: dict = Depends(verify_token)):
@@ -940,115 +1019,51 @@ async def cache_coords(req: CacheCoordsRequest, payload: dict = Depends(verify_t
         parts = _address_parts(o)
         addr_hash = _address_hash(parts)
 
-        
-    if item.source == "manual_confirmed":
-        # Confirmação manual só pode ser feita por administrador.
-        if (payload or {}).get("role") not in {"admin", "master_admin"}:
-            raise HTTPException(
-                status_code=403,
-                detail="Somente administradores podem confirmar localização manualmente."
-            )
-
-        if not parts["city"] or not parts["state"]:
-            rejected.append({
-                "os_number": item.os_number,
-                "reason": "faltando_cidade_ou_uf"
-            })
+        if item.source == "manual_confirmed":
+            # Confirmação manual só pode ser feita por administrador.
+            if (payload or {}).get("role") not in {"admin", "master_admin"}:
+                raise HTTPException(status_code=403, detail="Somente administradores podem confirmar localização manualmente.")
+            if not parts["city"] or not parts["state"]:
+                rejected.append({"os_number": item.os_number, "reason": "faltando_cidade_ou_uf"})
+                continue
+            if not parts["street"] or not parts["number"]:
+                rejected.append({"os_number": item.os_number, "reason": "faltando_logradouro_ou_numero"})
+                continue
+            # Confere se o ponto está na mesma cidade/UF retornada pelo geocodificador reverso.
+            api_key = os.environ.get("GOOGLE_MAPS_API_KEY", "")
+            if not api_key:
+                raise HTTPException(status_code=500, detail="GOOGLE_MAPS_API_KEY não configurada.")
+            try:
+                response = await _http().get(
+                    "https://maps.googleapis.com/maps/api/geocode/json",
+                    params={"latlng": f"{item.lat},{item.lng}", "key": api_key, "language": "pt-BR"}, timeout=15)
+                response.raise_for_status()
+                reverse_data = response.json()
+            except Exception as e:
+                logger.error(f"Reverse geocode manual falhou: {e!r}")
+                raise HTTPException(status_code=502, detail="Não foi possível validar o ponto no mapa.")
+            reverse_results = reverse_data.get("results") or []
+            if not reverse_results:
+                rejected.append({"os_number": item.os_number, "reason": "ponto_sem_endereco_reverso"})
+                continue
+            reverse = reverse_results[0]
+            reverse_comps = reverse.get("address_components") or []
+            reverse_city = _norm(next((c.get("long_name", "") for c in reverse_comps
+                                       if {"administrative_area_level_2", "locality"} & set(c.get("types", []))), ""))
+            reverse_state = next((c.get("short_name", "").upper() for c in reverse_comps
+                                  if "administrative_area_level_1" in c.get("types", [])), "")
+            if reverse_city != _norm(parts["city"]) or reverse_state != parts["state"]:
+                rejected.append({"os_number": item.os_number, "reason": "ponto_fora_da_cidade_ou_uf_informada",
+                                 "returned_city": reverse_city, "returned_state": reverse_state})
+                continue
+            res = {"status": "approved", "lat": item.lat, "lng": item.lng, "precision": "MANUAL",
+                   "formatted_address": reverse.get("formatted_address"), "place_id": reverse.get("place_id"),
+                   "address_hash": addr_hash, "reasons": [], "source": "manual_confirmed"}
+            await _persist_geolocation(db, item.os_number, res, "manual_confirmed", user_id)
+            await _store_geocode_cache(db, parts, res, "manual_confirmed")
+            await _audit(db, o, parts, res, "manual_confirmed")
+            updated += 1
             continue
-
-        if not parts["street"] or not parts["number"]:
-            rejected.append({
-                "os_number": item.os_number,
-                "reason": "faltando_logradouro_ou_numero"
-            })
-            continue
-
-        # Confere se o ponto está em uma região geograficamente
-        # coerente com a cidade retornada pelo geocodificador reverso.
-        api_key = os.environ.get("GOOGLE_MAPS_API_KEY", "")
-        if not api_key:
-            raise HTTPException(
-                status_code=500,
-                detail="GOOGLE_MAPS_API_KEY não configurada."
-            )
-
-        try:
-            response = await _http().get(
-                "https://maps.googleapis.com/maps/api/geocode/json",
-                params={
-                    "latlng": f"{item.lat},{item.lng}",
-                    "key": api_key,
-                    "language": "pt-BR"
-                },
-                timeout=15
-            )
-            response.raise_for_status()
-            reverse_data = response.json()
-
-        except Exception as e:
-            logger.error(f"Reverse geocode manual falhou: {e!r}")
-            raise HTTPException(
-                status_code=502,
-                detail="Não foi possível validar o ponto no mapa."
-            )
-
-        reverse_results = reverse_data.get("results") or []
-        if not reverse_results:
-            rejected.append({
-                "os_number": item.os_number,
-                "reason": "ponto_sem_endereco_reverso"
-            })
-            continue
-
-        reverse = reverse_results[0]
-        reverse_comps = reverse.get("address_components") or []
-
-        reverse_city = _norm(next(
-            (
-                c.get("long_name", "")
-                for c in reverse_comps
-                if {"administrative_area_level_2", "locality"} & set(c.get("types", []))
-            ),
-            ""
-        ))
-
-        reverse_state = next(
-            (
-                c.get("short_name", "").upper()
-                for c in reverse_comps
-                if "administrative_area_level_1" in c.get("types", [])
-            ),
-            ""
-        )
-
-        if reverse_city != _norm(parts["city"]) or reverse_state != parts["state"]:
-            rejected.append({
-                "os_number": item.os_number,
-                "reason": "ponto_fora_da_cidade_ou_uf_informada",
-                "returned_city": reverse_city,
-                "returned_state": reverse_state
-            })
-            continue
-
-        res = {
-            "status": "approved",
-            "lat": item.lat,
-            "lng": item.lng,
-            "precision": "MANUAL",
-            "formatted_address": reverse.get("formatted_address"),
-            "place_id": reverse.get("place_id"),
-            "address_hash": addr_hash,
-            "reasons": [],
-            "source": "manual_confirmed"
-        }
-
-        await _persist_geolocation(
-            db, item.os_number, res, "manual_confirmed", user_id
-        )
-        await _store_geocode_cache(db, parts, res, "manual_confirmed")
-        await _audit(db, o, parts, res, "manual_confirmed")
-        updated += 1
-        continue
 
         res = await _geocode_os(db, o)
         if res["status"] != "approved":

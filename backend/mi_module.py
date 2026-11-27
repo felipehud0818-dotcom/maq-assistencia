@@ -331,11 +331,17 @@ def _get_mi_llm_keys():
     # MI_LLM_KEYS permite configurar várias chaves.
     # MI_LLM_KEY continua sendo a opção de chave única.
     for variable in ("MI_LLM_KEYS", "MI_LLM_KEY"):
-        raw = config.get(variable) or ""
+        raw = config.get(variable) or os.environ.get(variable) or ""
         for key in re.split(r"[,;\n]+", str(raw)):
             key = key.strip().strip('"').strip("'")
+            # Corrige chave colada com prefixo duplicado ("sk-sk-emergent-...").
+            while key.startswith("sk-sk-"):
+                key = key[3:]
             if key and key not in keys:
                 keys.append(key)
+    # Último recurso antes do Ollama: Universal Key gerenciada da conta.
+    if os.environ.get("EMERGENT_LLM_KEY") and os.environ["EMERGENT_LLM_KEY"] not in keys:
+        keys.append(os.environ["EMERGENT_LLM_KEY"])
 
     return keys
 

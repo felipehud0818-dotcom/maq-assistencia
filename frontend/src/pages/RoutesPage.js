@@ -24,6 +24,7 @@ import {
   ChevronDown, ChevronUp, Phone, Navigation, Clock, X, Pencil, MessageCircle, Map as MapIcon, ExternalLink, AlertTriangle, Square, RefreshCw
 } from 'lucide-react';
 import { RouteSuggestionsKanban } from '../components/planner/RouteSuggestionsKanban';
+import { RouteOsSearch } from '../components/planner/RouteOsSearch';
 
 const BACKEND_URL = process.env.REACT_APP_BACKEND_URL || '';
 const API = `${BACKEND_URL}/api`;
@@ -2148,6 +2149,9 @@ const RoutesPage = () => {
             )}
           </div>
         </div>
+
+        {/* Busca de OS nos roteiros */}
+        <RouteOsSearch onOpenRoute={(id) => { const r = routes.find(x => x.id === id); if (r) { setSelectedRoute(r); setShowViewModal(true); } }} />
 
         {/* Filters */}
         <div className="flex flex-wrap gap-3 mb-6">

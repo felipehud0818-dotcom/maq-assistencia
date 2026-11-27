@@ -142,6 +142,7 @@ async def update_stop_status(update: StopStatusUpdate, _: dict = Depends(verify_
     for o in orders:
         if str(o.get("os_number")) == str(update.os_number):
             o["stop_status"] = update.status
+            o["stop_status_at"] = now
             break
 
     await db.routes.update_one(
