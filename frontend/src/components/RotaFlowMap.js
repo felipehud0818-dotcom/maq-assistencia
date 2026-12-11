@@ -16,6 +16,7 @@ import { NavigationHUD } from "@/components/nav/NavigationHUD";
 import { usePlanner } from "@/hooks/usePlanner";
 import { useNavigationSession } from "@/hooks/useNavigationSession";
 import { usePip } from "@/hooks/usePip";
+import { geoReasonText } from "@/lib/geoReasons";
 import "@/rotaflow.css";
 
 // Mapa do roteiro = RotaFlow (Mapaflow) + recursos do sistema (Ver OS, Maps/Waze, Enviar Maps, compartilhar local, rastreio do admin).
@@ -183,7 +184,8 @@ function Workspace({ config, routeId, routeName, orders, onPersistOrders, onView
   const planner = isAdmin ? { ...planner0, reorder: () => {}, removeStop: () => {}, addStop: () => false, toggleReturn: () => {} } : { ...planner0, setStopStatus: setStopStatusSynced };
   const { setStopStatus } = planner;
   const completeStop = useCallback((id) => setStopStatus(id, true), [setStopStatus]);
-  const session = useNavigationSession({ base, stops: planner.stops.filter((s) => s.lat != null), returnToBase: planner.returnToBase, ensureSaved: planner.ensureSaved, completeStop });
+  const session = useNavigationSession({ base, stops: planner.stops.filter((s) => s.lat != null), returnToBase: planner.returnToBase, ensureSaved: planner.ensureSaved, completeStop,
+    blocked: planner.stops.filter((s) => s.lat == null && s.os_number && s.status !== "concluida").map((s) => s.os_number) });
   const [selectedId, setSelectedId] = useState(null);
   const [satellite, setSatellite] = useState(false);
   const [traffic, setTraffic] = useState(false);
@@ -206,19 +208,21 @@ function Workspace({ config, routeId, routeName, orders, onPersistOrders, onView
       if (done !== (s.status === "concluida")) setStatus0(s.id, done);
     });
   }, [liveTech?.stop_statuses, isAdmin]); // eslint-disable-line react-hooks/exhaustive-deps
-  // Técnico no local confirma o ponto de uma OS sem localização aprovada (GPS ≤ 50 m, validado no backend).
-  const confirmHere = (s) => {
-    if (!navigator.geolocation) { toast.error("GPS indisponível neste navegador."); return; }
-    navigator.geolocation.getCurrentPosition(async (p) => {
-      const { latitude, longitude, accuracy } = p.coords;
-      if (!(accuracy <= 50)) { toast.error(`GPS impreciso (${Math.round(accuracy)} m). Fique na frente do imóvel e tente de novo.`); return; }
-      if (!window.confirm(`Confirmar que você está no endereço da OS ${s.os_number}? Este ponto será usado em todas as navegações.`)) return;
-      try {
-        const { data } = await sysApi.post("/routes/cache-coords", { coords: [{ os_number: String(s.os_number), lat: latitude, lng: longitude, accuracy, source: "technician_onsite", route_id: routeId }] });
-        if (data.updated) toast.success("Ponto confirmado. Feche e abra o mapa para navegar até esta OS.");
-        else toast.error(`Ponto recusado: ${(data.rejected?.[0]?.reason || "verifique o endereço").replace(/_/g, " ")}`);
-      } catch (e) { toast.error(apiError(e)); }
-    }, () => toast.error("Não foi possível obter sua localização."), { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 });
+  // Re-valida no backend o endereço atual da OS (após corrigir na OS). Nunca aceita ponto manual do aparelho.
+  const [recalc, setRecalc] = useState(null);
+  const recalcGeo = async (s) => {
+    setRecalc(s.id);
+    try {
+      const { data } = await sysApi.post("/routes/geocode", { os_numbers: [String(s.os_number)] });
+      const it = (data.results || [])[0];
+      if (it?.status === "approved" && it.lat != null) {
+        planner.updateStopGeo(s.id, { ...it, precision: "exact" });
+        toast.success(`OS ${s.os_number}: localização validada.`);
+      } else {
+        planner.updateStopGeo(s.id, { lat: null, lng: null, precision: it?.status, status: it?.status, reasons: it?.reasons });
+        toast.error(`OS ${s.os_number}: ${geoReasonText(it?.reasons)}. Corrija o endereço na OS e recalcule.`, { duration: 8000 });
+      }
+    } catch (e) { toast.error(apiError(e)); } finally { setRecalc(null); }
   };
   // ETA (s) até cada parada pela rota calculada: soma dos trechos.
   const etaById = useMemo(() => {
@@ -365,8 +369,8 @@ function Workspace({ config, routeId, routeName, orders, onPersistOrders, onView
         <a href={mapsUrl(s)} target="_blank" rel="noreferrer" className="rf-btn-ghost h-10 rounded-xl text-xs" data-testid="stop-gmaps-button"><MapIcon className="h-4 w-4" />Google Maps</a>
         <a href={wazeUrl(s)} target="_blank" rel="noreferrer" className="rf-btn-ghost h-10 rounded-xl text-xs" data-testid="stop-waze-button"><Navigation className="h-4 w-4" />Waze</a>
       </>) : (<>
-        <p className="col-span-2 text-xs text-amber-300" data-testid="stop-geo-pending">Local pendente de validação — navegação bloqueada.</p>
-        {s.os_number && !isAdmin && <button onClick={() => confirmHere(s)} className="rf-btn-primary col-span-2 h-10 rounded-xl text-xs" data-testid="stop-confirm-here-button"><MapIcon className="h-4 w-4" />Confirmar ponto aqui</button>}
+        <p className="col-span-2 text-xs text-amber-300" data-testid="stop-geo-pending">Localização não validada ({geoReasonText(s.order?.reasons)}). Verifique e corrija o endereço na OS.</p>
+        {s.os_number && <button onClick={() => recalcGeo(s)} disabled={recalc === s.id} className="rf-btn-ghost col-span-2 h-10 rounded-xl text-xs" data-testid="stop-recalc-geo-button"><MapIcon className="h-4 w-4" />{recalc === s.id ? "Recalculando…" : "Recalcular localização"}</button>}
       </>)}
     </div>
   );

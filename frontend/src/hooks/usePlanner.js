@@ -180,9 +180,13 @@ export function usePlanner(base, { routeId, routeName, orders, onPersistOrders, 
   }, [routes, selectedRoute]);
 
   const noop = useCallback(async () => [], []);
+  // Atualiza a localização de uma parada depois de recalculada/validada no backend.
+  const updateStopGeo = useCallback((id, g) => {
+    setStops((prev) => prev.map((s) => (s.id === id ? { ...s, lat: g.lat, lng: g.lng, precision: g.precision, order: { ...s.order, geo_status: g.status, reasons: g.reasons || [] } } : s)));
+  }, []);
   return {
     stops, returnToBase, name: routeName, setName: () => {}, itinerary: { id: routeId }, routes, selectedRoute, setSelectedRoute,
     loading: loading || preparing, error, stale, saved: [], savedLoading: false, legCompare, setLegCompare, refreshSaved: noop,
-    compute, addStop, removeStop, reorder, toggleReturn, setStopStatus, ensureSaved, load: () => {}, reset: () => {}, removeSaved: noop, compareLeg,
+    compute, addStop, removeStop, reorder, toggleReturn, setStopStatus, ensureSaved, load: () => {}, reset: () => {}, removeSaved: noop, compareLeg, updateStopGeo,
   };
 }

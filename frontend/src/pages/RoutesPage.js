@@ -26,6 +26,7 @@ import {
 } from 'lucide-react';
 import { RouteSuggestionsKanban } from '../components/planner/RouteSuggestionsKanban';
 import { RouteOsSearch } from '../components/planner/RouteOsSearch';
+import { geoReasonText, geoBlockedMessage } from '../lib/geoReasons';
 
 const BACKEND_URL = process.env.REACT_APP_BACKEND_URL || '';
 const API = `${BACKEND_URL}/api`;
@@ -640,23 +641,19 @@ const RouteMapDialog = ({ open, onClose, orders, routeName, token, routeId, user
     return () => { clearInterval(t); window.removeEventListener('online', onOnline); };
   }, [open, isTechnician, flushStatuses, loadRouteState]);
 
-  // Técnico no local confirma o ponto da OS sem localização aprovada (GPS ≤ 50 m, validado no backend).
-  const confirmHere = useCallback((o) => {
-    if (!navigator.geolocation) { toast.error('Geolocalização não suportada'); return; }
-    navigator.geolocation.getCurrentPosition(async (pos) => {
-      const { latitude, longitude, accuracy } = pos.coords;
-      if (!(accuracy <= 50)) { toast.error(`GPS impreciso (${Math.round(accuracy)} m). Fique na frente do imóvel e tente de novo.`); return; }
-      if (!window.confirm(`Confirmar que você está no endereço da OS ${o.os_number}? Este ponto será usado em todas as navegações.`)) return;
-      try {
-        const { data } = await axios.post(`${API}/routes/cache-coords`, { coords: [{
-          os_number: String(o.os_number), lat: latitude, lng: longitude, accuracy, source: 'technician_onsite', route_id: routeId,
-        }] }, authCfg);
-        if (data.updated) { toast.success('Ponto confirmado'); loadRouteState(); }
-        else toast.error(`Ponto recusado: ${(data.rejected?.[0]?.reason || 'verifique o endereço').replace(/_/g, ' ')}`);
-      } catch (e) { toast.error(e?.response?.data?.detail || 'Não foi possível confirmar o ponto'); }
-    }, () => toast.error('Não foi possível obter sua localização'), { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 });
+  // Re-valida no backend o endereço atual da OS (após corrigir na OS). Nunca aceita ponto manual do aparelho.
+  const [recalcOs, setRecalcOs] = useState(null);
+  const recalcGeo = useCallback(async (o) => {
+    setRecalcOs(o.os_number);
+    try {
+      const { data } = await axios.post(`${API}/routes/geocode`, { os_numbers: [String(o.os_number)] }, authCfg);
+      const it = (data.results || [])[0];
+      if (it?.status === 'approved') toast.success(`OS ${o.os_number}: localização validada.`);
+      else toast.error(`OS ${o.os_number}: ${geoReasonText(it?.reasons)}. Corrija o endereço na OS e recalcule.`, { duration: 8000 });
+      await loadRouteState();
+    } catch (e) { toast.error(e?.response?.data?.detail || 'Não foi possível recalcular'); } finally { setRecalcOs(null); }
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [routeId, token, loadRouteState]);
+  }, [token, loadRouteState]);
 
   const cleanup = () => {
     markersRef.current.forEach(m => m.setMap(null));
@@ -1808,10 +1805,12 @@ const RouteMapDialog = ({ open, onClose, orders, routeName, token, routeId, user
                           <a href={buildStopNavUrl(o)} target="_blank" rel="noopener noreferrer" className={`${BTN} bg-white border border-blue-300 text-blue-700`} data-testid={`map-gmaps-${o.os_number}`}>Maps</a>
                           <a href={buildStopWazeUrl(o)} target="_blank" rel="noopener noreferrer" className={`${BTN} bg-sky-500 text-white`} data-testid={`map-waze-${o.os_number}`}>Waze</a>
                         </>) : (<>
-                          <span className={`${BTN} bg-amber-100 text-amber-800 border border-amber-300`} data-testid={`map-geo-pending-${o.os_number}`}>Local pendente de validação</span>
-                          {isTechnician && (
-                            <button onClick={() => confirmHere(o)} className={`${BTN} bg-amber-600 text-white hover:bg-amber-700`} data-testid={`map-confirm-here-${o.os_number}`}>Confirmar ponto aqui</button>
-                          )}
+                          <span className={`${BTN} bg-amber-100 text-amber-800 border border-amber-300`} data-testid={`map-geo-pending-${o.os_number}`}>
+                            Localização não validada ({geoReasonText(serverGeo[String(o.os_number)]?.reasons)}) — verifique o endereço na OS
+                          </span>
+                          <button onClick={() => recalcGeo(o)} disabled={recalcOs === o.os_number} className={`${BTN} bg-white border border-amber-400 text-amber-800 hover:bg-amber-50`} data-testid={`map-recalc-geo-${o.os_number}`}>
+                            {recalcOs === o.os_number ? 'Recalculando…' : 'Recalcular localização'}
+                          </button>
                         </>)}
                         {/* Compartilhar localização — SEMPRE visível: usuário pode
                            gerar o link antes mesmo de iniciar navegação e
@@ -3908,10 +3907,10 @@ const ViewRouteModal = ({ open, onClose, route, token, onUpdated, technicianName
     const blocked = open.filter((o) => !isApprovedStop(o));
     const stops = open.filter(isApprovedStop).map((o) => `${Number(o.lat)},${Number(o.lng)}`);
     if (blocked.length) {
-      toast.warning(`Fora da navegação (local pendente de validação): OS ${blocked.map((o) => o.os_number).join(', ')}`, { duration: 7000 });
+      toast.warning(geoBlockedMessage(blocked.map((o) => o.os_number)), { duration: 8000 });
     }
     if (!stops.length) {
-      toast.error('Nenhuma parada pendente com localização validada.');
+      if (!blocked.length) toast.error('Não há paradas pendentes para navegar.');
       return;
     }
 

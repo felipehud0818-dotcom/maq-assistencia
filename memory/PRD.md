@@ -595,3 +595,9 @@ Repo `vrf165309-alt/systemmaq` clonado em /app; `backend/.env` restaurado com as
 - emergentintegrations 0.1.0 → 0.2.2. Testes: `tests/test_mi_tools.py` (26 testes no total passando).
 - Pendente: Fase 4 (MI Edge Agent + extensão Chrome), Fase 5 (voz).
 
+
+## 2026-12-11 — Correção: OS 28013 bloqueada / "não há paradas pendentes"
+- Causa: cidade cadastrada "BH/MG" ≠ "Belo Horizonte" do Google → `cidade_divergente`; a única parada pendente sem ponto era filtrada e a navegação dizia "não há paradas pendentes".
+- `_norm_city` + `CITY_ALIASES` (BH, B.H., Belo Hte...) em `_address_parts`; `geo_reasons` no roteiro e no route-state.
+- Removido "Confirmar ponto aqui" (frontend e `technician_onsite` no backend). Agora: motivo em português + "verifique o endereço na OS" + botão "Recalcular localização" (POST /routes/geocode). Mensagem de navegação lista as OSs sem localização validada (`frontend/src/lib/geoReasons.js`).
+

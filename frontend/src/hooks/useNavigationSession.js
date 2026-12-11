@@ -4,6 +4,7 @@ import { api, apiError } from "@/lib/api";
 import { buildPath, decodePolyline, fmtDist } from "@/lib/geo";
 import { useGpsSource } from "@/hooks/useGpsSource";
 import { useNavigator } from "@/hooks/useNavigator";
+import { geoBlockedMessage } from "@/lib/geoReasons";
 
 const REROUTE_COOLDOWN_MS = 2000;
 
@@ -41,7 +42,7 @@ function useWakeLock(active) {
   }, [active]);
 }
 
-export function useNavigationSession({ base, stops, returnToBase, ensureSaved, completeStop }) {
+export function useNavigationSession({ base, stops, returnToBase, ensureSaved, completeStop, blocked = [] }) {
   const [active, setActive] = useState(false);
   const [paused, setPaused] = useState(false);
   const [gpsMode, setGpsMode] = useState("device");
@@ -98,7 +99,7 @@ export function useNavigationSession({ base, stops, returnToBase, ensureSaved, c
   const start = useCallback(async (key, mode = gpsMode) => {
     const first = key ? targets.find((t) => t.key === key) : targets[0];
     if (!first) {
-      toast.error("Não há paradas pendentes para navegar.");
+      toast.error(blocked.length ? geoBlockedMessage(blocked) : "Não há paradas pendentes para navegar.", { duration: 8000 });
       return;
     }
     const it = await ensureSaved();
@@ -114,7 +115,7 @@ export function useNavigationSession({ base, stops, returnToBase, ensureSaved, c
     lastReroute.current = 0;
     if (mode === "sim") requestLeg(lastPos.current || { lat: base.lat, lng: base.lng }, first, "start");
     else setPhase("locating");
-  }, [targets, ensureSaved, gps, gpsMode, base, requestLeg]);
+  }, [targets, ensureSaved, gps, gpsMode, base, requestLeg, blocked]);
 
   useEffect(() => {
     if (active && phase === "locating" && gps.fix && target) requestLeg(gps.fix, target, "start");

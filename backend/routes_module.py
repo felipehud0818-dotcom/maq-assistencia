@@ -195,6 +195,17 @@ def _similar(a, b) -> bool:
     return a == b or a in b or b in a or difflib.SequenceMatcher(None, a, b).ratio() >= 0.8
 
 
+def _norm_city(city: str) -> str:
+    """Abreviações comuns do cadastro (ex.: 'BH', 'B.H.', 'Belo Hte') → nome oficial do município."""
+    c = re.sub(r"\s*[-/,]\s*[A-Za-z]{2}\s*$", "", city.strip())
+    key = re.sub(r"[^a-z]", "", _norm(c))
+    return CITY_ALIASES.get(key, c.strip())
+
+
+CITY_ALIASES = {"bh": "Belo Horizonte", "bhte": "Belo Horizonte", "belohte": "Belo Horizonte",
+                "belohorizonte": "Belo Horizonte", "bhz": "Belo Horizonte"}
+
+
 def _address_parts(o: dict) -> dict:
     """Endereço estruturado. NUNCA inventa UF: usa a cadastrada (ou a de 'Cidade/UF')."""
     city = str(o.get("city") or "")
@@ -207,7 +218,7 @@ def _address_parts(o: dict) -> dict:
         "street": str(o.get("address") or "").strip(),
         "number": str(o.get("number") or "").strip(),
         "neighborhood": str(o.get("neighborhood") or "").strip(),
-        "city": city.strip(),
+        "city": _norm_city(city),
         "state": _norm_uf(state),
         "cep": _digits(o.get("cep")),
     }
@@ -401,7 +412,10 @@ async def _sync_orders_coords(db, orders: list, with_complement: bool = False) -
         so = by_num.get(str(order.get("os_number")))
         coords = _validated_coords(so) if so else None
         order["lat"], order["lng"] = coords if coords else (None, None)
-        order["geo_status"] = "approved" if coords else ((so or {}).get("geolocation") or {}).get("status", "pending")
+        g = (so or {}).get("geolocation") or {}
+        current = so is not None and g.get("address_hash") == _address_hash(_address_parts(so))
+        order["geo_status"] = "approved" if coords else (g.get("status", "pending") if current else "pending")
+        order["geo_reasons"] = [] if coords or not current else (g.get("reasons") or [])
         if with_complement and so is not None:
             order["complement"] = so.get("complement") or ""
     return orders
@@ -700,9 +714,7 @@ class CacheCoordsItem(BaseModel):
     lat: float
     lng: float
     precision: Optional[str] = None  # ignorado: o backend não confia na precisão declarada pelo frontend
-    source: Optional[str] = None     # "manual_confirmed" = admin confirmou o pino; "technician_onsite" = técnico no local
-    route_id: Optional[str] = None   # obrigatório para "technician_onsite" (a OS precisa estar no roteiro dele)
-    accuracy: Optional[float] = None # precisão do GPS do aparelho (m)
+    source: Optional[str] = None     # "manual_confirmed" = administrador posicionou/confirmou o pino no mapa
 
 class CacheCoordsRequest(BaseModel):
     coords: List[CacheCoordsItem]
@@ -1037,19 +1049,10 @@ async def cache_coords(req: CacheCoordsRequest, payload: dict = Depends(verify_t
         parts = _address_parts(o)
         addr_hash = _address_hash(parts)
 
-        if item.source in ("manual_confirmed", "technician_onsite"):
-            if item.source == "manual_confirmed" and (payload or {}).get("role") not in {"admin", "master_admin"}:
+        if item.source == "manual_confirmed":
+            # Confirmação manual só pode ser feita por administrador.
+            if (payload or {}).get("role") not in {"admin", "master_admin"}:
                 raise HTTPException(status_code=403, detail="Somente administradores podem confirmar localização manualmente.")
-            if item.source == "technician_onsite":
-                # Técnico confirma o ponto estando no local: OS do roteiro dele e GPS preciso.
-                if not item.route_id:
-                    raise HTTPException(status_code=400, detail="route_id obrigatório")
-                rt = await _own_route(db, item.route_id, payload)
-                if item.os_number not in {str(x.get("os_number")) for x in rt.get("orders") or []}:
-                    raise HTTPException(status_code=403, detail="OS não pertence a este roteiro")
-                if item.accuracy is None or item.accuracy > 50:
-                    rejected.append({"os_number": item.os_number, "reason": "gps_impreciso", "accuracy": item.accuracy})
-                    continue
             if not parts["city"] or not parts["state"]:
                 rejected.append({"os_number": item.os_number, "reason": "faltando_cidade_ou_uf"})
                 continue
@@ -1083,14 +1086,12 @@ async def cache_coords(req: CacheCoordsRequest, payload: dict = Depends(verify_t
                 rejected.append({"os_number": item.os_number, "reason": "ponto_fora_da_cidade_ou_uf_informada",
                                  "returned_city": reverse_city, "returned_state": reverse_state})
                 continue
-            res = {"status": "approved", "lat": item.lat, "lng": item.lng,
-                   "precision": "MANUAL" if item.source == "manual_confirmed" else "GPS_ONSITE",
+            res = {"status": "approved", "lat": item.lat, "lng": item.lng, "precision": "MANUAL",
                    "formatted_address": reverse.get("formatted_address"), "place_id": reverse.get("place_id"),
-                   "address_hash": addr_hash, "reasons": [], "source": item.source,
-                   "accuracy_meters": item.accuracy}
-            await _persist_geolocation(db, item.os_number, res, item.source, user_id)
-            await _store_geocode_cache(db, parts, res, item.source)
-            await _audit(db, o, parts, res, item.source)
+                   "address_hash": addr_hash, "reasons": [], "source": "manual_confirmed"}
+            await _persist_geolocation(db, item.os_number, res, "manual_confirmed", user_id)
+            await _store_geocode_cache(db, parts, res, "manual_confirmed")
+            await _audit(db, o, parts, res, "manual_confirmed")
             updated += 1
             continue
 
