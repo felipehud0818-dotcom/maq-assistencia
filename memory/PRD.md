@@ -587,3 +587,11 @@ Repo `vrf165309-alt/systemmaq` clonado em /app; `backend/.env` restaurado com as
 - Testes: `backend/tests/test_geolocation.py`, `backend/tests/test_route_state.py` (18 passando).
 - Próximo: usuário valida em celular; depois Fase 3 (MI: config de modelos, function calling, recuperação).
 
+
+## 2026-12-11 — Fase 3 (Inteligência da MI) entregue
+- `backend/mi_config.py`: configuração central (provedor, modelo, raciocínio, verbosidade, tokens, temperatura quando suportada, ferramentas, modo, timeout, tentativas, cooldown de chave, fallback Ollama). Precedência: código < env MI_* < Mongo `mi_settings`. Endpoints admin GET/PUT `/api/mi/settings` (sem tela nova).
+- `backend/mi_tools.py`: function calling com 10 ferramentas (buscar_os, obter_os, contar_os, buscar_roteiros, obter_roteiro, resumo_financeiro, buscar_estoque, buscar_manuais, mensagens_whatsapp, propor_acao). Leitura direta do banco; escrita só via propor_acao → cartão Confirmar (fluxo antigo de autorização). Auditoria em `mi_tool_audit`. Financeiro exige o desbloqueio por senha.
+- `mi_module.py`: laço de ferramentas (até N rodadas) mantendo rotação MI_LLM_KEYS + Universal Key + Ollama; `<acoes>` continua aceito.
+- emergentintegrations 0.1.0 → 0.2.2. Testes: `tests/test_mi_tools.py` (26 testes no total passando).
+- Pendente: Fase 4 (MI Edge Agent + extensão Chrome), Fase 5 (voz).
+

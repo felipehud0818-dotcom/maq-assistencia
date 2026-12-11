@@ -13,13 +13,25 @@ from collections import Counter
 from datetime import datetime, timezone, timedelta
 from typing import List, Optional
 
-from fastapi import APIRouter, HTTPException, Depends, UploadFile, File
+from fastapi import APIRouter, HTTPException, Depends, UploadFile, File, Request
 from pydantic import BaseModel
 
 import mi_agent
+import mi_config
+import mi_tools
 from manuais_module import get_object, _convert_pptx_to_pdf
 
 logger = logging.getLogger(__name__)
+TOOLS_PROMPT = (
+    "\n\nFERRAMENTAS: você tem ferramentas para consultar o banco NA HORA (buscar_os, obter_os, contar_os, buscar_roteiros, "
+    "obter_roteiro, resumo_financeiro, buscar_estoque, buscar_manuais, mensagens_whatsapp). O contexto abaixo pode estar "
+    "incompleto ou desatualizado: sempre que a pergunta depender de dados atuais, contagens, listas completas, status, valores "
+    "ou roteiros, CONSULTE as ferramentas antes de responder; para perguntas complexas, planeje e encadeie várias consultas. "
+    "NUNCA invente OSs, status, peças, valores ou resultados: se a ferramenta não trouxer, diga que não encontrou. "
+    "Para QUALQUER alteração ou execução (criar/editar OS ou roteiro, WhatsApp, Telecontrol, laudo, taxa paga, PDF, memória) "
+    "use a ferramenta propor_acao com o objeto da ação (mesmos formatos de AÇÕES); ela só executa após o usuário confirmar. "
+    "Com ferramentas disponíveis, não escreva o bloco <acoes>."
+)
 MODEL = "gpt-5.4"
 
 OS_FIELDS = [
@@ -345,6 +357,17 @@ def _get_mi_llm_keys():
 
     return keys
 
+async def _finance_unlocked(request, email: str, payload: dict) -> bool:
+    """A Mi só lê o Financeiro se a requisição trouxer o desbloqueio válido da senha do Financeiro."""
+    try:
+        import finance_module as fm
+        u = await fm.M.users.find_one({"email": email}, {"_id": 0, "id": 1}) or {}
+        fm.check_unlocked(request, {"id": u.get("id") or payload.get("user_id") or email})
+        return True
+    except Exception:
+        return False
+
+
 def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
     convs, msgs = mongo_db["mi_conversations"], mongo_db["mi_messages"]
 
@@ -445,8 +468,19 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
         await _set_action_status(aid, status, result, urls)
         return {"status": status, "result": result, **urls}
 
+    @api_router.get("/mi/settings")
+    async def get_mi_settings(_: dict = Depends(require_admin)):
+        return (await mi_config.get_config(mongo_db)).model_dump()
+
+    @api_router.put("/mi/settings")
+    async def put_mi_settings(body: dict, payload: dict = Depends(require_admin)):
+        try:
+            return (await mi_config.save_config(mongo_db, body, payload.get("email") or "")).model_dump()
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=f"Configuração inválida: {e}")
+
     @api_router.post("/mi/chat")
-    async def mi_chat(body: ChatBody, payload: dict = Depends(require_admin)):
+    async def mi_chat(body: ChatBody, request: Request, payload: dict = Depends(require_admin)):
         text = (body.message or "").strip()
         if not text:
             raise HTTPException(status_code=400, detail="Mensagem vazia")
@@ -530,64 +564,62 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
             f"## Pergunta\n{text}"
         )
         answer = ""
-
         keys = _get_mi_llm_keys()
+        cfg = await mi_config.get_config(mongo_db)
+        use_tools = cfg.tools_enabled and cfg.execution_mode == "tools"
+        ctx = mi_tools.ToolContext(db=db, mongo_db=mongo_db, payload=payload, conversation_id=cid,
+                                   finance_unlocked=await _finance_unlocked(request, email, payload))
 
         from emergentintegrations.llm.chat import LlmChat, UserMessage
 
         if not keys:
-            logger.warning("[Mi] Nenhuma MI_LLM_KEY configurada em backend/.env")
+            logger.warning("[Mi] Nenhuma chave de IA configurada")
 
-        # Tenta as chaves da Mi em sequência.
-        # Cada chave possui seu próprio controle de falhas.
+        # Tenta as chaves em sequência (cada uma com cooldown próprio); depois o Ollama.
         for i, key in enumerate(keys):
-            key_id = hashlib.sha256(key.encode()).hexdigest()[:16]
-            cooldown_key = f"off_{key_id}"
-
+            cooldown_key = f"off_{hashlib.sha256(key.encode()).hexdigest()[:16]}"
             if time.time() < _llm_state.get(cooldown_key, 0):
                 continue
-
+            ctx.proposed = []
             try:
-                chat = (
-                    LlmChat(
-                        api_key=key,
-                        session_id=f"mi-{cid}",
-                        system_message=SYSTEM_FULL
-                    ).with_model("openai", MODEL)
-                )
-
-                answer = (
-                    await chat.send_message(UserMessage(text=prompt)) or ""
-                ).strip()
-
-                if answer:
-                    logger.info(f"[Mi] Resposta gerada pela chave {i + 1}")
+                chat = (LlmChat(api_key=key, session_id=f"mi-{cid}",
+                                system_message=SYSTEM_FULL + (TOOLS_PROMPT if use_tools else ""))
+                        .with_model(cfg.provider, cfg.model).with_params(**mi_config.completion_params(cfg)))
+                if use_tools:
+                    chat = chat.with_tools(mi_tools.TOOLS, tool_choice="auto")
+                    resp = await chat.send_message_with_tools(UserMessage(text=prompt))
+                    rounds = 0
+                    while resp.tool_calls and rounds < cfg.max_tool_rounds:
+                        rounds += 1
+                        for tc in resp.tool_calls:
+                            chat.add_tool_result(tc.id, await mi_tools.dispatch(ctx, tc.name, tc.arguments))
+                        resp = await chat.send_message_with_tools()
+                    answer = (resp.content or "").strip()
+                    if not answer and resp.tool_calls:
+                        answer = "Não consegui concluir a análise dentro do limite de consultas. Pode detalhar um pouco mais o pedido?"
+                    logger.info(f"[Mi] chave {i + 1}: {rounds} rodada(s) de ferramentas")
+                else:
+                    answer = (await chat.send_message(UserMessage(text=prompt)) or "").strip()
+                if answer or ctx.proposed:
                     break
-
             except Exception as e:
-                _llm_state[cooldown_key] = time.time() + 30
-                logger.warning(
-                    f"[Mi] Chave {i + 1} falhou: {str(e)[-200:]}"
-                )
+                _llm_state[cooldown_key] = time.time() + cfg.key_cooldown_s
+                logger.warning(f"[Mi] Chave {i + 1} falhou: {str(e)[-200:]}")
 
-        # Último fallback: Ollama.
-        if not answer:
+        if not answer and not ctx.proposed:
+            if not cfg.ollama_fallback:
+                raise HTTPException(status_code=424, detail="Nenhum provedor de IA respondeu. Verifique o saldo da chave de IA.")
             try:
                 answer = await _ollama_chat(prompt)
-
             except Exception as e:
                 logger.error(f"[Mi] Ollama falhou: {e!r}")
-
                 raise HTTPException(
                     status_code=424,
-                    detail=(
-                        "Não foi possível utilizar nenhum provedor de IA. "
-                        "Verifique MI_LLM_KEY/MI_LLM_KEYS no backend/.env "
-                        "e a configuração do Ollama."
-                    )
-                )
+                    detail=("Não foi possível utilizar nenhum provedor de IA. Verifique o saldo das chaves da Mi "
+                            "(MI_LLM_KEY/MI_LLM_KEYS) e a configuração do Ollama."))
 
         answer, acts = mi_agent.parse_actions(answer)
+        acts = acts + ctx.proposed
         actions = []
         for a in acts:
             aid = str(uuid.uuid4())
