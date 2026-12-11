@@ -116,7 +116,7 @@ OS_EDITABLE = {"status", "technician", "observations", "attendance_date", "prior
                "serial_number", "product", "service_type", "visit_fee", "visit_fee_paid", "installation_correct",
                "voltage_f1f2", "voltage_f1_terra", "voltage_f2_terra", "batch"}
 CONFIRM_TYPES = {"create_route", "update_route", "update_os", "create_os", "send_whatsapp", "delete_os", "sync_orders", "generate_laudo",
-                 "register_fee_payment"}
+                 "register_fee_payment", "browser_task"}
 CREATE_OS = None  # injetado pelo server.py (cria OS reutilizando o endpoint)
 SYNC_ORDERS = None  # injetado pelo server.py (sync Hisense + HQ)
 BASE = (-19.8881334, -43.9420748)
@@ -162,6 +162,9 @@ def summarize(a: dict) -> str:
         return f"Enviar WhatsApp para {a.get('os_number') and 'OS ' + str(a['os_number']) or a.get('phone')}: \"{a.get('text')}\""
     if t == "create_os":
         return "Criar OS: " + "; ".join(f"{k}={v}" for k, v in (a.get("fields") or {}).items() if v)
+    if t == "browser_task":
+        return (f"Executar no seu navegador (extensão MI Edge): {str(a.get('task'))[:400]}"
+                + (f" — sites: {', '.join(a.get('domains') or [])}" if a.get("domains") else ""))
     return t
 
 
@@ -247,6 +250,14 @@ async def execute(db, a: dict, payload: dict = None):
     """Executa ação confirmada. Retorna texto de resultado."""
     from routes_module import create_route, update_route, RouteCreate, RouteUpdate
     t = a["type"]
+    if t == "browser_task":
+        import mi_edge_agent
+        from server import mongo_db
+        if not str(a.get("task") or "").strip():
+            raise ValueError("Tarefa vazia")
+        await mi_edge_agent.queue_task(mongo_db, payload, str(a["task"]), a.get("domains") or [])
+        return ("Tarefa enviada para a extensão MI Edge. Abra o painel da MI Edge no Chrome (ícone da extensão) — "
+                "ela começa sozinha e pede sua autorização nas etapas.")
     if t == "delete_os":
         num = str(a.get("os_number") or "")
         res = await db.service_orders.delete_one({"os_number": num})

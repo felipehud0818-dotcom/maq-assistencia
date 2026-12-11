@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
 import axios from 'axios';
 import { toast } from 'sonner';
-import { Plus, Send, Trash2, MessageSquare, Loader2, Sparkles, Paperclip, X, FileText, Check, Brain, Camera } from 'lucide-react';
+import { Plus, Send, Trash2, MessageSquare, Loader2, Sparkles, Paperclip, X, FileText, Check, Brain, Camera, Download } from 'lucide-react';
 import DashboardLayout from '../components/DashboardLayout';
 import { useAuth } from '../context/AuthContext';
 
@@ -103,8 +103,29 @@ const ConversationList = ({ convs, activeId, onSelect, onNew, onDelete, mobileOp
       ))}
       {convs.length === 0 && <p className="text-xs text-gray-400 px-3 py-2">Nenhuma conversa ainda.</p>}
     </div>
+    <button onClick={downloadEdgeExtension} className="m-3 mt-0 flex items-center gap-2 px-3 py-2 rounded-lg border border-gray-200 text-xs text-gray-600 hover:bg-gray-50 transition-colors" data-testid="mi-edge-extension-download-btn">
+      <Download size={14} /> Extensão MI Edge (Chrome)
+    </button>
   </aside>
 );
+
+// Extensão do navegador já configurada para este servidor (instalar em chrome://extensions → Carregar sem compactação).
+const downloadEdgeExtension = async () => {
+  try {
+    const server = process.env.REACT_APP_BACKEND_URL;
+    const res = await axios.get(`${server}/api/mi-edge/extension.zip`, {
+      params: { server }, responseType: 'blob',
+      headers: { Authorization: `Bearer ${localStorage.getItem('token')}` },
+    });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(res.data);
+    a.download = 'mi-edge-extensao.zip';
+    a.click();
+    toast.success('Extensão baixada. Descompacte e, em chrome://extensions, ative o modo do desenvolvedor e use "Carregar sem compactação".', { duration: 9000 });
+  } catch (e) {
+    toast.error('Não foi possível baixar a extensão.');
+  }
+};
 
 const EmptyState = ({ onPick }) => (
   <div className="h-full flex flex-col items-center justify-center text-center px-4" data-testid="mi-empty-state">

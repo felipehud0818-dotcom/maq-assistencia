@@ -1,0 +1,13 @@
+{
+  "manifest_version": 3,
+  "name": "MI Edge — Mastermaq",
+  "version": "1.0.0",
+  "description": "Agente de navegador da Mi (Mastermaq): executa tarefas no seu Chrome, sempre com sua autorização.",
+  "permissions": ["activeTab", "scripting", "storage", "sidePanel", "tabs", "notifications"],
+  "optional_host_permissions": ["https://*/*", "http://*/*"],
+  "host_permissions": [],
+  "background": { "service_worker": "background.js" },
+  "side_panel": { "default_path": "sidepanel.html" },
+  "action": { "default_title": "Abrir a MI Edge" },
+  "icons": { "128": "icon.png" }
+}

@@ -3577,6 +3577,9 @@ async def startup_finance():
 
 from mi_module import setup_mi_routes, index_manuals as mi_index_manuals
 setup_mi_routes(api_router, db, mongo_db, require_admin)
+from mi_edge_agent import setup_mi_edge_routes
+from mi_module import _get_mi_llm_keys
+setup_mi_edge_routes(api_router, db, mongo_db, require_admin, _get_mi_llm_keys)
 
 
 async def _mi_create_os(fields: dict, payload: dict):

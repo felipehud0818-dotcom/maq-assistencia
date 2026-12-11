@@ -30,7 +30,11 @@ TOOLS_PROMPT = (
     "NUNCA invente OSs, status, peças, valores ou resultados: se a ferramenta não trouxer, diga que não encontrou. "
     "Para QUALQUER alteração ou execução (criar/editar OS ou roteiro, WhatsApp, Telecontrol, laudo, taxa paga, PDF, memória) "
     "use a ferramenta propor_acao com o objeto da ação (mesmos formatos de AÇÕES); ela só executa após o usuário confirmar. "
-    "Com ferramentas disponíveis, não escreva o bloco <acoes>."
+    "Com ferramentas disponíveis, não escreva o bloco <acoes>. "
+    "TAREFAS EM SITES EXTERNOS (Telecontrol Hisense/HQ, portais de fabricantes, qualquer site): use propor_acao com "
+    "{\"type\":\"browser_task\",\"task\":\"descrição completa e objetiva do que fazer e do que trazer\",\"domains\":[\"dominio.com.br\"]}; "
+    "o agente MI Edge executa no navegador do usuário, com autorização. Se existir uma ação própria (ex.: sync_orders para "
+    "puxar ordens do Telecontrol por integração), prefira-a quando atender ao pedido."
 )
 MODEL = "gpt-5.4"
 

@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <title>MI Edge</title>
+  <link rel="stylesheet" href="sidepanel.css" />
+</head>
+<body>
+  <header>
+    <div class="brand"><span class="dot"></span>MI Edge <small>Mastermaq</small></div>
+    <button id="logout" class="link hidden">Sair</button>
+  </header>
+
+  <section id="login" class="card hidden">
+    <h2>Entrar no Mastermaq</h2>
+    <input id="email" type="email" placeholder="E-mail" autocomplete="username" />
+    <input id="password" type="password" placeholder="Senha" autocomplete="current-password" />
+    <button id="doLogin" class="primary">Entrar</button>
+    <p id="loginErr" class="err"></p>
+  </section>
+
+  <main id="app" class="hidden">
+    <section id="queued" class="card warn hidden">
+      <h3>Tarefa enviada pela Mi</h3>
+      <p id="queuedText"></p>
+      <p class="muted" id="queuedDomains"></p>
+      <label class="check"><input type="checkbox" id="qInteract" checked /> Permitir cliques e digitação nesta tarefa</label>
+      <div class="row"><button id="qStart" class="primary">Iniciar</button><button id="qRefuse">Recusar</button></div>
+    </section>
+
+    <section id="newTask" class="card">
+      <textarea id="taskText" rows="3" placeholder="Ex.: entre no Telecontrol da Hisense e veja todas as ordens com pedido de troca"></textarea>
+      <input id="taskDomains" placeholder="Sites autorizados (opcional): ex. telecontrol.com.br" />
+      <label class="check"><input type="checkbox" id="allowInteract" /> Permitir cliques e digitação sem perguntar a cada passo</label>
+      <p class="muted">Ações sensíveis (enviar, salvar, excluir, pagar), uso de login salvo e outros sites sempre pedem sua confirmação.</p>
+      <button id="start" class="primary">Iniciar tarefa nesta aba</button>
+    </section>
+
+    <section id="taskBox" class="card hidden">
+      <div class="row between"><h3 id="taskTitle">Tarefa</h3><span id="status" class="badge"></span></div>
+      <div id="approval" class="approval hidden">
+        <p id="approvalText"></p>
+        <input id="approvalNote" class="hidden" placeholder="Resposta (opcional)" />
+        <div class="row"><button id="approve" class="primary">Permitir</button><button id="deny">Negar</button></div>
+      </div>
+      <div id="log" class="log"></div>
+      <div id="results" class="hidden"><div class="row between"><b id="resCount"></b><button id="csv" class="link">Baixar CSV</button></div></div>
+      <div class="row">
+        <button id="pause">Pausar</button><button id="resume" class="hidden">Retomar</button>
+        <button id="stop" class="danger">Interromper</button><button id="clear" class="link hidden">Nova tarefa</button>
+      </div>
+    </section>
+
+    <details class="card">
+      <summary>Cofre de logins (local, criptografado)</summary>
+      <p class="muted">As senhas ficam só neste Chrome, criptografadas com seu PIN. A IA nunca as recebe.</p>
+      <div id="vaultLocked">
+        <input id="pin" type="password" placeholder="PIN do cofre (mín. 6)" />
+        <button id="unlock">Desbloquear / criar cofre</button>
+      </div>
+      <div id="vaultOpen" class="hidden">
+        <ul id="vaultList"></ul>
+        <input id="vDomain" placeholder="Domínio (ex.: telecontrol.com.br)" />
+        <input id="vUser" placeholder="Usuário" autocomplete="off" />
+        <input id="vPass" type="password" placeholder="Senha" autocomplete="new-password" />
+        <button id="vAdd">Salvar login</button>
+      </div>
+      <p id="vaultMsg" class="muted"></p>
+    </details>
+
+    <details class="card">
+      <summary>Histórico</summary>
+      <ul id="history"></ul>
+    </details>
+  </main>
+  <script src="config.js"></script>
+  <script src="vault.js"></script>
+  <script src="sidepanel.js"></script>
+</body>
+</html>

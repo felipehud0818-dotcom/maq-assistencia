@@ -601,3 +601,12 @@ Repo `vrf165309-alt/systemmaq` clonado em /app; `backend/.env` restaurado com as
 - `_norm_city` + `CITY_ALIASES` (BH, B.H., Belo Hte...) em `_address_parts`; `geo_reasons` no roteiro e no route-state.
 - Removido "Confirmar ponto aqui" (frontend e `technician_onsite` no backend). Agora: motivo em português + "verifique o endereço na OS" + botão "Recalcular localização" (POST /routes/geocode). Mensagem de navegação lista as OSs sem localização validada (`frontend/src/lib/geoReasons.js`).
 
+## 2026-12-11 — Fase 4 (MI Edge Agent + extensão Chrome) entregue
+- `backend/mi_edge_agent.py`: loop de raciocínio no backend (tool calling); ferramentas de navegador (ler, navegar, clicar, digitar, selecionar, rolar, voltar, aguardar, aguardar_texto, extrair_tabelas, preencher_credencial, pedir_usuario, registrar_resultados com deduplicação) + ferramentas internas de leitura do Mastermaq. Risco por ação: leitura / interacao / sensivel / credencial / fora_do_dominio. Conteúdo de página marcado como não confiável. Tarefas persistidas em Mongo `mi_edge_tasks` (log, resultados, domínios, próxima ação); retomada após reinício.
+- Endpoints `/api/mi-edge/*`: tasks (start), step, pause, resume, stop, list, next (fila da Mi), get, extension.zip (manifest com host_permissions só do servidor).
+- Mi chat: nova ação `browser_task` (confirmação) → fila para a extensão.
+- Extensão `backend/mi_edge_extension/` (MV3): painel lateral, login Mastermaq, permissão por site sob demanda, aprovação por ação (sensíveis sempre), pausar/retomar/interromper, histórico, CSV dos resultados, notificações, cofre local AES-GCM + PBKDF2 (PIN) — senha nunca vai ao servidor/modelo; senhas e campos de login fora do snapshot.
+- MiPage: botão discreto "Extensão MI Edge (Chrome)" para baixar o zip.
+- Testes: `tests/test_mi_edge.py` (32 no total). Simulação de paginação OK. Não testado em Chrome real nem no Telecontrol real.
+
+
