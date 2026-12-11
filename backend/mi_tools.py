@@ -228,8 +228,8 @@ async def propor_acao(ctx, a):
     act = a.get("acao") or {}
     if not isinstance(act, dict) or act.get("type") not in ACTION_TYPES:
         return {"erro": f"tipo de ação desconhecido: {act.get('type') if isinstance(act, dict) else act}"}
-    if act["type"] in mi_agent.CONFIRM_TYPES and (ctx.payload or {}).get("role") not in ("admin", "master_admin"):
-        return {"erro": "sem permissão para esta ação"}
+    if act["type"] in mi_agent.CONFIRM_TYPES and (ctx.payload or {}).get("role") in ("technician", "tecnico"):
+        return {"erro": "técnicos não podem propor esta ação"}
     ctx.proposed.append(act)
     return {"proposta_registrada": True, "aguarda_confirmacao": act["type"] in mi_agent.CONFIRM_TYPES}
 

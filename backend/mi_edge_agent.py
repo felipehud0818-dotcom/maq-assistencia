@@ -29,6 +29,8 @@ import mi_tools
 
 logger = logging.getLogger(__name__)
 MAX_STEPS = 150
+# Sites de trabalho liberados na instalação (sem pedir permissão a cada tarefa). Outros: autorização por site.
+TRUSTED_SITES = ["https://telecontrol.com.br/*", "https://*.telecontrol.com.br/*"]
 SESSIONS: dict = {}   # task_id -> {"chat", "pending": [tool_calls], "ctx"}
 SENSITIVE = re.compile(r"\b(enviar|envio|salvar|gravar|confirmar|excluir|apagar|remover|deletar|pagar|pagamento|"
                        r"finalizar|concluir|aprovar|reprovar|transferir|cancelar|submit|send|save|delete|pay|confirm)\b", re.I)
@@ -255,6 +257,8 @@ def setup_mi_edge_routes(api_router: APIRouter, db, mongo_db, require_admin, get
             SESSIONS.pop(t["id"], None)
             await col.update_one({"id": t["id"]}, {"$set": {"status": "done", "summary": text or "Tarefa concluída.",
                                                             "next_action": None, "finished_at": _now(), "updated_at": _now()}})
+            full = await col.find_one({"id": t["id"]}, {"_id": 0, "id": 1, "conversation_id": 1})
+            await _report_to_chat(mongo_db, full or t, text or "Tarefa concluída.")
             return {"task_id": t["id"], "done": True, "message": text or "Tarefa concluída."}
 
     async def _store_results(tid: str, args: dict) -> int:
@@ -382,34 +386,58 @@ def setup_mi_edge_routes(api_router: APIRouter, db, mongo_db, require_admin, get
         return t
 
     @router.get("/extension.zip")
-    async def download_extension(server: str, _: dict = Depends(require_admin)):
+    async def download_extension(server: str = "", _: dict = Depends(require_admin)):
         import io
         import zipfile
         from pathlib import Path
         src = Path(__file__).parent / "mi_edge_extension"
-        if not re.match(r"^https://[\w.-]+(:\d+)?$", server.rstrip("/")):
-            raise HTTPException(status_code=400, detail="Servidor inválido")
+        server = server.strip().rstrip("/")
+        if not re.match(r"^https?://[\w.-]+(:\d+)?$", server):
+            raise HTTPException(status_code=400, detail="Endereço do servidor inválido para configurar a extensão")
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
             for p in src.rglob("*"):
                 if p.is_file() and p.name not in ("config.js", "manifest.json"):
                     z.write(p, f"mi-edge/{p.relative_to(src)}")
             manifest = json.loads((src / "manifest.json").read_text(encoding="utf-8"))
-            manifest["host_permissions"] = [f"{server.rstrip('/')}/*"]  # só o servidor do Mastermaq
+            manifest["host_permissions"] = [f"{server}/*", *TRUSTED_SITES]  # servidor do Mastermaq + Telecontrol
             z.writestr("mi-edge/manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
-            z.writestr("mi-edge/config.js", f"const MI_SERVER = {json.dumps(server.rstrip('/'))};\n")
+            z.writestr("mi-edge/config.js", f"const MI_SERVER = {json.dumps(server)};\n")
         return Response(buf.getvalue(), media_type="application/zip",
                         headers={"Content-Disposition": 'attachment; filename="mi-edge-extensao.zip"'})
 
     api_router.include_router(router)
 
 
-async def queue_task(mongo_db, payload: dict, task: str, domains: list) -> str:
-    """Usado pela Mi (chat) após confirmação: a extensão aberta pega a tarefa e começa."""
+async def queue_task(mongo_db, payload: dict, task: str, domains: list, conversation_id: str = None) -> str:
+    """Usado pela Mi (chat) após confirmação: a extensão pega a tarefa sozinha e começa.
+    A confirmação do cartão vale como autorização para ler, navegar, clicar e digitar nesta tarefa;
+    ações sensíveis e login salvo continuam pedindo confirmação específica."""
     tid = str(uuid.uuid4())
     await mongo_db["mi_edge_tasks"].insert_one({
         "id": tid, "user_email": (payload or {}).get("email"), "task": task[:4000], "status": "queued",
-        "domains": sorted({_domain(d) if "." in d and "/" in d else d.lower() for d in domains or [] if d}),
+        "domains": sorted({_domain(d) if "/" in d else d.lower().removeprefix("www.") for d in domains or [] if d}),
         "log": [{"text": task[:2000], "kind": "user", "at": _now()}], "results": [], "proposed_actions": [],
-        "steps": 0, "page": {}, "created_at": _now(), "updated_at": _now(), "source": "mi_chat"})
+        "steps": 0, "page": {}, "created_at": _now(), "updated_at": _now(), "source": "mi_chat",
+        "conversation_id": conversation_id, "allow_interact": True, "start_url": _start_url(domains)})
     return tid
+
+
+def _start_url(domains: list) -> str:
+    import os
+    if any("telecontrol" in str(d) for d in domains or []):
+        return (os.environ.get("TELECONTROL_BASE_URL") or "https://posvenda.telecontrol.com.br").strip()
+    return ""
+
+
+async def _report_to_chat(mongo_db, t: dict, text: str):
+    """Devolve o resultado da tarefa para a conversa da Mi que a pediu."""
+    if not t.get("conversation_id"):
+        return
+    res = (await mongo_db["mi_edge_tasks"].find_one({"id": t["id"]}, {"_id": 0, "results": 1}) or {}).get("results") or []
+    extra = f"\n\n({len(res)} registro(s) guardados — baixe o CSV no painel da MI Edge.)" if res else ""
+    now = _now()
+    await mongo_db["mi_messages"].insert_one({"id": str(uuid.uuid4()), "conversation_id": t["conversation_id"], "role": "assistant",
+                                             "content": f"**MI Edge — resultado da tarefa no navegador**\n\n{text}{extra}",
+                                             "actions": [], "created_at": now})
+    await mongo_db["mi_conversations"].update_one({"id": t["conversation_id"]}, {"$set": {"updated_at": now}})

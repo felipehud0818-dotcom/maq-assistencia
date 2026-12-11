@@ -15,8 +15,8 @@ _REASONING_PREFIXES = ("gpt-5", "o1", "o3", "o4")
 class MiModelConfig(BaseModel):
     provider: str = "openai"
     model: str = "gpt-5.4"
-    reasoning_effort: Optional[str] = Field(default="medium", pattern="^(minimal|low|medium|high)$")
-    verbosity: Optional[str] = Field(default="medium", pattern="^(low|medium|high)$")
+    reasoning_effort: Optional[str] = Field(default="low", pattern="^(minimal|low|medium|high)$")
+    verbosity: Optional[str] = Field(default="low", pattern="^(low|medium|high)$")
     max_output_tokens: int = Field(default=6000, ge=256, le=32000)
     temperature: Optional[float] = Field(default=None, ge=0, le=2)
     tools_enabled: bool = True

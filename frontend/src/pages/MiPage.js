@@ -112,7 +112,7 @@ const ConversationList = ({ convs, activeId, onSelect, onNew, onDelete, mobileOp
 // Extensão do navegador já configurada para este servidor (instalar em chrome://extensions → Carregar sem compactação).
 const downloadEdgeExtension = async () => {
   try {
-    const server = process.env.REACT_APP_BACKEND_URL;
+    const server = (process.env.REACT_APP_BACKEND_URL || window.location.origin).replace(/\/$/, '');
     const res = await axios.get(`${server}/api/mi-edge/extension.zip`, {
       params: { server }, responseType: 'blob',
       headers: { Authorization: `Bearer ${localStorage.getItem('token')}` },
@@ -123,7 +123,9 @@ const downloadEdgeExtension = async () => {
     a.click();
     toast.success('Extensão baixada. Descompacte e, em chrome://extensions, ative o modo do desenvolvedor e use "Carregar sem compactação".', { duration: 9000 });
   } catch (e) {
-    toast.error('Não foi possível baixar a extensão.');
+    let msg = e?.response?.status === 404 ? 'Recurso ainda não publicado neste ambiente — republique o app.' : '';
+    try { if (!msg && e?.response?.data) msg = JSON.parse(await e.response.data.text()).detail; } catch (_) { /* sem detalhe */ }
+    toast.error(`Não foi possível baixar a extensão${msg ? `: ${msg}` : '.'}`);
   }
 };
 

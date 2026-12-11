@@ -255,9 +255,9 @@ async def execute(db, a: dict, payload: dict = None):
         from server import mongo_db
         if not str(a.get("task") or "").strip():
             raise ValueError("Tarefa vazia")
-        await mi_edge_agent.queue_task(mongo_db, payload, str(a["task"]), a.get("domains") or [])
-        return ("Tarefa enviada para a extensão MI Edge. Abra o painel da MI Edge no Chrome (ícone da extensão) — "
-                "ela começa sozinha e pede sua autorização nas etapas.")
+        await mi_edge_agent.queue_task(mongo_db, payload, str(a["task"]), a.get("domains") or [], a.get("conversation_id"))
+        return ("Tarefa enviada para a extensão MI Edge. Com o Chrome aberto e a extensão instalada, ela começa sozinha "
+                "em até 30 segundos; o resultado volta para esta conversa.")
     if t == "delete_os":
         num = str(a.get("os_number") or "")
         res = await db.service_orders.delete_one({"os_number": num})

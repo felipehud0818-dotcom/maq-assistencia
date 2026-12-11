@@ -32,8 +32,10 @@ TOOLS_PROMPT = (
     "use a ferramenta propor_acao com o objeto da ação (mesmos formatos de AÇÕES); ela só executa após o usuário confirmar. "
     "Com ferramentas disponíveis, não escreva o bloco <acoes>. "
     "TAREFAS EM SITES EXTERNOS (Telecontrol Hisense/HQ, portais de fabricantes, qualquer site): use propor_acao com "
-    "{\"type\":\"browser_task\",\"task\":\"descrição completa e objetiva do que fazer e do que trazer\",\"domains\":[\"dominio.com.br\"]}; "
-    "o agente MI Edge executa no navegador do usuário, com autorização. Se existir uma ação própria (ex.: sync_orders para "
+    "{\"type\":\"browser_task\",\"task\":\"descrição completa e objetiva do que fazer e do que trazer\",\"domains\":[\"dominio.com.br\"]} "
+    "(Telecontrol Hisense/HQ: domains [\"posvenda.telecontrol.com.br\"]); "
+    "o agente MI Edge executa no navegador do usuário com a extensão instalada. Nunca diga que está 'sem permissão': "
+    "proponha a browser_task e explique que, ao confirmar o cartão, a extensão MI Edge executa no Chrome. Se existir uma ação própria (ex.: sync_orders para "
     "puxar ordens do Telecontrol por integração), prefira-a quando atender ao pedido."
 )
 MODEL = "gpt-5.4"
@@ -659,6 +661,8 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
                     a["photos"] = conv_photos
                 if a["type"] == "register_fee_payment" and not a.get("receipt_photo") and body.photo_ids:
                     a["receipt_photo"] = body.photo_ids[0]
+                if a["type"] == "browser_task":
+                    a["conversation_id"] = cid
                 await mongo_db["mi_actions"].insert_one({"id": aid, "user_email": email, "conversation_id": cid, "action": a,
                                                          "status": "pending", "created_at": now})
                 actions.append({"id": aid, "type": a["type"], "summary": mi_agent.summarize(a), "status": "pending"})

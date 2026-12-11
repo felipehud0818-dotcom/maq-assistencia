@@ -14,7 +14,7 @@ import mi_tools  # noqa: E402
 
 def test_reasoning_model_gets_reasoning_params_not_temperature():
     p = mi_config.completion_params(mi_config.MiModelConfig(model="gpt-5.4", temperature=0.3))
-    assert p["reasoning_effort"] == "medium" and "temperature" not in p and p["max_tokens"] == 6000
+    assert p["reasoning_effort"] == "low" and "temperature" not in p and p["max_tokens"] == 6000
 
 
 def test_non_reasoning_model_gets_temperature():

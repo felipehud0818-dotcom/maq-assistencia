@@ -275,10 +275,11 @@ async function resumeTask(queued) {
   // Tarefa enviada pela Mi (queued) ou retomada após pausa/erro/reinício.
   if (queued) {
     const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-    let tabId = tab.id;
+    let tabId = tab?.id;
     const d = (queued.domains || [])[0];
-    if (d && !(hostOf(tab.url) === d || hostOf(tab.url).endsWith(`.${d}`))) {
-      const nt = await chrome.tabs.create({ url: `https://${d}` });
+    const onSite = d && (hostOf(tab?.url) === d || hostOf(tab?.url).endsWith(`.${d}`));
+    if (queued.start_url || (d && !onSite)) {
+      const nt = await chrome.tabs.create({ url: queued.start_url || `https://${d}` });
       tabId = nt.id;
       await sleep(800);
       await waitLoad(tabId);
@@ -299,6 +300,29 @@ async function resumeTask(queued) {
 chrome.notifications.onClicked.addListener(() => {
   if (task?.tabId) chrome.tabs.update(task.tabId, { active: true }).catch(() => {});
 });
+
+// Tarefas enviadas pela Mi começam sozinhas (a confirmação do cartão na Mi é a autorização da tarefa).
+let lastAuto = null;
+async function pollQueue() {
+  if (task && task.status === "running") return;
+  const { token } = await chrome.storage.local.get({ token: "" });
+  if (!token) return;
+  const { task: q } = await api("/mi-edge/tasks/next", null, "GET").catch(() => ({}));
+  if (!q || lastAuto === q.id) return;
+  const origins = (q.domains || []).flatMap((d) => [`https://${d}/*`, `https://*.${d}/*`]);
+  const allowed = !origins.length || (await chrome.permissions.contains({ origins }).catch(() => false));
+  if (!allowed) {
+    notify(`mi-perm-${q.id}`, "MI Edge: autorize o site", `Abra o painel da MI Edge e toque em Iniciar para liberar ${q.domains.join(", ")}.`, { requireInteraction: true });
+    lastAuto = q.id;
+    return;
+  }
+  lastAuto = q.id;
+  notify(`mi-start-${q.id}`, "MI Edge começou uma tarefa da Mi", q.task);
+  resumeTask({ ...q, allowInteract: q.allow_interact !== false });
+}
+chrome.alarms.create("mi-queue", { periodInMinutes: 0.5 });
+chrome.alarms.onAlarm.addListener((a) => { if (a.name === "mi-queue") pollQueue(); });
+chrome.runtime.onStartup.addListener(() => pollQueue());
 
 chrome.storage.local.get("task").then(({ task: saved }) => {
   if (saved) {

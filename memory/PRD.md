@@ -607,6 +607,13 @@ Repo `vrf165309-alt/systemmaq` clonado em /app; `backend/.env` restaurado com as
 - Mi chat: nova ação `browser_task` (confirmação) → fila para a extensão.
 - Extensão `backend/mi_edge_extension/` (MV3): painel lateral, login Mastermaq, permissão por site sob demanda, aprovação por ação (sensíveis sempre), pausar/retomar/interromper, histórico, CSV dos resultados, notificações, cofre local AES-GCM + PBKDF2 (PIN) — senha nunca vai ao servidor/modelo; senhas e campos de login fora do snapshot.
 - MiPage: botão discreto "Extensão MI Edge (Chrome)" para baixar o zip.
+
+## 2026-12-11 — Ajustes MI Edge / latência
+- Produção estava sem a Fase 4 (endpoints /api/mi-edge 404) → erro no download; precisa republicar.
+- Download: usa window.location.origin se REACT_APP_BACKEND_URL vazio; mostra motivo do erro.
+- Extensão: host_permissions padrão do servidor + telecontrol.com.br (sem pedir permissão); tarefas da Mi começam sozinhas (chrome.alarms 30s), abrem TELECONTROL_BASE_URL; resultado volta para a conversa da Mi (`_report_to_chat`).
+- MI: raciocínio/verbosidade padrão "low" (menos espera); prompt não responde mais "sem permissão", propõe browser_task (domínio posvenda.telecontrol.com.br); removida checagem de role redundante em propor_acao.
+
 - Testes: `tests/test_mi_edge.py` (32 no total). Simulação de paginação OK. Não testado em Chrome real nem no Telecontrol real.
 
 
