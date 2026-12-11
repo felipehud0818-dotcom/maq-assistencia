@@ -19,7 +19,8 @@ export function usePlanner(base, { routeId, routeName, orders, onPersistOrders, 
   const key = `rf-route-${routeId}`;
   const local = useRef(JSON.parse(localStorage.getItem(key) || "{}"));
   const [stops, setStops] = useState([]);
-  const [returnToBase, setReturnToBase] = useState(local.current.rtb ?? true);
+  // Retorno à base só por ação explícita do técnico.
+  const [returnToBase, setReturnToBase] = useState(local.current.rtb ?? false);
   const [routes, setRoutes] = useState([]);
   const [selectedRoute, setSelectedRoute] = useState(0);
   const [loading, setLoading] = useState(false);
@@ -96,9 +97,10 @@ export function usePlanner(base, { routeId, routeName, orders, onPersistOrders, 
     (async () => {
       const nums = orders.map((o) => String(o.os_number));
       routeIds.current = nums.map((n) => `os-${n}`);
-      const [infoR, stateR] = await Promise.allSettled([
+      const [infoR, stateR, stopR] = await Promise.allSettled([
         api.post("/os-stops", { os_numbers: nums }),
         sysApi.get(`/tracking/map-state/${routeId}`),
+        sysApi.get(`/tracking/route-state/${routeId}`),
       ]);
       if (!alive) return;
       if (infoR.status === "rejected") toast.error(apiError(infoR.reason));
@@ -109,10 +111,16 @@ export function usePlanner(base, { routeId, routeName, orders, onPersistOrders, 
       const byNum = Object.fromEntries(info.map((i) => [i.os_number, i]));
       const st = local.current.status || {};
       const removed = new Set(local.current.removed || []);
-      const fromRoute = orders.map((o) => osToStop({ ...o, ...(byNum[String(o.os_number)] || {}) }, { order: o, status: o.stop_status === "completed" ? "concluida" : "pendente" }))
+      // Status das OSs: persistência do backend (route-state) é a fonte única; cópia do aparelho só para avulsas.
+      const persisted = stopR.status === "fulfilled" ? (stopR.value.data?.statuses || {}) : null;
+      const osStatus = (o) => {
+        const v = persisted ? persisted[String(o.os_number)] : o.stop_status;
+        return v === "completed" || v === "skipped" ? "concluida" : "pendente";
+      };
+      const fromRoute = orders.map((o) => osToStop({ ...o, ...(byNum[String(o.os_number)] || {}) }, { order: o, status: osStatus(o) }))
         .filter((s) => !removed.has(s.id));
       const extras = (local.current.extras || []).filter((e) => !fromRoute.some((s) => s.id === e.id));
-      const all = [...fromRoute, ...extras].map((s) => ({ ...s, status: st[s.id] || s.status }));
+      const all = [...fromRoute, ...extras].map((s) => (s.os_number ? s : { ...s, status: st[s.id] || s.status }));
       const idx = (local.current.order || []);
       const pos = (s) => { const i = idx.indexOf(s.id); return i >= 0 ? i : 1000 + (s.os_number ? nums.indexOf(s.os_number) : 999); };
       all.sort((a, b) => pos(a) - pos(b));

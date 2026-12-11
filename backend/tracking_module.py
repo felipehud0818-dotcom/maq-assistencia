@@ -17,6 +17,7 @@ from fastapi import APIRouter, HTTPException, Depends, Header
 import jwt
 
 from supabase_db import db
+import stop_state
 
 logger = logging.getLogger(__name__)
 
@@ -131,25 +132,73 @@ async def end_tracking(session: TrackingSession, _: dict = Depends(verify_token)
     return {"status": "completed"}
 
 
-@router.post("/stop-status")
-async def update_stop_status(update: StopStatusUpdate, _: dict = Depends(verify_token)):
-    now = datetime.now(timezone.utc).isoformat()
-    route = await db.routes.find_one({"id": update.route_id}, {"_id": 0})
+async def _route_for(route_id: str, payload: dict) -> dict:
+    from routes_module import _is_own
+    route = await db.routes.find_one({"id": route_id}, {"_id": 0, "id": 1, "orders": 1, "technician": 1, "name": 1, "status": 1})
     if not route:
         raise HTTPException(status_code=404, detail="Route not found")
+    if not _is_own(route.get("technician"), payload):
+        raise HTTPException(status_code=403, detail="Acesso restrito a roteiros do próprio técnico")
+    return route
 
-    orders = route.get("orders", [])
-    for o in orders:
-        if str(o.get("os_number")) == str(update.os_number):
-            o["stop_status"] = update.status
-            o["stop_status_at"] = now
-            break
 
-    await db.routes.update_one(
-        {"id": update.route_id},
-        {"$set": {"orders": orders, "updated_at": now}}
-    )
+def _who(payload: dict) -> str:
+    return (payload or {}).get("email") or (payload or {}).get("name") or ""
+
+
+async def _apply_status(route: dict, os_number: str, status: str, payload: dict, binary: bool = False,
+                        expected_version: Optional[int] = None) -> dict:
+    st = stop_state.norm_status(status)
+    if not st:
+        raise HTTPException(status_code=400, detail=f"Status inválido: {status}")
+    if str(os_number) not in {str(o.get("os_number")) for o in route.get("orders") or []}:
+        raise HTTPException(status_code=404, detail=f"OS {os_number} não pertence ao roteiro")
+    try:
+        return await stop_state.set_status(route, os_number, st, _who(payload), expected_version, binary)
+    except stop_state.VersionConflict as c:
+        raise HTTPException(status_code=409, detail={"message": "Status alterado em outro aparelho", "current": c.current})
+
+
+@router.post("/stop-status")
+async def update_stop_status(update: StopStatusUpdate, payload: dict = Depends(verify_token)):
+    route = await _route_for(update.route_id, payload)
+    await _apply_status(route, update.os_number, update.status, payload, binary=True)
     return {"ok": True}
+
+
+class RouteStopUpdate(BaseModel):
+    route_id: str
+    os_number: str
+    status: str
+    expected_version: Optional[int] = None
+
+
+@router.post("/route-stop")
+async def set_route_stop(body: RouteStopUpdate, payload: dict = Depends(verify_token)):
+    """Grava na hora o status de uma parada (idempotente; 409 se outra tela alterou a versão esperada)."""
+    route = await _route_for(body.route_id, payload)
+    return await _apply_status(route, body.os_number, body.status, payload, expected_version=body.expected_version)
+
+
+@router.get("/route-state/{route_id}")
+async def get_route_state(route_id: str, payload: dict = Depends(verify_token)):
+    """Estado completo da navegação do roteiro, com ou sem sessão ativa: status persistidos,
+    coordenadas aprovadas de cada parada e o próximo destino calculado no backend."""
+    from routes_module import _sync_orders_coords, get_db
+    route = await _route_for(route_id, payload)
+    per = (await stop_state.load_statuses([route_id])).get(route_id)
+    if per is None:
+        per = await stop_state.seed_legacy(route)
+    seq = stop_state.route_sequence(route)
+    statuses = {n: d["stop_status"] for n, d in per.items()}
+    orders = await _sync_orders_coords(get_db(), [dict(o) for o in route.get("orders") or []])
+    stops = [{"os_number": str(o["os_number"]), "status": statuses.get(str(o["os_number"]), "pending"),
+              "version": (per.get(str(o["os_number"])) or {}).get("version", 0),
+              "updated_at": (per.get(str(o["os_number"])) or {}).get("updated_at"),
+              "lat": o.get("lat"), "lng": o.get("lng"), "geo_status": o.get("geo_status"),
+              "nav_allowed": o.get("geo_status") == "approved"} for o in orders if o.get("os_number")]
+    return {"route_id": route_id, "sequence": seq, "statuses": statuses, "stops": stops,
+            "next": stop_state.pick_next_stop(seq, statuses)}
 
 
 @router.get("/config")
@@ -243,19 +292,18 @@ async def get_live_position(route_id: str, _: dict = Depends(verify_token)):
     doc = await mongo_db["tracking_live"].find_one({"route_id": route_id}, {"_id": 0})
     if not doc:
         raise HTTPException(status_code=404, detail="Sem dados de localização para este roteiro")
-    # Pull stop_statuses from the active session for this route (if any)
+    # Status das paradas vêm da persistência própria (não dependem de sessão ativa).
+    per = (await stop_state.load_statuses([route_id])).get(route_id) or {}
+    doc["stop_statuses"] = {n: d["stop_status"] for n, d in per.items()}
     session = await mongo_db["tracking_sessions"].find_one(
         {"route_id": route_id, "active": True},
-        {"_id": 0, "stop_statuses": 1, "technician_name": 1, "started_at": 1, "updated_at": 1}
+        {"_id": 0, "technician_name": 1, "started_at": 1, "updated_at": 1}
     )
     if session:
-        doc["stop_statuses"] = session.get("stop_statuses") or {}
         doc["session_started_at"] = session.get("started_at")
         doc["session_updated_at"] = session.get("updated_at")
         if session.get("technician_name") and not doc.get("technician"):
             doc["technician"] = session["technician_name"]
-    else:
-        doc["stop_statuses"] = {}
     return doc
 
 
@@ -332,14 +380,15 @@ async def current_session(payload: dict = Depends(verify_token)):
 
 @router.post("/session/stop-statuses")
 async def update_stop_statuses(body: StopStatusesUpdate, payload: dict = Depends(verify_token)):
-    """Persist per-OS stop statuses on the session so they survive reloads."""
-    from server import mongo_db
-    user_email = (payload.get("email") or "").lower()
-    now = datetime.now(timezone.utc).isoformat()
-    await mongo_db["tracking_sessions"].update_one(
-        {"user_email": user_email, "route_id": body.route_id, "active": True},
-        {"$set": {"stop_statuses": body.stop_statuses, "updated_at": now}},
-    )
+    """Compatibilidade: grava parada a parada na persistência própria (mescla; nunca apaga as ausentes)."""
+    route = await _route_for(body.route_id, payload)
+    for os_number, st in (body.stop_statuses or {}).items():
+        if stop_state.norm_status(st):
+            try:
+                await _apply_status(route, os_number, st, payload, binary=True)
+            except HTTPException as e:
+                if e.status_code != 404:
+                    raise
     return {"ok": True}
 
 

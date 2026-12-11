@@ -30,6 +30,7 @@ from pydantic import BaseModel, Field
 from typing import List, Optional
 import httpx
 import jwt
+import stop_state
 
 logger = logging.getLogger(__name__)
 
@@ -299,7 +300,7 @@ def _geo_doc(result: dict, source: str, user_id: Optional[str] = None) -> dict:
         "reasons": result.get("reasons") or [],
         "verified_at": _now(),
         "verified_by": user_id,
-        "accuracy_meters": None,  # só preencher com medição real (GPS do aparelho)
+        "accuracy_meters": result.get("accuracy_meters"),  # só com medição real (GPS do aparelho)
     }
     if st == "review" and result.get("lat") is not None:
         doc["candidate"] = {"lat": result["lat"], "lng": result["lng"]}
@@ -461,18 +462,30 @@ async def _audit(db, o: dict, parts: dict, result: dict, source: str):
     except Exception as e:
         logger.warning(f"audit geocode falhou: {e!r}")
 
-
 def _is_own(technician: str, payload: dict) -> bool:
-    """Admin/outros perfis: sempre. Técnico: só se o roteiro é dele (nome completo ou primeiro nome)."""
+    """Admin/outros perfis: sempre. Técnico: acessa roteiros atribuídos a ele."""
     if (payload or {}).get("role") != "technician":
         return True
-    name = (payload.get("name") or "").strip().lower()
-    rt = (technician or "").strip().lower()
-    if not name or not rt:
-        return False
-    first = name.split()[0]
-    return rt == name or rt == first or rt.startswith(first + " ")
 
+    name = (payload.get("name") or "").strip().lower()
+    if not name:
+        return False
+
+    first = name.split()[0]
+
+    assigned_names = [
+        item.strip().lower()
+        for item in (technician or "").split("/")
+        if item.strip()
+    ]
+
+    if not assigned_names:
+        return False
+
+    return any(
+        rt == name or rt == first or rt.startswith(first + " ")
+        for rt in assigned_names
+    )
 
 async def _own_route(db, route_id: str, payload: dict) -> dict:
     route = await db.routes.find_one({"id": route_id}, {"_id": 0})
@@ -503,6 +516,7 @@ async def search_os_in_routes(q: str, payload: dict = Depends(verify_token)):
     # Anti-egress: roteiros e fichas leves das OSs roteirizadas ficam 2 min em mem\u00f3ria.
     if time.time() - _search_cache["ts"] > 120:
         routes = await db.routes.find({}, {"_id": 0}).sort("date", -1).to_list(5000)
+        routes = await stop_state.overlay_routes(routes)
         nums = list({str(o.get("os_number")) for r in routes for o in (r.get("orders") or []) if o.get("os_number")})
         osmap = {}
         for i in range(0, len(nums), 200):
@@ -560,6 +574,7 @@ async def list_routes(payload: dict = Depends(verify_token)):
 
     # Nunca devolver coordenadas antigas armazenadas no documento do roteiro.
     routes = await _sync_routes_coords(db, routes)
+    routes = await stop_state.overlay_routes(routes)
 
     return routes
 
@@ -570,6 +585,7 @@ async def get_route_by_id(route_id: str, payload: dict = Depends(verify_token)):
     route = await _own_route(db, route_id, payload)
     # Complemento atual da OS é só exibição. Coordenadas vêm SEMPRE da geolocalização validada da OS.
     route["orders"] = await _sync_orders_coords(db, route.get("orders") or [], with_complement=True)
+    await stop_state.overlay_routes([route])
     return route
 
 
@@ -684,7 +700,9 @@ class CacheCoordsItem(BaseModel):
     lat: float
     lng: float
     precision: Optional[str] = None  # ignorado: o backend não confia na precisão declarada pelo frontend
-    source: Optional[str] = None     # "manual_confirmed" = usuário posicionou/confirmou o pino no mapa
+    source: Optional[str] = None     # "manual_confirmed" = admin confirmou o pino; "technician_onsite" = técnico no local
+    route_id: Optional[str] = None   # obrigatório para "technician_onsite" (a OS precisa estar no roteiro dele)
+    accuracy: Optional[float] = None # precisão do GPS do aparelho (m)
 
 class CacheCoordsRequest(BaseModel):
     coords: List[CacheCoordsItem]
@@ -1019,10 +1037,19 @@ async def cache_coords(req: CacheCoordsRequest, payload: dict = Depends(verify_t
         parts = _address_parts(o)
         addr_hash = _address_hash(parts)
 
-        if item.source == "manual_confirmed":
-            # Confirmação manual só pode ser feita por administrador.
-            if (payload or {}).get("role") not in {"admin", "master_admin"}:
+        if item.source in ("manual_confirmed", "technician_onsite"):
+            if item.source == "manual_confirmed" and (payload or {}).get("role") not in {"admin", "master_admin"}:
                 raise HTTPException(status_code=403, detail="Somente administradores podem confirmar localização manualmente.")
+            if item.source == "technician_onsite":
+                # Técnico confirma o ponto estando no local: OS do roteiro dele e GPS preciso.
+                if not item.route_id:
+                    raise HTTPException(status_code=400, detail="route_id obrigatório")
+                rt = await _own_route(db, item.route_id, payload)
+                if item.os_number not in {str(x.get("os_number")) for x in rt.get("orders") or []}:
+                    raise HTTPException(status_code=403, detail="OS não pertence a este roteiro")
+                if item.accuracy is None or item.accuracy > 50:
+                    rejected.append({"os_number": item.os_number, "reason": "gps_impreciso", "accuracy": item.accuracy})
+                    continue
             if not parts["city"] or not parts["state"]:
                 rejected.append({"os_number": item.os_number, "reason": "faltando_cidade_ou_uf"})
                 continue
@@ -1056,12 +1083,14 @@ async def cache_coords(req: CacheCoordsRequest, payload: dict = Depends(verify_t
                 rejected.append({"os_number": item.os_number, "reason": "ponto_fora_da_cidade_ou_uf_informada",
                                  "returned_city": reverse_city, "returned_state": reverse_state})
                 continue
-            res = {"status": "approved", "lat": item.lat, "lng": item.lng, "precision": "MANUAL",
+            res = {"status": "approved", "lat": item.lat, "lng": item.lng,
+                   "precision": "MANUAL" if item.source == "manual_confirmed" else "GPS_ONSITE",
                    "formatted_address": reverse.get("formatted_address"), "place_id": reverse.get("place_id"),
-                   "address_hash": addr_hash, "reasons": [], "source": "manual_confirmed"}
-            await _persist_geolocation(db, item.os_number, res, "manual_confirmed", user_id)
-            await _store_geocode_cache(db, parts, res, "manual_confirmed")
-            await _audit(db, o, parts, res, "manual_confirmed")
+                   "address_hash": addr_hash, "reasons": [], "source": item.source,
+                   "accuracy_meters": item.accuracy}
+            await _persist_geolocation(db, item.os_number, res, item.source, user_id)
+            await _store_geocode_cache(db, parts, res, item.source)
+            await _audit(db, o, parts, res, item.source)
             updated += 1
             continue
 

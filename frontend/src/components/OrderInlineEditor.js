@@ -18,6 +18,35 @@ const OS_FIELDS = [
   ['reported_defect', 'Defeito Reclamado', 4, true], ['observations', 'Observações', 4, true],
 ];
 
+const ROUTE_OS_FIELDS = [
+  ['customer_name', 'Nome Completo', 2],
+  ['registration_date', 'Data de Registro'],
+  ['service_type', 'Tipo de Atendimento'],
+  ['product', 'Produto'],
+  ['brand', 'Marca'],
+  ['model', 'Modelo'],
+  ['reported_defect', 'Defeito Reclamado', 4, true],
+  ['email', 'Email'],
+  ['cep', 'CEP'],
+  ['address', 'Endereço', 2],
+  ['number', 'Número'],
+  ['neighborhood', 'Bairro'],
+  ['city', 'Cidade'],
+  ['state', 'UF'],
+  ['complement', 'Complemento', 2],
+];
+
+const ROUTE_PHOTOS = [
+  { id: 1, label: 'Instalação do Produto' },
+  { id: 2, label: 'Instalação do Produto' },
+  { id: 3, label: 'Local onde o Produto está instalado' },
+  { id: 4, label: 'Instalação Elétrica' },
+  { id: 5, label: 'Nº de Série' },
+  { id: 6, label: 'Peça Avariada' },
+  { id: 7, label: 'Defeito/Erro Encontrado' },
+  { id: 8, label: 'Defeito/Erro Encontrado' },
+];
+
 const LAUDO_FIELDS = [
   ['technical_diagnosis', 'Diagnóstico Técnico', 2, true], ['required_parts', 'Peças Necessárias', 2, true],
   ['technician', 'Técnico', 2], ['voltage_f1f2', 'Tensão F1+F2'], ['voltage_f1_terra', 'Tensão F1+Terra'],
@@ -36,8 +65,17 @@ const Field = ({ label, span = 1, multiline, testId, ...props }) => (
   </label>
 );
 
-export const OrderInlineEditor = ({ order, statuses, onPatch, onOpenFull }) => {
-  const { getAuthHeader } = useAuth();
+export const OrderInlineEditor = ({
+  order,
+  statuses,
+  onPatch,
+  onOpenFull,
+  variant = 'default',
+  getAuthHeader: getAuthHeaderProp,
+}) => {
+  const auth = useAuth();
+  const requestHeaders = getAuthHeaderProp || auth.getAuthHeader;
+  const isRoutesVariant = variant === 'routes';
   const [tab, setTab] = useState('os');
   const [draft, setDraft] = useState(order);
   const [saving, setSaving] = useState(false);
@@ -48,7 +86,7 @@ export const OrderInlineEditor = ({ order, statuses, onPatch, onOpenFull }) => {
     if ((order[key] ?? '') === (value ?? '')) return;
     setSaving(true);
     try {
-      await axios.put(`${API}/service-orders/${encodeURIComponent(order.os_number)}`, { [key]: value }, getAuthHeader());
+      await axios.put(`${API}/service-orders/${encodeURIComponent(order.os_number)}`, { [key]: value }, requestHeaders());
       onPatch(order.os_number, { [key]: value });
       setSaved(true);
       setTimeout(() => setSaved(false), 1500);
@@ -64,6 +102,72 @@ export const OrderInlineEditor = ({ order, statuses, onPatch, onOpenFull }) => {
     onBlur: (e) => save(key, e.target.value),
   });
 
+  const savePhoto = async (photoId, value) => {
+    if (!isRoutesVariant || photoId < 1 || photoId > 8) return;
+
+    const key = `photo_${photoId}`;
+
+    setDraft((current) => ({ ...current, [key]: value }));
+
+    try {
+      await axios.put(
+        `${API}/service-orders/${encodeURIComponent(order.os_number)}`,
+        { [key]: value },
+        requestHeaders()
+      );
+
+      onPatch(order.os_number, { [key]: value });
+      setSaved(true);
+      setTimeout(() => setSaved(false), 1500);
+    } catch (error) {
+      toast.error(error.response?.data?.detail || `Falha ao salvar foto ${photoId}`);
+      setDraft((current) => ({ ...current, [key]: order[key] }));
+    }
+  };
+
+  const processRoutePhoto = (photoId, file) => {
+    if (!isRoutesVariant || photoId < 1 || photoId > 8 || !file) return;
+    if (!file.type.startsWith('image/')) {
+      toast.error('Selecione um arquivo de imagem válido');
+      return;
+    }
+
+    const reader = new FileReader();
+
+    reader.onload = (event) => {
+      const img = new Image();
+
+      img.onload = () => {
+        const canvas = document.createElement('canvas');
+        const MAX = 800;
+        let width = img.width;
+        let height = img.height;
+
+        if (width > MAX || height > MAX) {
+          if (width > height) {
+            height = height * MAX / width;
+            width = MAX;
+          } else {
+            width = width * MAX / height;
+            height = MAX;
+          }
+        }
+
+        canvas.width = width;
+        canvas.height = height;
+        canvas.getContext('2d').drawImage(img, 0, 0, width, height);
+
+        savePhoto(photoId, canvas.toDataURL('image/jpeg', 0.7));
+      };
+
+      img.onerror = () => toast.error('Não foi possível processar a imagem');
+      img.src = event.target.result;
+    };
+
+    reader.onerror = () => toast.error('Não foi possível ler o arquivo');
+    reader.readAsDataURL(file);
+  };
+
   const renderFields = (fields) => fields.map(([key, label, span, multiline]) => (
     <Field key={key} label={label} span={span} multiline={multiline} testId={`inline-${key}-${order.os_number}`} {...bind(key)} />
   ));
@@ -72,7 +176,10 @@ export const OrderInlineEditor = ({ order, statuses, onPatch, onOpenFull }) => {
     <div className="mt-3 border-t border-dashed border-gray-200 pt-3" onClick={(e) => e.stopPropagation()} data-testid={`inline-editor-${order.os_number}`}>
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
         <div className="inline-flex rounded-md bg-gray-100 p-0.5 text-xs" role="tablist">
-          {[['os', 'Dados da OS'], ['laudo', 'Dados para Laudo']].map(([k, l]) => (
+          {(isRoutesVariant
+            ? [['os', 'Dados da OS'], ['laudo', 'Dados para Laudo'], ['photos', 'Fotos']]
+            : [['os', 'Dados da OS'], ['laudo', 'Dados para Laudo']]
+          ).map(([k, l]) => (
             <button key={k} type="button" role="tab" onClick={() => setTab(k)} data-testid={`inline-tab-${k}-${order.os_number}`}
               className={`rounded px-3 py-1 font-medium transition-colors ${tab === k ? 'bg-white text-gray-900 shadow-sm' : 'text-gray-500 hover:text-gray-800'}`}>{l}</button>
           ))}
@@ -80,9 +187,17 @@ export const OrderInlineEditor = ({ order, statuses, onPatch, onOpenFull }) => {
         <div className="flex items-center gap-3 text-[11px] text-gray-400">
           {saving && <span className="flex items-center gap-1"><Loader2 className="h-3 w-3 animate-spin" />Salvando</span>}
           {!saving && saved && <span className="flex items-center gap-1 text-green-600"><Check className="h-3 w-3" />Salvo</span>}
-          <button type="button" onClick={() => onOpenFull(order)} className="flex items-center gap-1 text-gray-500 hover:text-gray-900" data-testid={`inline-open-full-${order.os_number}`}>
-            <Maximize2 className="h-3 w-3" />Abrir OS completa
-          </button>
+          {!isRoutesVariant && (
+            <button
+              type="button"
+              onClick={() => onOpenFull(order)}
+              className="flex items-center gap-1 text-gray-500 hover:text-gray-900"
+              data-testid={`inline-open-full-${order.os_number}`}
+            >
+              <Maximize2 className="h-3 w-3" />
+              Abrir OS completa
+            </button>
+          )}
         </div>
       </div>
       <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
@@ -95,17 +210,19 @@ export const OrderInlineEditor = ({ order, statuses, onPatch, onOpenFull }) => {
                 {[...new Set([...(statuses || []), draft.status].filter(Boolean))].map((s) => <option key={s} value={s}>{s}</option>)}
               </select>
             </label>
-            <label className="flex flex-col gap-0.5">
-              <span className="text-[10px] font-medium uppercase tracking-wide text-gray-400">Prioridade</span>
-              <button type="button" data-testid={`inline-priority-${order.os_number}`}
-                onClick={() => { const v = !draft.priority; setDraft((d) => ({ ...d, priority: v })); save('priority', v); }}
-                className={`${inputCls} text-left font-medium ${draft.priority ? 'border-red-300 bg-red-50 text-red-700' : ''}`}>
-                {draft.priority ? 'PRIORITÁRIA' : 'Normal'}
-              </button>
-            </label>
-            {renderFields(OS_FIELDS)}
+            {!isRoutesVariant && (
+              <label className="flex flex-col gap-0.5">
+                <span className="text-[10px] font-medium uppercase tracking-wide text-gray-400">Prioridade</span>
+                <button type="button" data-testid={`inline-priority-${order.os_number}`}
+                  onClick={() => { const v = !draft.priority; setDraft((d) => ({ ...d, priority: v })); save('priority', v); }}
+                  className={`${inputCls} text-left font-medium ${draft.priority ? 'border-red-300 bg-red-50 text-red-700' : ''}`}>
+                  {draft.priority ? 'PRIORITÁRIA' : 'Normal'}
+                </button>
+              </label>
+            )}
+            {renderFields(isRoutesVariant ? ROUTE_OS_FIELDS : OS_FIELDS)}
           </>
-        ) : (
+        ) : tab === 'laudo' ? (
           <>
             <label className="flex flex-col gap-0.5 sm:col-span-2">
               <span className="text-[10px] font-medium uppercase tracking-wide text-gray-400">Instalação Correta?</span>
@@ -116,8 +233,67 @@ export const OrderInlineEditor = ({ order, statuses, onPatch, onOpenFull }) => {
               </select>
             </label>
             {renderFields(LAUDO_FIELDS)}
-            <p className="col-span-full text-[11px] text-gray-400">Fotos e assinatura ficam em “Abrir OS completa”.</p>
+            {!isRoutesVariant && (
+              <p className="col-span-full text-[11px] text-gray-400">
+                Fotos e assinatura ficam em “Abrir OS completa”.
+              </p>
+            )}
           </>
+        ) : null}
+
+        {isRoutesVariant && tab === 'photos' && (
+          <div className="col-span-full grid grid-cols-2 gap-3 sm:grid-cols-4">
+            {ROUTE_PHOTOS.map((photo) => {
+              const key = `photo_${photo.id}`;
+              const currentPhoto = draft[key];
+
+              return (
+                <div key={photo.id} className="min-w-0">
+                  <div className="mb-1 text-[10px] font-medium uppercase tracking-wide text-gray-500">
+                    Foto {photo.id} – {photo.label}
+                  </div>
+
+                  {currentPhoto ? (
+                    <img
+                      src={currentPhoto}
+                      alt={`Foto ${photo.id} - ${photo.label}`}
+                      className="h-28 w-full rounded-md border border-gray-200 bg-white object-cover"
+                    />
+                  ) : (
+                    <div className="flex h-28 items-center justify-center rounded-md border border-dashed border-gray-300 bg-white text-xs text-gray-400">
+                      Sem foto
+                    </div>
+                  )}
+
+                  <label className="mt-2 block cursor-pointer rounded-md border border-gray-200 bg-white px-2 py-1.5 text-center text-xs font-medium text-gray-700 hover:bg-gray-50">
+                    {currentPhoto ? 'Substituir foto' : 'Adicionar foto'}
+                    <input
+                      type="file"
+                      accept="image/*"
+                      className="hidden"
+                      data-testid={`route-photo-input-${photo.id}-${order.os_number}`}
+                      onChange={(event) => {
+                        const file = event.target.files?.[0];
+                        if (file) processRoutePhoto(photo.id, file);
+                        event.target.value = '';
+                      }}
+                    />
+                  </label>
+
+                  {currentPhoto && (
+                    <button
+                      type="button"
+                      className="mt-1 w-full rounded-md px-2 py-1 text-xs text-red-600 hover:bg-red-50"
+                      data-testid={`route-photo-remove-${photo.id}-${order.os_number}`}
+                      onClick={() => savePhoto(photo.id, null)}
+                    >
+                      Remover foto
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
         )}
       </div>
     </div>

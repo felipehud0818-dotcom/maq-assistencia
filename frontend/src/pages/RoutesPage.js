@@ -19,6 +19,7 @@ import { Slider } from '../components/ui/slider';
 import { toast } from 'sonner';
 import { supabase } from '../lib/supabase';
 import { GoogleMap, useJsApiLoader } from '@react-google-maps/api';
+import { OrderInlineEditor } from '../components/OrderInlineEditor';
 import {
   Plus, Search, MapPin, Loader2, Trash2, Copy, Printer, Route, ArrowUpDown,
   ChevronDown, ChevronUp, Phone, Navigation, Clock, X, Pencil, MessageCircle, Map as MapIcon, ExternalLink, AlertTriangle, Square, RefreshCw
@@ -273,6 +274,12 @@ const BASE_LNG = -43.9420748;
 const hasCoords = (o) => o != null && o.lat != null && o.lng != null && o.lat !== '' && o.lng !== ''
   && Number.isFinite(Number(o.lat)) && Number.isFinite(Number(o.lng));
 const MAX_ROUTE_OS = 9;
+// Mesma regra do backend (stop_state.pick_next_stop): em atendimento > 1ª pendente na sequência. Nunca a base.
+const DONE_STATUSES = ['completed', 'skipped'];
+const pickNextStop = (sorted, statuses) =>
+  sorted.find(o => statuses[o.os_number] === 'in_progress')
+  || sorted.find(o => !DONE_STATUSES.includes(statuses[o.os_number]));
+const isApprovedStop = (o) => !!o && o.geo_status === 'approved' && hasCoords(o);
 const WEEKDAYS = ['DOMINGO', 'SEGUNDA-FEIRA', 'TERÇA-FEIRA', 'QUARTA-FEIRA', 'QUINTA-FEIRA', 'SEXTA-FEIRA', 'SÁBADO'];
 const weekdayName = (iso) => (iso ? WEEKDAYS[new Date(`${iso}T12:00:00`).getDay()] : 'ROTEIRO');
 
@@ -436,6 +443,28 @@ const RouteMapDialog = ({ open, onClose, orders, routeName, token, routeId, user
     cam.active = false;
   };
 
+  // Estado persistido do roteiro (independe da sessão de GPS): status + coordenadas aprovadas.
+  const [serverGeo, setServerGeo] = useState({});
+  const persistedRef = useRef({});
+  const loadedRef = useRef(false);
+  const authCfg = token ? { headers: { Authorization: `Bearer ${token}` } } : {};
+  const loadRouteState = useCallback(async () => {
+    if (!routeId) return;
+    try {
+      const { data } = await axios.get(`${API}/tracking/route-state/${routeId}`, token ? { headers: { Authorization: `Bearer ${token}` } } : {});
+      persistedRef.current = { ...(data.statuses || {}) };
+      setStopStatuses(data.statuses || {});
+      setServerGeo(Object.fromEntries((data.stops || []).map(s => [s.os_number, s])));
+      loadedRef.current = true;
+    } catch (_) { /* tenta de novo no próximo flush/online */ }
+  }, [routeId, token]);
+  // Ponto aprovado da parada: o mesmo para mapa interno, navegação, Google Maps e Waze.
+  const approvedPoint = useCallback((o) => {
+    const g = o && serverGeo[String(o.os_number)];
+    if (g) return g.nav_allowed ? g : null;
+    return isApprovedStop(o) ? o : null;
+  }, [serverGeo]);
+
   // Keep refs in sync with state
   useEffect(() => { followModeRef.current = followMode; }, [followMode]);
   useEffect(() => { voiceEnabledRef.current = voiceEnabled; }, [voiceEnabled]);
@@ -444,15 +473,14 @@ const RouteMapDialog = ({ open, onClose, orders, routeName, token, routeId, user
   useEffect(() => {
     if (!open || !routeId) return;
     const headers = token ? { headers: { Authorization: `Bearer ${token}` } } : {};
+    loadedRef.current = false;
+    loadRouteState();
 
     if (isTechnician) {
-      // Try to resume any active session for this route
+      // Sessão só retoma o GPS; os status vêm de /tracking/route-state.
       axios.get(`${API}/tracking/session/current`, headers).then(res => {
         const ses = res.data?.session;
         if (ses && ses.route_id === routeId) {
-          if (ses.stop_statuses && Object.keys(ses.stop_statuses).length) {
-            setStopStatuses(ses.stop_statuses);
-          }
           // Auto-resume geolocation watch if it was active
           // (we set the flag here; user can press button to stop)
           if (ses.active && !watchIdRef.current) {
@@ -466,7 +494,14 @@ const RouteMapDialog = ({ open, onClose, orders, routeName, token, routeId, user
       // + fetch inicial e fallback a cada 30s (late joiners / canal caído).
       const adminLineRef = { current: null };
       let lastLive = {};
+      let lastPosTs = 0;
       const applyLive = (patch) => {
+        // Descarta posições antigas / fora de ordem (broadcast x polling).
+        const ts = patch.timestamp || (patch.updated_at ? Date.parse(patch.updated_at) : 0);
+        if (patch.lat != null && ts) {
+          if (ts < lastPosTs) { const { lat, lng, heading, ...rest } = patch; patch = rest; }
+          else lastPosTs = ts;
+        }
         lastLive = { ...lastLive, ...patch };
         const live = lastLive;
         try {
@@ -539,7 +574,12 @@ const RouteMapDialog = ({ open, onClose, orders, routeName, token, routeId, user
         } catch (_) { /* 404 expected when tech not started yet */ }
       };
       pollLive();
-      adminLivePollRef.current = setInterval(pollLive, 30000);
+      // Realtime é o canal principal; sem ele, polling rápido (3s). Com ele, conferência a cada 15s.
+      let chanOk = false;
+      let tick = 0;
+      adminLivePollRef.current = setInterval(() => { tick += 1; if (!chanOk || tick % 5 === 0) pollLive(); }, 3000);
+      const onOnline = () => pollLive();
+      window.addEventListener('online', onOnline);
       let adminChannel = null;
       if (supabase) {
         adminChannel = supabase.channel(`tracking-${routeId}`)
@@ -547,12 +587,13 @@ const RouteMapDialog = ({ open, onClose, orders, routeName, token, routeId, user
           .on('broadcast', { event: 'nav' }, ({ payload }) => applyLive(payload))
           .on('broadcast', { event: 'statuses' }, ({ payload }) => applyLive(payload))
           .on('broadcast', { event: 'end' }, () => applyLive({ active: false }))
-          .subscribe();
+          .subscribe((st) => { chanOk = st === 'SUBSCRIBED'; });
       }
       const teardown = () => {
         if (adminLineRef.current) { adminLineRef.current.setMap(null); adminLineRef.current = null; }
       };
       return () => {
+        window.removeEventListener('online', onOnline);
         if (adminChannel) supabase.removeChannel(adminChannel);
         if (adminLivePollRef.current) { clearInterval(adminLivePollRef.current); adminLivePollRef.current = null; }
         if (adminLiveMarkerRef.current) { adminLiveMarkerRef.current.setMap(null); adminLiveMarkerRef.current = null; }
@@ -564,22 +605,58 @@ const RouteMapDialog = ({ open, onClose, orders, routeName, token, routeId, user
     // auto-resume → cycling locationActive on/off. The admin pollLive accesses
     // `orders` via closure only as a fallback when nav_path is missing.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, routeId, token, isTechnician]);
+  }, [open, routeId, token, isTechnician, loadRouteState]);
 
-  // Persist stop_statuses on backend (debounced 800ms) so they survive reload
-  const stopStatusesPersistRef = useRef(null);
+  // Grava IMEDIATAMENTE cada parada alterada (idempotente). Sem rede: fica pendente e reenvia.
+  const flushingRef = useRef(false);
+  const flushStatuses = useCallback(async () => {
+    if (!isTechnician || !routeId || !loadedRef.current || flushingRef.current) return;
+    const cur = stopStatusesRef.current;
+    const changed = Object.keys(cur).filter(k => cur[k] && cur[k] !== (persistedRef.current[k] || 'pending'));
+    if (!changed.length) return;
+    flushingRef.current = true;
+    channelRef.current?.send({ type: 'broadcast', event: 'statuses', payload: { stop_statuses: cur } });
+    try {
+      for (const k of changed) {
+        try {
+          await axios.post(`${API}/tracking/route-stop`, { route_id: routeId, os_number: String(k), status: cur[k] },
+            token ? { headers: { Authorization: `Bearer ${token}` } } : {});
+          persistedRef.current = { ...persistedRef.current, [k]: cur[k] };
+        } catch (e) {
+          const code = e?.response?.status;
+          if (code === 409) { await loadRouteState(); return; }
+          if (code && code < 500) { persistedRef.current = { ...persistedRef.current, [k]: cur[k] }; continue; }
+          return; // rede/servidor: reenvia no próximo ciclo
+        }
+      }
+    } finally { flushingRef.current = false; }
+  }, [isTechnician, routeId, token, loadRouteState]);
+  useEffect(() => { if (open) flushStatuses(); }, [stopStatuses, open, flushStatuses]);
   useEffect(() => {
-    if (!isTechnician || !routeId || !open) return;
-    if (Object.keys(stopStatuses).length === 0) return;
-    if (stopStatusesPersistRef.current) clearTimeout(stopStatusesPersistRef.current);
-    stopStatusesPersistRef.current = setTimeout(() => {
-      channelRef.current?.send({ type: 'broadcast', event: 'statuses', payload: { stop_statuses: stopStatuses } });
-      axios.post(`${API}/tracking/session/stop-statuses`, {
-        route_id: routeId, stop_statuses: stopStatuses
-      }, token ? { headers: { Authorization: `Bearer ${token}` } } : {}).catch(() => {});
-    }, 800);
-    return () => { if (stopStatusesPersistRef.current) clearTimeout(stopStatusesPersistRef.current); };
-  }, [stopStatuses, isTechnician, routeId, open, token]);
+    if (!open || !isTechnician) return undefined;
+    const t = setInterval(flushStatuses, 5000);
+    const onOnline = () => { if (!loadedRef.current) loadRouteState(); else flushStatuses(); };
+    window.addEventListener('online', onOnline);
+    return () => { clearInterval(t); window.removeEventListener('online', onOnline); };
+  }, [open, isTechnician, flushStatuses, loadRouteState]);
+
+  // Técnico no local confirma o ponto da OS sem localização aprovada (GPS ≤ 50 m, validado no backend).
+  const confirmHere = useCallback((o) => {
+    if (!navigator.geolocation) { toast.error('Geolocalização não suportada'); return; }
+    navigator.geolocation.getCurrentPosition(async (pos) => {
+      const { latitude, longitude, accuracy } = pos.coords;
+      if (!(accuracy <= 50)) { toast.error(`GPS impreciso (${Math.round(accuracy)} m). Fique na frente do imóvel e tente de novo.`); return; }
+      if (!window.confirm(`Confirmar que você está no endereço da OS ${o.os_number}? Este ponto será usado em todas as navegações.`)) return;
+      try {
+        const { data } = await axios.post(`${API}/routes/cache-coords`, { coords: [{
+          os_number: String(o.os_number), lat: latitude, lng: longitude, accuracy, source: 'technician_onsite', route_id: routeId,
+        }] }, authCfg);
+        if (data.updated) { toast.success('Ponto confirmado'); loadRouteState(); }
+        else toast.error(`Ponto recusado: ${(data.rejected?.[0]?.reason || 'verifique o endereço').replace(/_/g, ' ')}`);
+      } catch (e) { toast.error(e?.response?.data?.detail || 'Não foi possível confirmar o ponto'); }
+    }, () => toast.error('Não foi possível obter sua localização'), { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 });
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [routeId, token, loadRouteState]);
 
   const cleanup = () => {
     markersRef.current.forEach(m => m.setMap(null));
@@ -613,24 +690,16 @@ const RouteMapDialog = ({ open, onClose, orders, routeName, token, routeId, user
 
   const parseDuration = (durStr) => parseInt((durStr || '0').replace('s', ''), 10) || 0;
 
-  const buildNavUrl = useCallback((sorted) => {
-    const baseCoord = `${BASE_LAT},${BASE_LNG}`;
-    const points = [baseCoord, ...sorted.map(o => {
-      if (hasCoords(o)) return `${o.lat},${o.lng}`;
-      return normalizeAddressForMaps(o);
-    }), baseCoord];
-    return `https://www.google.com/maps/dir/${points.map(p => encodeURIComponent(p)).join('/')}`;
-  }, []);
-
+  // Só coordenada aprovada (nunca texto: o Google/Waze não reinterpretam o endereço). Sem ponto → null.
   const buildStopNavUrl = (order) => {
-    if (hasCoords(order)) return `https://www.google.com/maps/search/?api=1&query=${order.lat},${order.lng}`;
-    const full = normalizeAddressForMaps(order);
-    return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(full)}`;
+    const p = approvedPoint(order);
+    return p ? `https://www.google.com/maps/dir/?api=1&destination=${p.lat},${p.lng}&travelmode=driving` : null;
   };
 
-  const buildStopWazeUrl = (order) => (hasCoords(order)
-    ? `https://waze.com/ul?ll=${order.lat},${order.lng}&navigate=yes`
-    : `https://waze.com/ul?q=${encodeURIComponent(normalizeAddressForMaps(order))}&navigate=yes`);
+  const buildStopWazeUrl = (order) => {
+    const p = approvedPoint(order);
+    return p ? `https://waze.com/ul?ll=${p.lat},${p.lng}&navigate=yes` : null;
+  };
 
   // Returns the minimum distance (meters) from a point to a polyline path (array of {lat,lng}).
   // Perpendicular point-to-polyline distance (meters). Antes só mediamos
@@ -690,15 +759,17 @@ const RouteMapDialog = ({ open, onClose, orders, routeName, token, routeId, user
     if (!map || !window.google?.maps) { return; }
     if (!routeData?.sorted) { return; }
 
-    const nextStop = routeData.sorted.find(o => {
-      const status = stopStatuses[o.os_number];
-      return !status || status === 'pending' || status === 'arrived' || status === 'in_transit';
-    });
-    if (!nextStop || !nextStop.os_number) {
+    const nextStop = pickNextStop(routeData.sorted, stopStatuses);
+    if (!nextStop || !nextStop.os_number || !approvedPoint(nextStop)) {
       if (navPolylineRef.current) { navPolylineRef.current.setMap(null); navPolylineRef.current = null; }
       if (navPulseRef.current) { navPulseRef.current.setMap(null); navPulseRef.current = null; }
       navSegmentsRef.current.forEach(p => p.setMap(null));
       navSegmentsRef.current = [];
+      currentNavPathRef.current = [];
+      currentNavTargetRef.current = nextStop?.os_number || null;
+      setNextInstruction(!nextStop
+        ? 'Roteiro finalizado — todas as paradas concluídas'
+        : `OS ${nextStop.os_number} sem localização validada — confirme o ponto no local`);
       return;
     }
 
@@ -869,7 +940,7 @@ const RouteMapDialog = ({ open, onClose, orders, routeName, token, routeId, user
       if (!hasExistingRoute) setNextInstruction('Erro ao calcular rota - tentando novamente...');
       console.warn('[NavLine] /nav-leg failed', e?.response?.status);
     }
-  }, [routeData, stopStatuses, routeId, isTechnician, token, userName]);
+  }, [routeData, stopStatuses, routeId, isTechnician, token, userName, approvedPoint]);
 
   // Animate marker smoothly between positions
   const animateMarker = useCallback((marker, fromLat, fromLng, toLat, toLng, heading) => {
@@ -966,9 +1037,21 @@ const RouteMapDialog = ({ open, onClose, orders, routeName, token, routeId, user
       // the realtime handshake — making "Iniciar Navegação" feel laggy.
       setTimeout(() => {
         try {
-          const channel = supabase.channel(`tracking-${routeId}`);
-          channel.subscribe();
-          channelRef.current = channel;
+          // Reconexão automática: canal caiu → recria em 3s enquanto a navegação estiver ativa.
+          const openChannel = () => {
+            const channel = supabase.channel(`tracking-${routeId}`);
+            channel.subscribe((st) => {
+              if (['CHANNEL_ERROR', 'TIMED_OUT'].includes(st) && channelRef.current === channel) {
+                setTimeout(() => {
+                  if (channelRef.current !== channel || watchIdRef.current === null) return;
+                  supabase.removeChannel(channel);
+                  openChannel();
+                }, 3000);
+              }
+            });
+            channelRef.current = channel;
+          };
+          openChannel();
         } catch (_) { /* ignore */ }
       }, 0);
       axios.post(`${API}/tracking/start`, { route_id: routeId, technician: '' }, token ? { headers: { Authorization: `Bearer ${token}` } } : {}).catch(() => {});
@@ -988,6 +1071,8 @@ const RouteMapDialog = ({ open, onClose, orders, routeName, token, routeId, user
         const speed = (pos.coords.speed || 0) * 3.6;
         const accuracy = pos.coords.accuracy; // metros, menor = mais preciso
         const nowTs = pos.timestamp || Date.now();
+        // Leitura antiga / fora de ordem.
+        if (lastFixTsRef.current && nowTs < lastFixTsRef.current) return;
 
         // ─── Filtro 1: GPS impreciso ───
         // Celulares em prédios ou com GPS frio devolvem fixes de 150-500m de
@@ -1085,12 +1170,15 @@ const RouteMapDialog = ({ open, onClose, orders, routeName, token, routeId, user
           });
         }
 
-        // Save breadcrumb to backend (every 10 seconds via throttle)
+        // Breadcrumb a cada 10s; posição ao vivo (fallback do Realtime) a cada 2s.
         if (routeId && Date.now() - (prevPosRef.current?._lastBreadcrumb || 0) > 10000) {
           prevPosRef.current._lastBreadcrumb = Date.now();
           axios.post(`${API}/tracking/breadcrumb`, {
             route_id: routeId, lat: newLat, lng: newLng, heading, speed
           }, token ? { headers: { Authorization: `Bearer ${token}` } } : {}).catch(() => {});
+        }
+        if (routeId && Date.now() - (prevPosRef.current?._lastLive || 0) > 2000) {
+          prevPosRef.current._lastLive = Date.now();
 
           // Also upsert live position (for admin live-mirror & public tracking pages).
           // Find which OS is currently being attended or transit-targeted.
@@ -1125,10 +1213,7 @@ const RouteMapDialog = ({ open, onClose, orders, routeName, token, routeId, user
         // Hysteresis: require consecutive off-route readings to avoid spurious recalcs
         const streak = (prevPosRef.current?._offRouteStreak || 0) + (isOffRoute ? 1 : 0);
         if (prevPosRef.current) prevPosRef.current._offRouteStreak = isOffRoute ? streak : 0;
-        const upcoming = routeData?.sorted?.find(o => {
-          const status = stopStatusesRef.current[o.os_number];
-          return !status || status === 'pending' || status === 'arrived' || status === 'in_transit';
-        });
+        const upcoming = pickNextStop(routeData?.sorted || [], stopStatusesRef.current);
         const targetChanged = upcoming && upcoming.os_number !== currentNavTargetRef.current;
         const noLineYet = !navPolylineRef.current && navSegmentsRef.current.length === 0;
         const elapsed = now - lastNav;
@@ -1147,8 +1232,9 @@ const RouteMapDialog = ({ open, onClose, orders, routeName, token, routeId, user
         // Geofencing: auto-detect arrival at stops (within 100m)
         if (routeData?.sorted) {
           routeData.sorted.forEach((os) => {
-            if (hasCoords(os)) {
-              const dist = haversine(newLat, newLng, os.lat, os.lng);
+            const ap = approvedPoint(os);
+            if (ap) {
+              const dist = haversine(newLat, newLng, Number(ap.lat), Number(ap.lng));
               if (dist < 100) {
                 setStopStatuses(prev => {
                   if (!prev[os.os_number] || prev[os.os_number] === 'pending') {
@@ -1172,7 +1258,7 @@ const RouteMapDialog = ({ open, onClose, orders, routeName, token, routeId, user
 
     // Announce start
     speakInstruction('Navegação iniciada', true);
-  }, [routeId, token, animateMarker, checkVoiceNavigation, routeData, updateNavLine, isTechnician, userName, startCameraLoop]);
+  }, [routeId, token, animateMarker, checkVoiceNavigation, routeData, updateNavLine, isTechnician, userName, startCameraLoop, approvedPoint]);
 
   // Polling leve de trânsito/ETA a cada 20s (não redesenha a rota se a geometria não mudou).
   updateNavLineRef.current = updateNavLine;
@@ -1544,7 +1630,7 @@ const RouteMapDialog = ({ open, onClose, orders, routeName, token, routeId, user
     [arr[i], arr[i + dir]] = [arr[i + dir], arr[i]];
     onReorder(arr.map((o, idx) => ({ ...o, sequence: idx + 1 })));
   };
-  const navTarget = sorted.find(o => ['pending', 'arrived', 'in_transit', undefined].includes(stopStatuses[o.os_number]));
+  const navTarget = pickNextStop(sorted, stopStatuses);
   // Avança (pula a OS atual) ou volta para a OS anterior durante a navegação.
   const shiftTarget = (dir) => {
     const idx = navTarget ? sorted.indexOf(navTarget) : sorted.length;
@@ -1611,7 +1697,7 @@ const RouteMapDialog = ({ open, onClose, orders, routeName, token, routeId, user
             <div className="flex items-center gap-1.5">
               <button onClick={() => shiftTarget(-1)} className="bg-white/20 hover:bg-white/30 px-3 py-1.5 rounded text-xs font-medium" data-testid="nav-prev-os">◀ Anterior</button>
               <button onClick={() => shiftTarget(1)} disabled={!navTarget} className="bg-white/20 hover:bg-white/30 px-3 py-1.5 rounded text-xs font-medium disabled:opacity-40" data-testid="nav-next-os">Pular ▶</button>
-              {navTarget && (
+              {navTarget && buildStopWazeUrl(navTarget) && (
                 <a href={buildStopWazeUrl(navTarget)} target="_blank" rel="noopener noreferrer" className="bg-white text-blue-700 px-3 py-1.5 rounded text-xs font-semibold" data-testid="nav-waze">Waze</a>
               )}
             {!followMode && (
@@ -1718,8 +1804,15 @@ const RouteMapDialog = ({ open, onClose, orders, routeName, token, routeId, user
                         >
                           Ver OS
                         </button>
-                        <a href={buildStopNavUrl(o)} target="_blank" rel="noopener noreferrer" className={`${BTN} bg-white border border-blue-300 text-blue-700`} data-testid={`map-gmaps-${o.os_number}`}>Maps</a>
-                        <a href={buildStopWazeUrl(o)} target="_blank" rel="noopener noreferrer" className={`${BTN} bg-sky-500 text-white`} data-testid={`map-waze-${o.os_number}`}>Waze</a>
+                        {approvedPoint(o) ? (<>
+                          <a href={buildStopNavUrl(o)} target="_blank" rel="noopener noreferrer" className={`${BTN} bg-white border border-blue-300 text-blue-700`} data-testid={`map-gmaps-${o.os_number}`}>Maps</a>
+                          <a href={buildStopWazeUrl(o)} target="_blank" rel="noopener noreferrer" className={`${BTN} bg-sky-500 text-white`} data-testid={`map-waze-${o.os_number}`}>Waze</a>
+                        </>) : (<>
+                          <span className={`${BTN} bg-amber-100 text-amber-800 border border-amber-300`} data-testid={`map-geo-pending-${o.os_number}`}>Local pendente de validação</span>
+                          {isTechnician && (
+                            <button onClick={() => confirmHere(o)} className={`${BTN} bg-amber-600 text-white hover:bg-amber-700`} data-testid={`map-confirm-here-${o.os_number}`}>Confirmar ponto aqui</button>
+                          )}
+                        </>)}
                         {/* Compartilhar localização — SEMPRE visível: usuário pode
                            gerar o link antes mesmo de iniciar navegação e
                            enviar ao cliente por WhatsApp (Uber-like). */}
@@ -1807,11 +1900,13 @@ const RouteMapDialog = ({ open, onClose, orders, routeName, token, routeId, user
                         )}
                       </div>
                     </div>
-                    <a href={buildStopNavUrl(o)} target="_blank" rel="noopener noreferrer"
-                      className="opacity-0 group-hover:opacity-100 transition-opacity shrink-0 mt-1"
-                      title="Navegar até este endereço">
-                      <Navigation className="h-3.5 w-3.5 text-blue-500" />
-                    </a>
+                    {approvedPoint(o) && (
+                      <a href={buildStopNavUrl(o)} target="_blank" rel="noopener noreferrer"
+                        className="opacity-0 group-hover:opacity-100 transition-opacity shrink-0 mt-1"
+                        title="Navegar até este endereço">
+                        <Navigation className="h-3.5 w-3.5 text-blue-500" />
+                      </a>
+                    )}
                   </div>
                   );
                 })}
@@ -3632,6 +3727,46 @@ const ViewRouteModal = ({ open, onClose, route, token, onUpdated, technicianName
   const [showMapDialog, setShowMapDialog] = useState(false);
   const [quickViewOS, setQuickViewOS] = useState(null);
   const [etaValues, setEtaValues] = useState({});
+  const [expandedOrderDetails, setExpandedOrderDetails] = useState({});
+  const [orderDetails, setOrderDetails] = useState({});
+  const [loadingOrderDetails, setLoadingOrderDetails] = useState({});
+  const [orderDetailsError, setOrderDetailsError] = useState({});
+
+  // Carregar os detalhes da ordem
+
+  const toggleOrderDetails = async (osNumber) => {
+  const isExpanded = !!expandedOrderDetails[osNumber];
+
+  setExpandedOrderDetails(prev => ({
+    ...prev,
+    [osNumber]: !prev[osNumber]
+  }));
+
+  // Se estiver recolhendo, ou se os dados já estiverem carregados, não busca novamente.
+  if (isExpanded || orderDetails[osNumber] || loadingOrderDetails[osNumber]) {
+    return;
+  }
+
+  setLoadingOrderDetails(prev => ({ ...prev, [osNumber]: true }));
+  setOrderDetailsError(prev => ({ ...prev, [osNumber]: false }));
+
+  try {
+    const res = await axios.get(
+      `${API}/service-orders/${encodeURIComponent(osNumber)}?include_photos=1`,
+      getAuthHeader()
+    );
+
+    setOrderDetails(prev => ({
+      ...prev,
+      [osNumber]: res.data
+    }));
+  } catch (error) {
+    console.error(`Erro ao carregar detalhes da OS ${osNumber}:`, error);
+    setOrderDetailsError(prev => ({ ...prev, [osNumber]: true }));
+  } finally {
+    setLoadingOrderDetails(prev => ({ ...prev, [osNumber]: false }));
+  }
+};
 
   // Re-fetch route data when modal opens to get latest OS data
   const refreshRouteData = useCallback(async () => {
@@ -3768,49 +3903,26 @@ const ViewRouteModal = ({ open, onClose, route, token, onUpdated, technicianName
       (a, b) => Number(a.sequence || 0) - Number(b.sequence || 0)
     );
 
-    const stops = sortedOrders.map((o) => {
-      const lat = o.lat ?? o.latitude ?? o.latitud;
-      const lng = o.lng ?? o.longitude ?? o.longitud;
-      const hasCoordinates = lat !== null && lat !== undefined && lat !== '' &&
-        lng !== null && lng !== undefined && lng !== '' &&
-        Number.isFinite(Number(lat)) && Number.isFinite(Number(lng));
-
-      // Se não houver coordenadas, monta o endereço completo da OS.
-      const address = [
-        o.address || o.endereco,
-        o.number || o.numero,
-        o.neighborhood || o.bairro,
-        o.city || o.cidade,
-        o.state || o.estado,
-      ].filter((part) => part !== null && part !== undefined && String(part).trim())
-        .join(', ');
-
-      if (hasCoordinates) return `${Number(lat)},${Number(lng)}`;
-      return address || null;
-    }).filter(Boolean);
-
+    // Só paradas pendentes com coordenada APROVADA (mesma do mapa interno). Sem texto e sem volta à base.
+    const open = sortedOrders.filter((o) => !DONE_STATUSES.includes(o.stop_status));
+    const blocked = open.filter((o) => !isApprovedStop(o));
+    const stops = open.filter(isApprovedStop).map((o) => `${Number(o.lat)},${Number(o.lng)}`);
+    if (blocked.length) {
+      toast.warning(`Fora da navegação (local pendente de validação): OS ${blocked.map((o) => o.os_number).join(', ')}`, { duration: 7000 });
+    }
     if (!stops.length) {
-      toast.error('As OS não têm coordenadas nem endereço completo. Verifique os dados do roteiro.');
+      toast.error('Nenhuma parada pendente com localização validada.');
       return;
     }
 
-    // O Maps limita a quantidade de paradas intermediárias em URLs. Mantém as primeiras 9.
-    const waypoints = stops.slice(0, 9);
-
-    const baseLat = Number(BASE_LAT);
-    const baseLng = Number(BASE_LNG);
-    const hasBase = Number.isFinite(baseLat) && Number.isFinite(baseLng);
-    const base = hasBase ? `${baseLat},${baseLng}` : null;
-
+    // Origem = posição atual do aparelho; destino = última parada. Máx. 9 paradas intermediárias.
+    const waypoints = stops.slice(0, 10);
     const params = new URLSearchParams({
       api: '1',
-      origin: base || waypoints[0],
-      destination: base || waypoints[waypoints.length - 1],
+      destination: waypoints[waypoints.length - 1],
       travelmode: 'driving',
     });
-
-    // Se houver base, todas as OS são paradas intermediárias. Sem base, usa a primeira e última OS.
-    const intermediate = base ? waypoints : waypoints.slice(1, -1);
+    const intermediate = waypoints.slice(0, -1);
     if (intermediate.length) params.set('waypoints', intermediate.join('|'));
 
     const url = `https://www.google.com/maps/dir/?${params.toString()}`;
@@ -3952,17 +4064,29 @@ const ViewRouteModal = ({ open, onClose, route, token, onUpdated, technicianName
                     <Button variant="ghost" size="sm" className="h-6 px-2 text-blue-600 text-xs" onClick={() => setQuickViewOS(o.os_number)} data-testid={`view-os-btn-${o.os_number}`}>
                       Ver OS
                     </Button>
+
+<Button
+  type="button"
+  variant="outline"
+  size="sm"
+  className="h-6 w-7 p-0 text-gray-700 text-sm font-bold"
+  onClick={() => toggleOrderDetails(o.os_number)}
+  aria-label={expandedOrderDetails[o.os_number] ? "Recolher detalhes" : "Expandir detalhes"}
+  data-testid={`expand-route-os-${o.os_number}`}
+>
+  {expandedOrderDetails[o.os_number] ? "−" : "+"}
+</Button>
+
                     <Button
                       variant="ghost"
                       size="sm"
                       className="h-6 px-2 text-green-600 text-xs"
                       data-testid={`maps-btn-${o.os_number}`}
                       onClick={() => {
-                        if (hasCoords(o)) {
+                        if (isApprovedStop(o)) {
                           window.open(`https://www.google.com/maps/dir/?api=1&destination=${o.lat},${o.lng}`, '_blank');
                         } else {
-                          const addr = `${o.address || ''} ${o.number || ''}, ${o.neighborhood || ''} - ${o.city || ''}`;
-                          window.open(`https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(addr)}`, '_blank');
+                          toast.error(`OS ${o.os_number} sem localização validada. Confirme o ponto antes de navegar.`);
                         }
                       }}
                     >
@@ -3971,6 +4095,61 @@ const ViewRouteModal = ({ open, onClose, route, token, onUpdated, technicianName
                   </div>
                   <div className="text-xs text-gray-500">{o.address} {o.number}, {o.neighborhood} - {o.city}</div>
                   {o.complement && <div className="text-xs text-gray-600" data-testid={`route-os-complement-${o.os_number}`}><span className="font-medium">Complemento:</span> {o.complement}</div>}
+                  {expandedOrderDetails[o.os_number] && (
+  <div
+    className="mt-3 p-3 rounded-lg border border-gray-200 bg-gray-50 space-y-4"
+    data-testid={`route-os-details-${o.os_number}`}
+  >
+    {loadingOrderDetails[o.os_number] ? (
+      <div className="text-sm text-gray-500 py-3 text-center">
+        Carregando detalhes da OS...
+      </div>
+    ) : orderDetailsError[o.os_number] ? (
+      <div className="text-sm text-red-600 py-3 text-center">
+        Não foi possível carregar os detalhes. Recolha e expanda novamente para tentar.
+      </div>
+          ) : orderDetails[o.os_number] ? (
+        <OrderInlineEditor
+          order={orderDetails[o.os_number]}
+          variant="routes"
+          getAuthHeader={getAuthHeader}
+          statuses={[
+            'Aguardando Peças',
+            'Aguardando Conserto',
+            'Aguardando Retirada',
+            'Finalizada',
+            'Aguard. Abastecimento Estoque',
+            'Em transito',
+            'Em auditoria',
+            'Aguardando Analise A.T',
+            'Aberta Call-Center',
+            'Aguardando Confirmação Cliente',
+            'Aguardando Produto',
+            'OS Cancelada',
+            'Aguardando Pagamento',
+            'Visita Realizada',
+          ]}
+          onPatch={(osNumber, patch) => {
+            setOrderDetails((prev) => ({
+              ...prev,
+              [osNumber]: {
+                ...prev[osNumber],
+                ...patch,
+              },
+            }));
+
+            setOrders((prev) =>
+              prev.map((item) =>
+                item.os_number === osNumber
+                  ? { ...item, ...patch }
+                  : item
+              )
+            );
+          }}
+        />
+      ) : null}
+  </div>
+)}
                   {o.phone1 && userRole !== 'technician' && <div className="text-xs text-gray-500"><Phone className="h-3 w-3 inline mr-1" />{o.phone1}</div>}
                   {/* ETA - Previsão de chegada (Slider) */}
                   <div className="mt-2 space-y-2">

@@ -576,3 +576,14 @@ Repo `vrf165309-alt/systemmaq` clonado em /app; `backend/.env` restaurado com as
 - Adaptações: OSs reais via Supabase (busca por número/cliente, vínculo 1..N), técnicos reais = usuários role technician (comissão e acesso financeiro salvos no usuário), botão "Lançar OS" (serviço/taxa/peças → entradas vinculadas, valores em `fin_os_values`), "Importar OSs finalizadas" (taxa de visita), e gatilho automático: editar OS para Finalizada/Visita Realizada com taxa gera a entrada da taxa (paga se `visit_fee_paid`).
 - Página "Financeiro" protegida pela permissão `financial`; técnico vê só os próprios dados (Visão Geral, Entradas, Saídas, Técnicos).
 - Backlog: cron de sincronização bancária (.emergent/crons.yml → POST /api/finance/cron/bank-sync) a ativar no deploy.
+
+## 2026-12-11 — Backlog Engenharia: Fase 2 (Rota Flow) entregue
+- Decisões do usuário: uma fase por vez (validar antes da MI); OS sem coordenada aprovada → navegação bloqueada, técnico confirma o ponto no local; voz Fase 5 = IA com chave Emergent.
+- Novo `backend/stop_state.py`: status por roteiro+OS em Mongo `route_stop_status` (+ `route_stop_status_history`), versão otimista, idempotente, importa status legados (routes.orders, sessões, map-state). `pick_next_stop`: in_progress > 1ª pendente; nunca base.
+- `tracking_module.py`: POST `/tracking/route-stop`, GET `/tracking/route-state/{id}` (sem sessão ativa), `/stop-status` e `/session/stop-statuses` agora mesclam por parada; `/live` lê status persistidos.
+- `routes_module.py`: overlay de status em list/get/search; `cache-coords` aceita `technician_onsite` (OS do roteiro do técnico, GPS ≤50 m, reverse-geocode cidade/UF).
+- `rotaflow_module.py /os-stops`: só coordenada aprovada com hash do endereço (removidos lat/lng legados e geocode "aproximado").
+- Frontend: RoutesPage (RouteMapDialog) e RotaFlowMap/usePlanner usam a mesma fonte; links Google Maps/Waze só com coordenada aprovada (sem texto, sem volta à base); botão "Confirmar ponto aqui"; polling 3s + Realtime com reconexão; descarte de GPS fora de ordem; retorno à base padrão desligado.
+- Testes: `backend/tests/test_geolocation.py`, `backend/tests/test_route_state.py` (18 passando).
+- Próximo: usuário valida em celular; depois Fase 3 (MI: config de modelos, function calling, recuperação).
+

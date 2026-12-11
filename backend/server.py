@@ -634,6 +634,8 @@ http_bearer = HTTPBearer()
 # OS Status colors mapping
 OS_STATUS_COLORS = {
     "Aguardando Peças": {"bg": "#FEF3C7", "text": "#92400E"},
+    "Aguardando Laudo": {"bg": "#EDE9FE", "text": "#6D28D9"},
+    "Aguardando Orçamento": {"bg": "#DBEAFE", "text": "#1D4ED8"},
     "Aguardando Conserto": {"bg": "#F3E8FF", "text": "#7C3AED"},
     "Aguardando Retirada": {"bg": "#EDE9FE", "text": "#6D28D9"},
     "Finalizada": {"bg": "#D1FAE5", "text": "#065F46"},

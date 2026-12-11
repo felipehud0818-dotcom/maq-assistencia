@@ -30,16 +30,17 @@ function useMedia(query) {
   return m;
 }
 
-const pt = (s) => (s.lat != null ? `${s.lat},${s.lng}` : s.address);
+// Só coordenada aprovada (lat != null vem do backend validado). Nunca texto: o Google não reinterpreta o endereço.
+const pt = (s) => `${s.lat},${s.lng}`;
 const gmapsDir = (base, stops, rtb) => {
-  const list = stops.filter((s) => s.status !== "concluida");
+  const list = stops.filter((s) => s.status !== "concluida" && s.lat != null);
   if (!list.length) return null;
   const dest = rtb ? `${base.lat},${base.lng}` : pt(list[list.length - 1]);
   const wps = (rtb ? list : list.slice(0, -1)).map(pt).join("|");
-  return `https://www.google.com/maps/dir/?api=1&origin=${base.lat},${base.lng}&destination=${encodeURIComponent(dest)}&travelmode=driving${wps ? `&waypoints=${encodeURIComponent(wps)}` : ""}`;
+  return `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(dest)}&travelmode=driving${wps ? `&waypoints=${encodeURIComponent(wps)}` : ""}`;
 };
-const wazeUrl = (s) => (s.lat != null ? `https://waze.com/ul?ll=${s.lat},${s.lng}&navigate=yes` : `https://waze.com/ul?q=${encodeURIComponent(s.address)}&navigate=yes`);
-const mapsUrl = (s) => `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(pt(s))}&travelmode=driving`;
+const wazeUrl = (s) => (s.lat != null ? `https://waze.com/ul?ll=${s.lat},${s.lng}&navigate=yes` : null);
+const mapsUrl = (s) => (s.lat != null ? `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(pt(s))}&travelmode=driving` : null);
 
 function Header({ name, dark, setDark, onClose }) {
   return (
@@ -132,13 +133,16 @@ function useLiveTech(map, routeId, enabled) {
     const apply = (p) => setLive((prev) => (p?.active === false ? null : { ...(prev || {}), ...p }));
     const poll = () => sysApi.get(`/tracking/live/${routeId}`).then((r) => r.data && apply(r.data)).catch(() => {});
     poll();
-    const t = setInterval(poll, 10000);
+    // Realtime é o principal; polling de 3s cobre canal caído e traz os status persistidos das paradas.
+    const t = setInterval(poll, 3000);
+    const onOnline = () => poll();
+    window.addEventListener("online", onOnline);
     const ch = supabase?.channel(`tracking-${routeId}`)
       .on("broadcast", { event: "gps" }, ({ payload }) => apply({ ...payload, active: true }))
       .on("broadcast", { event: "nav" }, ({ payload }) => apply(payload))
       .on("broadcast", { event: "end" }, () => apply({ active: false }))
       .subscribe();
-    return () => { clearInterval(t); if (ch) supabase.removeChannel(ch); };
+    return () => { clearInterval(t); window.removeEventListener("online", onOnline); if (ch) supabase.removeChannel(ch); };
   }, [routeId, enabled]);
   useEffect(() => {
     if (!map || !enabled) return;
@@ -148,7 +152,7 @@ function useLiveTech(map, routeId, enabled) {
     line.current.setPath(path);
   }, [map, live?.nav_path, enabled]);
   useEffect(() => () => line.current?.setMap(null), []);
-  return live && live.lat != null ? { lat: Number(live.lat), lng: Number(live.lng), heading: live.heading || 0 } : null;
+  return live && live.lat != null ? { lat: Number(live.lat), lng: Number(live.lng), heading: live.heading || 0, stop_statuses: live.stop_statuses } : null;
 }
 
 const etaMsg = (o, technician, seconds) => {
@@ -192,6 +196,30 @@ function Workspace({ config, routeId, routeName, orders, onPersistOrders, onView
   useAdminMirror(session, routeId, userName, planner.stops);
   const pip = usePip(session);
   const liveTech = useLiveTech(map, routeId, isAdmin);
+  // Admin: espelha os status persistidos das paradas (outro aparelho).
+  useEffect(() => {
+    const ss = liveTech?.stop_statuses;
+    if (!isAdmin || !ss) return;
+    stops0.forEach((s) => {
+      if (!s.os_number || !ss[s.os_number]) return;
+      const done = ["completed", "skipped"].includes(ss[s.os_number]);
+      if (done !== (s.status === "concluida")) setStatus0(s.id, done);
+    });
+  }, [liveTech?.stop_statuses, isAdmin]); // eslint-disable-line react-hooks/exhaustive-deps
+  // Técnico no local confirma o ponto de uma OS sem localização aprovada (GPS ≤ 50 m, validado no backend).
+  const confirmHere = (s) => {
+    if (!navigator.geolocation) { toast.error("GPS indisponível neste navegador."); return; }
+    navigator.geolocation.getCurrentPosition(async (p) => {
+      const { latitude, longitude, accuracy } = p.coords;
+      if (!(accuracy <= 50)) { toast.error(`GPS impreciso (${Math.round(accuracy)} m). Fique na frente do imóvel e tente de novo.`); return; }
+      if (!window.confirm(`Confirmar que você está no endereço da OS ${s.os_number}? Este ponto será usado em todas as navegações.`)) return;
+      try {
+        const { data } = await sysApi.post("/routes/cache-coords", { coords: [{ os_number: String(s.os_number), lat: latitude, lng: longitude, accuracy, source: "technician_onsite", route_id: routeId }] });
+        if (data.updated) toast.success("Ponto confirmado. Feche e abra o mapa para navegar até esta OS.");
+        else toast.error(`Ponto recusado: ${(data.rejected?.[0]?.reason || "verifique o endereço").replace(/_/g, " ")}`);
+      } catch (e) { toast.error(apiError(e)); }
+    }, () => toast.error("Não foi possível obter sua localização."), { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 });
+  };
   // ETA (s) até cada parada pela rota calculada: soma dos trechos.
   const etaById = useMemo(() => {
     const r = !planner.stale && planner.routes[planner.selectedRoute];
@@ -333,8 +361,13 @@ function Workspace({ config, routeId, routeName, orders, onPersistOrders, onView
       {s.os_number && <button onClick={() => onViewOS?.(s.os_number)} className="rf-btn-ghost h-10 rounded-xl text-xs" data-testid="stop-view-os-button"><Eye className="h-4 w-4" />Ver OS</button>}
       {s.os_number && <button onClick={() => sendEta(s, technician, etaById[s.id])} className="rf-btn-ghost h-10 rounded-xl text-xs" data-testid="stop-send-eta-button"><Clock className="h-4 w-4" />Enviar previsão</button>}
       {s.os_number && !isAdmin && <button onClick={() => share(s)} className="rf-btn-ghost h-10 rounded-xl text-xs" data-testid="stop-share-location-button"><Share2 className="h-4 w-4" />Compartilhar local</button>}
-      <a href={mapsUrl(s)} target="_blank" rel="noreferrer" className="rf-btn-ghost h-10 rounded-xl text-xs" data-testid="stop-gmaps-button"><MapIcon className="h-4 w-4" />Google Maps</a>
-      <a href={wazeUrl(s)} target="_blank" rel="noreferrer" className="rf-btn-ghost h-10 rounded-xl text-xs" data-testid="stop-waze-button"><Navigation className="h-4 w-4" />Waze</a>
+      {s.lat != null ? (<>
+        <a href={mapsUrl(s)} target="_blank" rel="noreferrer" className="rf-btn-ghost h-10 rounded-xl text-xs" data-testid="stop-gmaps-button"><MapIcon className="h-4 w-4" />Google Maps</a>
+        <a href={wazeUrl(s)} target="_blank" rel="noreferrer" className="rf-btn-ghost h-10 rounded-xl text-xs" data-testid="stop-waze-button"><Navigation className="h-4 w-4" />Waze</a>
+      </>) : (<>
+        <p className="col-span-2 text-xs text-amber-300" data-testid="stop-geo-pending">Local pendente de validação — navegação bloqueada.</p>
+        {s.os_number && !isAdmin && <button onClick={() => confirmHere(s)} className="rf-btn-primary col-span-2 h-10 rounded-xl text-xs" data-testid="stop-confirm-here-button"><MapIcon className="h-4 w-4" />Confirmar ponto aqui</button>}
+      </>)}
     </div>
   );
 

@@ -348,28 +348,26 @@ async def static_map(lat: float, lng: float, zoom: int = 16, user: dict = Depend
 
 # ─── OSs do sistema como paradas ───
 OS_PROJ = {"_id": 0, "os_number": 1, "customer_name": 1, "address": 1, "number": 1, "neighborhood": 1, "city": 1,
-           "state": 1, "lat": 1, "lng": 1, "phone1": 1, "status": 1, "complement": 1}
+           "state": 1, "cep": 1, "lat": 1, "lng": 1, "geolocation": 1, "phone1": 1, "status": 1, "complement": 1}
 
 
 async def _os_stop(o: dict) -> dict:
-    """Coordenada da OS: salva/validada > geocode exato > aproximado (marcado)."""
-    from routes_module import _valid_br, _geocode_os, _os_address
-    from server import db as sysdb
-    o = {k: v for k, v in o.items() if k != "_id"}
-    if _valid_br(o.get("lat"), o.get("lng")):
-        return {**o, "lat": float(o["lat"]), "lng": float(o["lng"]), "precision": "exact"}
-    coords, prec = await _geocode_os(o)
-    if coords:
-        await sysdb.service_orders.update_one({"os_number": o["os_number"]}, {"$set": {"lat": coords[0], "lng": coords[1]}})
-        return {**o, "lat": coords[0], "lng": coords[1], "precision": "exact"}
-    addr = _os_address(o)
-    try:
-        g = await _geocode(addr) if addr else None
-    except HTTPException:
-        g = None
-    if g and _valid_br(g.get("lat"), g.get("lng")):
-        return {**o, "lat": g["lat"], "lng": g["lng"], "precision": "approximate"}
-    return {**o, "lat": None, "lng": None, "precision": prec or "not_found"}
+    """Só a coordenada APROVADA e vinculada ao endereço atual (mesma fonte do roteiro, do Maps e da navegação).
+    Sem aprovação: tenta a validação do backend; se não aprovar, a parada fica sem ponto (navegação bloqueada)."""
+    from routes_module import _validated_coords, _geocode_os, _persist_geolocation, get_db
+    o = {k: v for k, v in o.items() if k not in ("_id", "geolocation")} | {"geolocation": o.get("geolocation")}
+    coords = _validated_coords(o)
+    if not coords:
+        res = await _geocode_os(get_db(), o)
+        await _persist_geolocation(get_db(), o["os_number"], res, res.get("source") or "google_geocoding")
+        if res["status"] == "approved":
+            coords = (res["lat"], res["lng"])
+        else:
+            o.pop("geolocation", None)
+            return {**o, "lat": None, "lng": None, "precision": res["status"], "geo_status": res["status"],
+                    "reasons": res.get("reasons") or []}
+    o.pop("geolocation", None)
+    return {**o, "lat": coords[0], "lng": coords[1], "precision": "exact", "geo_status": "approved"}
 
 
 class OSStopsIn(BaseModel):

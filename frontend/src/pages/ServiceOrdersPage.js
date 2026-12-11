@@ -133,6 +133,8 @@ const OS_STATUSES = [
   "Aguardando Peças",
   "Aguardando Conserto",
   "Aguardando Retirada",
+  "Aguardando Laudo",
+  "Aguardando Orçamento",
   "Finalizada",
   "Aguard. Abastecimento Estoque",
   "Em transito",
@@ -148,6 +150,8 @@ const OS_STATUSES = [
 
 const STATUS_COLORS = {
   "Visita Realizada": { bg: "#CCFBF1", text: "#0F766E" },
+  "Aguardando Laudo": { bg: "#EDE9FE", text: "#6D28D9" },
+  "Aguardando Orçamento": { bg: "#DBEAFE", text: "#1D4ED8" },
   "Aguardando Pagamento": { bg: "#FFF7ED", text: "#C2410C" },
   "Aguardando Peças": { bg: "#FEF3C7", text: "#92400E" },
   "Aguardando Conserto": { bg: "#F3E8FF", text: "#7C3AED" },
