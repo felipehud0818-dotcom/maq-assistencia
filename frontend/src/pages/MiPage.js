@@ -247,7 +247,7 @@ export default function MiPage() {
                 {messages.map(m => <Bubble key={m.id} m={m} onDecide={decide} />)}
                 {sending && (
                   <div className="flex items-center gap-2 text-sm text-gray-500" data-testid="mi-thinking">
-                    <Loader2 size={16} className="animate-spin" style={{ color: RED }} /> Mi está consultando OSs e manuais...
+                    <Loader2 size={16} className="animate-spin" style={{ color: RED }} /> Pensando...
                   </div>
                 )}
                 <div ref={endRef} />
