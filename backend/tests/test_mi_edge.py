@@ -54,4 +54,5 @@ def test_confidential_manual_search_is_not_exposed_to_edge_model():
 def test_confidential_manual_pages_are_blocked_before_model_context():
     assert e._is_confidential_manual_url("https://posvenda.telecontrol.com.br/manuais/modelo.pdf")
     assert e._is_confidential_manual_url("https://posvenda.telecontrol.com.br/os?origem=manual")
+    assert e._is_confidential_manual_url("https://posvenda.telecontrol.com.br/documento", "Manual Técnico Hisense")
     assert not e._is_confidential_manual_url("https://posvenda.telecontrol.com.br/os/123")
