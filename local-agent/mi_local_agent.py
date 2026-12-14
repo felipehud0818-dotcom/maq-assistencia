@@ -5,8 +5,7 @@ import base64
 import os
 import time
 import logging
-from urllib.parse import urlparse
-import keyring
+from pathlib import Path
 
 import httpx
 from playwright.sync_api import sync_playwright
@@ -15,19 +14,26 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 log = logging.getLogger("mi-local-agent")
 
 BASE = os.getenv("MI_BACKEND_URL", "https://mastermaq-system.online").rstrip("/")
-PROFILE = os.path.expandvars(os.getenv("MI_AGENT_PROFILE_DIR", os.path.join(os.path.expandvars("%LOCALAPPDATA%"), "Mastermaq", "MI", "ChromeProfile")))
-KEYRING_SERVICE = "Mastermaq MI Local Agent"
-KEYRING_USER = "device-token"
+TOKEN_FILE = Path(os.getenv("LOCALAPPDATA", str(Path.home()))) / "Mastermaq" / "MI" / "device.token"
+PROFILE = Path(os.getenv("MI_AGENT_PROFILE_DIR", str(Path.home() / "Mastermaq" / "MI" / "ChromeProfile")))
 POLL_SECONDS = max(2, int(os.getenv("MI_AGENT_POLL_SECONDS", "3")))
 VIEWPORT = {"width": 1365, "height": 900}
 
 
 def load_token() -> str:
-    return keyring.get_password(KEYRING_SERVICE, KEYRING_USER) or ""
+    try:
+        return TOKEN_FILE.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        return ""
 
 
 def save_token(token: str):
-    keyring.set_password(KEYRING_SERVICE, KEYRING_USER, token)
+    TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
+    TOKEN_FILE.write_text(token, encoding="utf-8")
+    try:
+        os.chmod(TOKEN_FILE, 0o600)
+    except OSError:
+        pass
 
 
 def api(client: httpx.Client, method: str, path: str, **kwargs):
@@ -47,8 +53,7 @@ def pair():
 
 
 class BrowserDriver:
-    def __init__(self, allowed_domains=None):
-        self.allowed_domains = [str(x).lower().removeprefix("www.") for x in (allowed_domains or [])]
+    def __init__(self):
         self.play = sync_playwright().start()
         PROFILE.mkdir(parents=True, exist_ok=True)
         self.context = self.play.chromium.launch_persistent_context(
@@ -57,19 +62,7 @@ class BrowserDriver:
         )
         self.page = self.context.pages[0] if self.context.pages else self.context.new_page()
 
-    def validate_page(self):
-        url = self.page.url or "about:blank"
-        if url == "about:blank":
-            return
-        parsed = urlparse(url)
-        host = (parsed.hostname or "").lower().removeprefix("www.")
-        if not host or not any(host == d or host.endswith("." + d) for d in self.allowed_domains):
-            raise PermissionError("Navegação fora dos domínios autorizados: " + host)
-        if "manual" in (parsed.path or "").lower():
-            raise PermissionError("Acesso a manual técnico bloqueado para proteger conteúdo confidencial.")
-
     def screenshot(self) -> bytes:
-        self.validate_page()
         return self.page.screenshot(type="png", full_page=False)
 
     def execute(self, actions: list):
@@ -105,7 +98,6 @@ class BrowserDriver:
             else:
                 raise ValueError(f"Ação do Muse não suportada: {kind}")
             self.page.wait_for_timeout(250)
-            self.validate_page()
 
     def close(self):
         self.context.close()
@@ -118,7 +110,7 @@ def run():
         pair()
         token = load_token()
     headers = {"Authorization": "Bearer " + token}
-    driver = None
+    driver = BrowserDriver()
     log.info("MI Local Agent conectado. Chrome local aberto; Ctrl+C para encerrar.")
     try:
         with httpx.Client(headers=headers) as client:
@@ -130,20 +122,12 @@ def run():
                         time.sleep(POLL_SECONDS)
                         continue
                     tid = task["id"]
-                    driver = BrowserDriver(task.get("domains") or [])
                     call_id = None
                     safety_acks = []
-                    if task.get("safety_approved"):
-                        approved_actions = task.get("pending_actions") or []
-                        call_id = task.get("pending_call_id")
-                        safety_acks = task.get("approved_safety_checks") or []
-                        driver.execute(approved_actions)
-                        api(client, "POST", f"/api/mi-local-agent/tasks/{tid}/result",
-                            json={"ok": True, "call_id": call_id, "executed": len(approved_actions)})
                     while True:
                         shot = base64.b64encode(driver.screenshot()).decode("ascii")
                         step = api(client, "POST", f"/api/mi-local-agent/tasks/{tid}/observe",
-                                   json={"screenshot_b64": shot, "mime_type": "image/png", "page_url": driver.page.url,
+                                   json={"screenshot_b64": shot, "mime_type": "image/png",
                                          "call_id": call_id, "acknowledged_safety_checks": safety_acks})
                         if step.get("done"):
                             log.info("Tarefa concluída: %s", step.get("message", ""))
@@ -161,19 +145,15 @@ def run():
                             call_id = step.get("call_id")
                             safety_acks = []
                             api(client, "POST", f"/api/mi-local-agent/tasks/{tid}/result",
-                                json={"ok": True, "call_id": step.get("call_id"), "executed": len(actions)})
+                                json={"ok": True, "executed": len(actions)})
                         except Exception as exc:
                             api(client, "POST", f"/api/mi-local-agent/tasks/{tid}/result",
                                 json={"error": str(exc)[:1000]})
                             log.exception("Falha executando ação do Muse")
                             break
-                except Exception as exc:
-                    log.exception("Falha na tarefa/comunicação: %s", exc)
+                except httpx.HTTPError:
+                    log.exception("Falha de comunicação com o backend")
                     time.sleep(5)
-                finally:
-                    if driver:
-                        driver.close()
-                        driver = None
     except KeyboardInterrupt:
         log.info("Agente encerrado pelo operador.")
     finally:

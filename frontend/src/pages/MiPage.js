@@ -83,7 +83,7 @@ const Bubble = ({ m, onDecide }) => {
   );
 };
 
-const ConversationList = ({ convs, activeId, onSelect, onNew, onDelete, mobileOpen }) => (
+const ConversationList = ({ convs, activeId, onSelect, onNew, onDelete, mobileOpen, agentStatus, pairCode, onPair, onDownloadAgent, onRefreshAgent }) => (
   <aside className={`${mobileOpen ? 'flex absolute inset-y-0 left-0 z-30 shadow-xl' : 'hidden'} md:static md:shadow-none md:flex w-64 shrink-0 flex-col border-r border-gray-200 bg-white`} data-testid="mi-conversation-list">
     <div className="p-3">
       <button onClick={onNew} className="w-full flex items-center gap-2 px-3 py-2.5 rounded-lg text-white text-sm font-medium transition-opacity hover:opacity-90" style={{ background: NAVY }} data-testid="mi-new-conversation-btn">
@@ -103,31 +103,33 @@ const ConversationList = ({ convs, activeId, onSelect, onNew, onDelete, mobileOp
       ))}
       {convs.length === 0 && <p className="text-xs text-gray-400 px-3 py-2">Nenhuma conversa ainda.</p>}
     </div>
-    <button onClick={downloadEdgeExtension} className="m-3 mt-0 flex items-center gap-2 px-3 py-2 rounded-lg border border-gray-200 text-xs text-gray-600 hover:bg-gray-50 transition-colors" data-testid="mi-edge-extension-download-btn">
-      <Download size={14} /> Extensão MI Edge (Chrome)
-    </button>
+    <div className="m-3 mt-0 rounded-lg border border-gray-200 p-3 space-y-2" data-testid="mi-local-agent-panel">
+      <div className="flex items-center justify-between gap-2">
+        <p className="text-xs font-semibold text-gray-800">Agente local MI</p>
+        <span className={agentStatus?.connected ? "text-[10px] font-medium text-green-700" : "text-[10px] font-medium text-gray-500"}>
+          {agentStatus?.connected ? "Conectado" : "Desconectado"}
+        </span>
+      </div>
+      <p className="text-[11px] text-gray-500">Executa tarefas no Chrome deste computador, sem extensão.</p>
+      {pairCode && <div className="rounded-md bg-gray-50 border border-dashed border-gray-300 p-2 text-center">
+        <p className="text-[10px] text-gray-500">Código válido por 5 minutos</p>
+        <p className="text-xl font-bold tracking-[0.25em] text-gray-900">{pairCode}</p>
+      </div>}
+      <button onClick={onPair} className="w-full rounded-md px-2 py-2 text-xs font-medium text-white" style={{ background: NAVY }} data-testid="mi-local-agent-pair-btn">
+        Gerar código de pareamento
+      </button>
+      <button onClick={onDownloadAgent} className="w-full flex items-center justify-center gap-1 rounded-md border border-gray-200 px-2 py-2 text-xs text-gray-700" data-testid="mi-local-agent-download-btn">
+        <Download size={13} /> Baixar agente Windows
+      </button>
+      <button onClick={onRefreshAgent} className="w-full text-[10px] text-gray-500 hover:text-gray-800">Atualizar conexão</button>
+      {(agentStatus?.devices || []).map(device => (
+        <div key={device.id} className="border-t border-gray-100 pt-2 text-[10px] text-gray-500">
+          {device.name} · {device.active ? "Ativo" : "Revogado"}
+        </div>
+      ))}
+    </div>
   </aside>
 );
-
-// Extensão do navegador já configurada para este servidor (instalar em chrome://extensions → Carregar sem compactação).
-const downloadEdgeExtension = async () => {
-  try {
-    const server = (process.env.REACT_APP_BACKEND_URL || window.location.origin).replace(/\/$/, '');
-    const res = await axios.get(`${server}/api/mi-edge/extension.zip`, {
-      params: { server }, responseType: 'blob',
-      headers: { Authorization: `Bearer ${localStorage.getItem('token')}` },
-    });
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(res.data);
-    a.download = 'mi-edge-extensao.zip';
-    a.click();
-    toast.success('Extensão baixada. Descompacte e, em chrome://extensions, ative o modo do desenvolvedor e use "Carregar sem compactação".', { duration: 9000 });
-  } catch (e) {
-    let msg = e?.response?.status === 404 ? 'Recurso ainda não publicado neste ambiente — republique o app.' : '';
-    try { if (!msg && e?.response?.data) msg = JSON.parse(await e.response.data.text()).detail; } catch (_) { /* sem detalhe */ }
-    toast.error(`Não foi possível baixar a extensão${msg ? `: ${msg}` : '.'}`);
-  }
-};
 
 const EmptyState = ({ onPick }) => (
   <div className="h-full flex flex-col items-center justify-center text-center px-4" data-testid="mi-empty-state">
@@ -156,6 +158,8 @@ export default function MiPage() {
   const [photos, setPhotos] = useState([]);
   const [uploading, setUploading] = useState(false);
   const [histOpen, setHistOpen] = useState(false);
+  const [agentStatus, setAgentStatus] = useState({ connected: false, devices: [] });
+  const [pairCode, setPairCode] = useState("");
   const fileRef = useRef(null);
   const endRef = useRef(null);
 
@@ -191,7 +195,47 @@ export default function MiPage() {
     try { setConvs((await axios.get(`${API}/mi/conversations`, auth())).data); } catch { /* ignore */ }
   }, [auth]);
 
+  const refreshAgent = useCallback(async () => {
+    try {
+      const res = await axios.get(`${API}/mi-local-agent/status`, auth());
+      setAgentStatus(res.data);
+    } catch {
+      setAgentStatus({ connected: false, devices: [] });
+    }
+  }, [auth]);
+
+  const createPairingCode = async () => {
+    try {
+      const res = await axios.post(`${API}/mi-local-agent/pairing-code`, {}, auth());
+      setPairCode(res.data.code);
+      toast.success("Código gerado. Digite-o no terminal do agente Windows.");
+      refreshAgent();
+    } catch (e) {
+      toast.error(e?.response?.data?.detail || "Não foi possível gerar o código.");
+    }
+  };
+
+  const downloadLocalAgent = async () => {
+    try {
+      const res = await axios.get(`${API}/mi-local-agent/package.zip`, { ...auth(), responseType: "blob" });
+      const url = URL.createObjectURL(res.data);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "mi-local-agent-windows.zip";
+      a.click();
+      URL.revokeObjectURL(url);
+      toast.success("Pacote baixado. Extraia e execute setup.bat.");
+    } catch (e) {
+      toast.error(e?.response?.data?.detail || "Não foi possível baixar o agente.");
+    }
+  };
+
   useEffect(() => { loadConvs(); }, [loadConvs]);
+  useEffect(() => {
+    refreshAgent();
+    const timer = setInterval(refreshAgent, 15000);
+    return () => clearInterval(timer);
+  }, [refreshAgent]);
   useEffect(() => { endRef.current?.scrollIntoView({ behavior: 'smooth' }); }, [messages, sending]);
 
   const selectConv = async (id) => {
@@ -234,7 +278,7 @@ export default function MiPage() {
     <DashboardLayout>
       <div className="relative flex h-[calc(100vh-8rem)] lg:h-[calc(100vh-10rem)] rounded-xl border border-gray-200 overflow-hidden bg-gray-50" data-testid="mi-page">
         {histOpen && <div className="md:hidden absolute inset-0 z-20 bg-black/30" onClick={() => setHistOpen(false)} data-testid="mi-history-backdrop" />}
-        <ConversationList convs={convs} activeId={activeId} mobileOpen={histOpen}
+        <ConversationList convs={convs} activeId={activeId} mobileOpen={histOpen} agentStatus={agentStatus} pairCode={pairCode} onPair={createPairingCode} onDownloadAgent={downloadLocalAgent} onRefreshAgent={refreshAgent}
           onSelect={(id) => { setHistOpen(false); selectConv(id); }} onNew={() => { setHistOpen(false); newConv(); }} onDelete={deleteConv} />
         <section className="flex-1 flex flex-col min-w-0">
           <div className="md:hidden p-2 border-b border-gray-200 bg-white flex items-center justify-between">
