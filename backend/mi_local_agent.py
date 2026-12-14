@@ -183,6 +183,10 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
             raise HTTPException(status_code=400, detail="Screenshot base64 inválido.")
         if len(raw) > MAX_SCREENSHOT_BYTES:
             raise HTTPException(status_code=413, detail="Screenshot excede 25 MiB.")
+        await tasks.update_one({"id": task_id}, {"$push": {"log": {
+            "text": "Captura de tela recebida pelo agente Windows; verificando a próxima etapa com Meta Muse.",
+            "kind": "step", "at": _iso(),
+        }}, "$set": {"updated_at": _iso()}})
         try:
             if not task.get("muse_response_id"):
                 result = await muse.start_computer_use(
@@ -224,6 +228,10 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
         calls = result.get("computer_calls") or []
         if not calls:
             final = result.get("message") or "O Muse encerrou sem confirmar visualmente a conclusão."
+            await tasks.update_one({"id": task_id}, {"$push": {"log": {
+                "text": "Meta Muse encerrou a análise visual. O backend está verificando o resultado final.",
+                "kind": "step", "at": _iso(),
+            }}})
             incomplete = result.get("status") == "incomplete"
             status = "error" if incomplete or not result.get("message") else "done"
             if incomplete:
@@ -235,13 +243,20 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
             return {"done": True, "message": final, "computer_calls": []}
         call = calls[0]
         if call.get("pending_safety_checks"):
+            await tasks.update_one({"id": task_id}, {"$push": {"log": {
+                "text": "Meta Muse solicitou uma aprovação de segurança. A execução está aguardando decisão humana.",
+                "kind": "approval", "at": _iso(),
+            }}})
             await tasks.update_one({"id": task_id}, {"$set": {
                 "status": "awaiting_safety_approval", "pending_safety_checks": call["pending_safety_checks"],
                 "pending_call_id": call.get("call_id"), "pending_actions": call.get("actions"),
             }})
             return {"done": False, "needs_approval": True, "safety_checks": call["pending_safety_checks"],
                     "call_id": call.get("call_id"), "computer_calls": []}
-        await tasks.update_one({"id": task_id}, {"$set": {
+        await tasks.update_one({"id": task_id}, {"$push": {"log": {
+            "text": "Meta Muse definiu a próxima etapa visual. O agente Windows está executando e enviará uma nova captura para verificação.",
+            "kind": "step", "at": _iso(),
+        }}, "$set": {
             "pending_call_id": call.get("call_id"), "pending_actions": call.get("actions"),
         }})
         return {"done": False, "needs_approval": False, "call_id": call.get("call_id"),
@@ -254,17 +269,41 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
         if not task:
             raise HTTPException(status_code=404, detail="Tarefa sem aprovação pendente.")
         if decision == "deny":
-            await tasks.update_one({"id": task_id}, {"$set": {"status": "paused", "safety_denied": True}})
+            await tasks.update_one({"id": task_id}, {"$push": {"log": {
+                "text": "A aprovação foi negada pelo administrador. A tarefa foi pausada sem executar essa etapa.",
+                "kind": "approval", "at": _iso(),
+            }}, "$set": {"status": "paused", "safety_denied": True}})
             await _report_result(mongo_db, task, "A etapa foi negada pelo administrador. A tarefa foi pausada sem executar essa ação.")
             return {"ok": True, "status": "paused"}
         if decision != "approve":
             raise HTTPException(status_code=400, detail="Decisão inválida.")
-        await tasks.update_one({"id": task_id}, {"$set": {
+        await tasks.update_one({"id": task_id}, {"$push": {"log": {
+            "text": "A etapa de segurança foi aprovada pelo administrador. O agente poderá retomá-la.",
+            "kind": "approval", "at": _iso(),
+        }}, "$set": {
             "status": "running", "approved_safety_checks": task.get("pending_safety_checks") or [],
             "pending_safety_checks": [], "safety_approved": True,
         }})
         return {"ok": True, "status": "approved", "call_id": task.get("pending_call_id"),
                 "actions": task.get("pending_actions") or []}
+
+    @router.get("/tasks/{task_id}")
+    async def get_task_progress(task_id: str, payload: dict = Depends(require_admin)):
+        task = await tasks.find_one(
+            {"id": task_id, "user_email": payload["email"], "source": "local_agent"},
+            {"_id": 0, "id": 1, "status": 1, "summary": 1, "steps": 1, "log": 1,
+             "results": 1, "updated_at": 1, "pending_safety_checks": 1},
+        )
+        if not task:
+            raise HTTPException(status_code=404, detail="Tarefa local não encontrada.")
+        log = task.get("log") or []
+        return {
+            "id": task["id"], "status": task.get("status"), "summary": task.get("summary"),
+            "steps": task.get("steps") or 0, "events": log[-40:],
+            "results_count": len(task.get("results") or []),
+            "pending_safety_checks": task.get("pending_safety_checks") or [],
+            "updated_at": task.get("updated_at"),
+        }
 
     @router.get("/task-approval/{task_id}")
     async def task_approval(task_id: str, payload: dict = Depends(require_admin)):
@@ -288,7 +327,10 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
             status, summary = "error", str(body["error"])[:2000]
         else:
             status, summary = "running", "Ação executada; aguardando nova observação."
-        await tasks.update_one({"id": task_id}, {"$set": {
+        await tasks.update_one({"id": task_id}, {"$push": {"log": {
+            "text": ("O agente Windows reportou uma falha na etapa: " if status == "error" else "A ação foi enviada ao navegador; aguardando nova captura para confirmar o resultado."),
+            "kind": "error" if status == "error" else "step", "at": _iso(),
+        }}, "$set": {
             "status": status, "last_driver_result": summary, "updated_at": _iso(),
             "pending_call_id": None, "pending_actions": None,
             "approved_safety_checks": [],
