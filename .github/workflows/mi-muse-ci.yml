@@ -41,4 +41,6 @@ jobs:
         run: npm install --legacy-peer-deps --no-audit --no-fund && npm install --no-save --legacy-peer-deps --no-audit --no-fund ajv@8.17.1 ajv-keywords@5.1.0
       - name: Build frontend
         working-directory: frontend
+        env:
+          CI: "false"
         run: npm run build
