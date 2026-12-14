@@ -407,12 +407,35 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
 
     @api_router.post("/mi/actions/{aid}/{decision}")
     async def decide_action(aid: str, decision: str, payload: dict = Depends(require_admin)):
-        act = await mongo_db["mi_actions"].find_one({"id": aid, "user_email": payload["email"]}, {"_id": 0})
-        if not act or act["status"] != "pending":
-            raise HTTPException(status_code=404, detail="Ação não encontrada ou já decidida")
+        if decision not in ("confirm", "cancel"):
+            raise HTTPException(status_code=400, detail="Decisão inválida. Use confirm ou cancel.")
+
+        action_filter = {"id": aid, "user_email": payload["email"], "status": "pending"}
         if decision == "cancel":
-            await _set_action_status(aid, "canceled", "Cancelada")
+            canceled = await mongo_db["mi_actions"].update_one(
+                action_filter, {"$set": {"status": "canceled", "result": "Cancelada"}}
+            )
+            if not canceled.modified_count:
+                raise HTTPException(status_code=409, detail="Ação já confirmada, cancelada ou em execução.")
+            await msgs.update_one(
+                {"actions.id": aid},
+                {"$set": {"actions.$.status": "canceled", "actions.$.result": "Cancelada"}},
+            )
             return {"status": "canceled", "result": "Cancelada"}
+
+        claimed = await mongo_db["mi_actions"].update_one(
+            action_filter,
+            {"$set": {"status": "executing", "execution_started_at": datetime.now(timezone.utc).isoformat()}},
+        )
+        if not claimed.modified_count:
+            raise HTTPException(status_code=409, detail="Ação já confirmada, cancelada ou em execução.")
+
+        act = await mongo_db["mi_actions"].find_one(
+            {"id": aid, "user_email": payload["email"], "status": "executing"}, {"_id": 0}
+        )
+        if not act:
+            raise HTTPException(status_code=409, detail="Não foi possível reservar a ação para execução.")
+
         urls = {}
         try:
             result = await mi_agent.execute(db, act["action"], payload)
