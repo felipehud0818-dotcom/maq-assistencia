@@ -264,7 +264,7 @@ def setup_mi_edge_routes(api_router: APIRouter, db, mongo_db, require_admin):
                 page = (await col.find_one({"id": t["id"]}, {"_id": 0, "page": 1}) or {}).get("page") or {}
                 risk = risk_of(tc["name"], args, page, t.get("domains") or [])
                 action = {"id": tc["call_id"], "name": tc["name"], "args": args, "risk": risk, "description": describe(tc["name"], args, page)}
-                await col.update_one({"id": t["id"]}, {"$set": {"status": "awaiting_user" if tc.name == "pedir_usuario" else "running",
+                await col.update_one({"id": t["id"]}, {"$set": {"status": "awaiting_user" if tc.get("name") == "pedir_usuario" else "running",
                                                                 "next_action": action, "updated_at": _now()}})
                 return {"task_id": t["id"], "done": False, "action": action}
             if internal_round:
