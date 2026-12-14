@@ -177,7 +177,7 @@ def run():
                             log.exception("Captura bloqueada pela política local")
                             break
                         step = api(client, "POST", f"/api/mi-local-agent/tasks/{tid}/observe",
-                                   json={"screenshot_b64": shot, "mime_type": "image/png", "page_url": driver.page.url, "page_title": driver.title,
+                                   json={"screenshot_b64": shot, "mime_type": "image/png", "page_url": driver.page.url, "page_title": driver.page.title(),
                                          "call_id": call_id, "acknowledged_safety_checks": safety_acks})
                         if step.get("done"):
                             log.info("Tarefa concluída: %s", step.get("message", ""))
