@@ -1,0 +1,92 @@
+"""Contract tests for the shared Meta Muse provider; no network calls are made."""
+import base64
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import mi_muse_provider as muse
+
+
+def test_responses_tools_converts_legacy_function_schema():
+    source = [{
+        "type": "function",
+        "function": {
+            "name": "buscar_os",
+            "description": "Pesquisa OS",
+            "parameters": {"type": "object", "properties": {"texto": {"type": "string"}}},
+        },
+    }]
+    result = muse.responses_tools(source)
+    assert result == [{
+        "type": "function",
+        "name": "buscar_os",
+        "description": "Pesquisa OS",
+        "parameters": {"type": "object", "properties": {"texto": {"type": "string"}}},
+        "strict": False,
+    }]
+
+
+def test_responses_tools_preserves_native_tools():
+    native = {"type": "computer"}
+    assert muse.responses_tools([native]) == [native]
+
+
+def test_parse_response_extracts_function_calls_and_text():
+    result = muse.parse_response({
+        "id": "resp_123",
+        "status": "completed",
+        "output": [
+            {
+                "type": "function_call",
+                "id": "fc_1",
+                "call_id": "call_1",
+                "name": "buscar_os",
+                "arguments": '{"texto":"cliente teste"}',
+                "status": "completed",
+            },
+            {
+                "type": "message",
+                "content": [{"type": "output_text", "text": "Encontrei uma OS."}],
+            },
+        ],
+    })
+    assert result["response_id"] == "resp_123"
+    assert result["function_calls"][0]["call_id"] == "call_1"
+    assert result["function_calls"][0]["arguments"] == {"texto": "cliente teste"}
+    assert result["message"] == "Encontrei uma OS."
+    assert result["computer_calls"] == []
+
+
+def test_parse_response_keeps_computer_use_compatibility():
+    result = muse.parse_response({
+        "id": "resp_visual",
+        "output": [{
+            "type": "computer_call",
+            "id": "cc_1",
+            "call_id": "computer_1",
+            "actions": [{"type": "click", "x": 10, "y": 20}],
+            "pending_safety_checks": [],
+            "status": "completed",
+        }],
+    })
+    assert result["computer_calls"][0]["call_id"] == "computer_1"
+    assert result["function_calls"] == []
+
+
+def test_image_data_url_validates_and_encodes_jpeg():
+    encoded = muse.image_data_url(b"image-bytes", "image/jpeg")
+    assert encoded == "data:image/jpeg;base64," + base64.b64encode(b"image-bytes").decode("ascii")
+
+
+def test_image_data_url_rejects_empty_and_unsupported_images():
+    import pytest
+    with pytest.raises(ValueError):
+        muse.image_data_url(b"")
+    with pytest.raises(ValueError):
+        muse.image_data_url(b"abc", "image/gif")
+
+
+def test_function_arguments_never_returns_non_object():
+    assert muse._function_arguments('["x"]') == {"_invalid_arguments_type": "list"}
+    assert "_invalid_json_arguments" in muse._function_arguments("{broken")
