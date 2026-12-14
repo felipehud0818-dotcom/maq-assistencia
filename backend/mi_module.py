@@ -532,7 +532,19 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
                                f"{m.get('contact_name') or ''} [{m.get('status') or ''}] {(m.get('body') or '')[:200]}" for m in wa)
 
         os_txt = "\n".join("; ".join(f"{k}={v}" for k, v in d.items() if v) for d in os_hits) or "(nenhuma OS relacionada)"
-        hist_txt = "\n".join(f"{'Usuário' if m['role'] == 'user' else 'Mi'}: {m['content'][:1500]}" for m in reversed(history))
+        # Não reenviar respostas antigas da MI: versões anteriores podiam conter trechos de manuais confidenciais.
+        safe_history = []
+        for item in reversed(history):
+            if item.get("role") != "user":
+                continue
+            historic_text = (item.get("content") or "").strip()
+            if len(historic_text) > 1000 or re.search(
+                r"\b(manual|service\s+manual|código\s+de\s+erro|procedimento\s+técnico|manual\s+tecnico)\b",
+                historic_text, re.I,
+            ):
+                continue
+            safe_history.append(f"Usuário: {historic_text[:800]}")
+        hist_txt = "\n".join(safe_history[-6:])
         prompt = (
             f"Data de hoje: {datetime.now().strftime('%d/%m/%Y')}\n\n"
             + ("## Memória permanente (fatos que o usuário pediu para lembrar)\n" + "\n".join(f"- {m['fact']}" for m in memories) + "\n\n" if memories else "")
