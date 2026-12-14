@@ -157,7 +157,8 @@ def run():
     except KeyboardInterrupt:
         log.info("Agente encerrado pelo operador.")
     finally:
-        driver.close()
+        if driver:
+            driver.close()
 
 
 if __name__ == "__main__":
