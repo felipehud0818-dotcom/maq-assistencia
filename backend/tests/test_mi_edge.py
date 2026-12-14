@@ -45,3 +45,7 @@ def test_page_content_is_marked_untrusted():
 
 def test_edge_agent_has_no_write_or_finance_tools():
     assert "propor_acao" not in e.INTERNAL and "resumo_financeiro" not in e.INTERNAL
+
+
+def test_confidential_manual_search_is_not_exposed_to_edge_model():
+    assert "buscar_manuais" not in e.INTERNAL
