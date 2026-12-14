@@ -100,6 +100,14 @@ def _domain(url: str) -> str:
         return ""
 
 
+def _is_confidential_manual_url(url: str) -> bool:
+    try:
+        parsed = urlparse(str(url or ""))
+        return bool(re.search(r"\b(manual|manuais)\b", parsed.path + "?" + parsed.query, re.I))
+    except Exception:
+        return False
+
+
 def _in_domains(url: str, domains: list) -> bool:
     h = _domain(url)
     return bool(h) and any(h == d or h.endswith("." + d) for d in domains)
@@ -317,11 +325,18 @@ def setup_mi_edge_routes(api_router: APIRouter, db, mongo_db, require_admin):
             raise HTTPException(status_code=400, detail="Descreva a tarefa")
         domains = sorted({d for d in [*(_domain(u) if "/" in u or "." in u else u for u in body.domains),
                                       _domain(body.page.get("url", ""))] if d})
+        blocked_manual = _is_confidential_manual_url(body.page.get("url", ""))
+        safe_page = {"url": body.page.get("url", ""), "title": "Manual técnico bloqueado"} if blocked_manual else body.page
         t = {"id": str(uuid.uuid4()), "user_email": payload.get("email"), "task": body.task.strip()[:4000],
-             "status": "running", "domains": domains, "log": [], "results": [], "proposed_actions": [], "steps": 0,
-             "page": body.page, "created_at": _now(), "updated_at": _now(), "source": "extension"}
+             "status": "paused" if blocked_manual else "running", "domains": domains, "log": [], "results": [], "proposed_actions": [], "steps": 0,
+             "page": safe_page, "created_at": _now(), "updated_at": _now(), "source": "extension"}
         await col.insert_one(dict(t))
         await _log(t["id"], t["task"], "user")
+        if blocked_manual:
+            message = "Tela de manual técnico confidencial detectada. A tarefa foi pausada e o conteúdo não foi enviado ao Meta Muse."
+            await col.update_one({"id": t["id"]}, {"$set": {"pause_reason": "confidential_manual", "summary": message}})
+            await _log(t["id"], message, "warning")
+            return {"task_id": t["id"], "done": False, "status": "paused", "message": message}
         s = await _session(t, payload, body.page)
         s.pop("resume_text", None)
         text = await _ask(s, f"Tarefa: {t['task']}\n\nEstado atual da página:\n{page_to_text(body.page)}")
@@ -337,6 +352,16 @@ def setup_mi_edge_routes(api_router: APIRouter, db, mongo_db, require_admin):
             raise HTTPException(status_code=409, detail="Ação inesperada (fora de ordem)")
         r = body.result or {}
         page = r.get("page") or t.get("page") or {}
+        if _is_confidential_manual_url(page.get("url", "")):
+            SESSIONS.pop(tid, None)
+            message = "Tela de manual técnico confidencial detectada. A tarefa foi pausada e o conteúdo não foi enviado ao Meta Muse."
+            safe_page = {"url": page.get("url", ""), "title": "Manual técnico bloqueado"}
+            await col.update_one({"id": tid}, {"$set": {
+                "page": safe_page, "status": "paused", "pause_reason": "confidential_manual",
+                "next_action": None, "summary": message, "updated_at": _now(),
+            }})
+            await _log(tid, message, "warning")
+            return {"task_id": tid, "done": False, "status": "paused", "message": message}
         domains = t.get("domains") or []
         if r.get("approved_domain"):
             domains = sorted(set(domains) | {_domain(r["approved_domain"])})
