@@ -7,6 +7,9 @@ import uuid
 import base64
 from datetime import datetime, timezone, timedelta
 from typing import Optional
+from pathlib import Path
+import io
+import zipfile
 
 from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel, Field
@@ -44,6 +47,7 @@ class PairBody(BaseModel):
 class ScreenshotBody(BaseModel):
     screenshot_b64: str = Field(min_length=16)
     mime_type: str = "image/png"
+    page_url: str = ""
     call_id: Optional[str] = None
     acknowledged_safety_checks: list = Field(default_factory=list)
 
@@ -94,6 +98,21 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
         })
         return {"device_id": device_id, "device_name": body.device_name.strip(), "token": token}
 
+    @router.get("/package.zip")
+    async def download_agent_package(_: dict = Depends(require_admin)):
+        root = Path(__file__).resolve().parent.parent / "local-agent"
+        required = ["mi_local_agent.py", "requirements.txt", "setup.bat", "start.bat", "README.md"]
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as archive:
+            for name in required:
+                path = root / name
+                if not path.is_file():
+                    raise HTTPException(status_code=500, detail=f"Arquivo ausente: {name}")
+                archive.write(path, f"mi-local-agent/{name}")
+        from fastapi.responses import Response
+        return Response(buf.getvalue(), media_type="application/zip",
+                        headers={"Content-Disposition": 'attachment; filename="mi-local-agent-windows.zip"'})
+
     @router.get("/status")
     async def agent_status(payload: dict = Depends(require_admin)):
         rows = await devices.find({"user_email": payload["email"], "active": True},
@@ -113,6 +132,15 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
 
     @router.get("/next")
     async def next_task(device: dict = Depends(_device)):
+        approved = await tasks.find_one_and_update(
+            {"user_email": device["user_email"], "device_id": device["id"],
+             "source": "local_agent", "status": "running", "safety_approved": True},
+            {"$set": {"safety_approved": False, "updated_at": _iso()}},
+            sort=[("updated_at", 1)], return_document=ReturnDocument.AFTER,
+            projection={"_id": 0, "page": 0, "log": 0},
+        )
+        if approved:
+            return {"task": approved}
         task = await tasks.find_one_and_update(
             {"user_email": device["user_email"], "source": "local_agent", "status": "queued",
              "$or": [{"device_id": None}, {"device_id": device["id"]}]},
@@ -129,6 +157,20 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
                                      "user_email": device["user_email"], "status": "running"}, {"_id": 0})
         if not task:
             raise HTTPException(status_code=404, detail="Tarefa não encontrada ou não pertence a este agente.")
+        page_url = (body.page_url or "").strip()
+        if not page_url:
+            raise HTTPException(status_code=400, detail="URL atual obrigatória para validar o domínio.")
+        if page_url != "about:blank":
+            from urllib.parse import urlparse
+            parsed = urlparse(page_url)
+            host = (parsed.hostname or "").lower().removeprefix("www.")
+            allowed = task.get("domains") or []
+            if not host or not any(host == d or host.endswith("." + d) for d in allowed):
+                await tasks.update_one({"id": task_id}, {"$set": {"status": "paused", "pause_reason": "domain_not_allowed"}})
+                raise HTTPException(status_code=403, detail="Domínio fora da lista autorizada. Tarefa pausada.")
+            if "manual" in (parsed.path or "").lower():
+                await tasks.update_one({"id": task_id}, {"$set": {"status": "paused", "pause_reason": "confidential_manual"}})
+                raise HTTPException(status_code=403, detail="Tela de manual técnico bloqueada; captura não enviada à Meta.")
         try:
             raw = base64.b64decode(body.screenshot_b64, validate=True)
         except Exception:
@@ -216,6 +258,9 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
                                      "user_email": device["user_email"]}, {"_id": 0})
         if not task:
             raise HTTPException(status_code=404, detail="Tarefa não encontrada.")
+        expected_call = task.get("pending_call_id")
+        if expected_call and body.get("call_id") != expected_call:
+            raise HTTPException(status_code=409, detail="Resultado não corresponde à ação pendente.")
         if body.get("error"):
             status, summary = "error", str(body["error"])[:2000]
         else:
@@ -225,6 +270,8 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
             "pending_call_id": None, "pending_actions": None,
             "approved_safety_checks": [],
         }})
+        if status == "error":
+            await _report_result(mongo_db, task, "A execução foi interrompida: " + summary)
         return {"ok": True, "status": status, "summary": summary}
 
     api_router.include_router(router)
