@@ -1,6 +1,4 @@
 """Mi — assistente IA com contexto de todas as OSs (Supabase) e do texto dos manuais (indexado no Mongo)."""
-from dotenv import dotenv_values
-import hashlib
 import os
 import re
 import time
@@ -19,17 +17,19 @@ from pydantic import BaseModel
 import mi_agent
 import mi_config
 import mi_tools
+import mi_muse_provider as muse
 from manuais_module import get_object, _convert_pptx_to_pdf
 
 logger = logging.getLogger(__name__)
 TOOLS_PROMPT = (
     "\n\nFERRAMENTAS: você tem ferramentas para consultar o banco NA HORA (buscar_os, obter_os, contar_os, buscar_roteiros, "
-    "obter_roteiro, resumo_financeiro, buscar_estoque, buscar_manuais, mensagens_whatsapp). O contexto abaixo pode estar "
+    "obter_roteiro, resumo_financeiro, buscar_estoque, mensagens_whatsapp). O contexto abaixo pode estar "
     "incompleto ou desatualizado: sempre que a pergunta depender de dados atuais, contagens, listas completas, status, valores "
     "ou roteiros, CONSULTE as ferramentas antes de responder; para perguntas complexas, planeje e encadeie várias consultas. "
     "NUNCA invente OSs, status, peças, valores ou resultados: se a ferramenta não trouxer, diga que não encontrou. "
     "Para QUALQUER alteração ou execução (criar/editar OS ou roteiro, WhatsApp, Telecontrol, laudo, taxa paga, PDF, memória) "
     "use a ferramenta propor_acao com o objeto da ação (mesmos formatos de AÇÕES); ela só executa após o usuário confirmar. "
+    "Manuais técnicos confidenciais não são enviados ao provedor externo; não tente reproduzir seu conteúdo. "
     "Com ferramentas disponíveis, não escreva o bloco <acoes>. "
     "TAREFAS EM SITES EXTERNOS (Telecontrol Hisense/HQ, portais de fabricantes, qualquer site): use propor_acao com "
     "{\"type\":\"browser_task\",\"task\":\"descrição completa e objetiva do que fazer e do que trazer\",\"domains\":[\"dominio.com.br\"]} "
@@ -38,8 +38,6 @@ TOOLS_PROMPT = (
     "proponha a browser_task e explique que, ao confirmar o cartão, o agente local executa a tarefa; se não houver computador pareado, ela aguardará na fila. Se existir uma ação própria (ex.: sync_orders para "
     "puxar ordens do Telecontrol por integração), prefira-a quando atender ao pedido."
 )
-MODEL = "gpt-5.4"
-
 OS_FIELDS = [
     "os_number", "customer_name", "status", "source", "brand", "model", "product", "service_type",
     "reported_defect", "technical_diagnosis", "required_parts", "address", "number", "complement", "city", "neighborhood",
@@ -53,7 +51,6 @@ como para por com sem se ser sao tem ter foi esta estao isso esse essa este me m
 qual sobre mais menos muito todas todos tudo pelo pela ate ja nao sim ola oi cliente clientes ordem ordens
 servico roteiro roteiros rota rotas onde quem liste listar lista mostre mostrar encontre encontrar informe favor
 pode poderia preciso quero saber dados informacao informacoes""".split())
-_llm_state = {"openai_off_until": 0.0}
 _routes_cache = {"ts": 0.0, "docs": []}
 
 _os_cache = {"ts": 0.0, "docs": [], "blobs": [], "stats": ""}
@@ -305,20 +302,6 @@ SYSTEM = (
 )
 
 
-async def _ollama_chat(prompt: str) -> str:
-    """Fallback: Ollama Cloud quando a Universal Key falha (ex: saldo esgotado)."""
-    import httpx
-    async with httpx.AsyncClient(timeout=120) as client:
-        r = await client.post(
-            f"{os.environ['OLLAMA_BASE_URL']}/api/chat",
-            headers={"Authorization": f"Bearer {os.environ['OLLAMA_API_KEY']}"},
-            json={"model": os.environ["OLLAMA_MODEL"], "stream": False,
-                  "messages": [{"role": "system", "content": SYSTEM_FULL}, {"role": "user", "content": prompt}]},
-        )
-        r.raise_for_status()
-        return (r.json().get("message", {}).get("content") or "").strip()
-
-
 class ChatBody(BaseModel):
     message: str
     conversation_id: Optional[str] = None
@@ -330,38 +313,6 @@ class ChatBody(BaseModel):
 
 SYSTEM_FULL = (SYSTEM + "\nREGIONAIS DE SABARÁ (use para localizar OSs e montar roteiros):\n" + mi_agent.regions_text()
                + "\n\n" + mi_agent.ACTIONS_PROMPT)
-
-def _get_mi_llm_keys():
-    """
-    Lê as chaves diretamente do backend/.env em cada chamada.
-    Aceita uma chave ou várias, separadas por vírgula.
-    """
-    env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
-
-    try:
-        config = dotenv_values(env_path)
-    except Exception as e:
-        logger.error(f"[Mi] Erro ao ler .env: {e}")
-        config = {}
-
-    keys = []
-
-    # MI_LLM_KEYS permite configurar várias chaves.
-    # MI_LLM_KEY continua sendo a opção de chave única.
-    for variable in ("MI_LLM_KEYS", "MI_LLM_KEY"):
-        raw = config.get(variable) or os.environ.get(variable) or ""
-        for key in re.split(r"[,;\n]+", str(raw)):
-            key = key.strip().strip('"').strip("'")
-            # Corrige chave colada com prefixo duplicado ("sk-sk-emergent-...").
-            while key.startswith("sk-sk-"):
-                key = key[3:]
-            if key and key not in keys:
-                keys.append(key)
-    # Último recurso antes do Ollama: Universal Key gerenciada da conta.
-    if os.environ.get("EMERGENT_LLM_KEY") and os.environ["EMERGENT_LLM_KEY"] not in keys:
-        keys.append(os.environ["EMERGENT_LLM_KEY"])
-
-    return keys
 
 async def _finance_unlocked(request, email: str, payload: dict) -> bool:
     """A Mi só lê o Financeiro se a requisição trouxer o desbloqueio válido da senha do Financeiro."""
@@ -528,7 +479,6 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
             if f:
                 fresh[n] = f
         os_hits = [fresh.pop(str(d.get("os_number")), d) for d in os_hits] + list(fresh.values())
-        man_hits = await _search_manuals(mongo_db, f"{text} {hist_q[-150:]}", limit=10)
         geo_txt = _geo_context(text) or _geo_context(f"{text} {hist_q}")
         region_txt = mi_agent.region_context(text, _os_cache["docs"])
         routes_txt, route_nums = await _routes_context(db, f"{text} {hist_q[-200:]}")
@@ -541,7 +491,6 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
             if f:
                 os_hits.append(f)
                 have.add(n)
-        titles = [d["title"] async for d in mongo_db["mi_manual_index"].find({}, {"title": 1})]
         wa_txt = ""
         if re.search(r"whats|zap|wpp|mensag", text, re.I):
             wa = (await db.whatsapp_messages.find({"direction": "inbound"}, {"_id": 0}).sort("received_at", -1).to_list(20)
@@ -550,7 +499,6 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
                                f"{m.get('contact_name') or ''} [{m.get('status') or ''}] {(m.get('body') or '')[:200]}" for m in wa)
 
         os_txt = "\n".join("; ".join(f"{k}={v}" for k, v in d.items() if v) for d in os_hits) or "(nenhuma OS relacionada)"
-        man_txt = "\n\n".join(f"[{h['title']} — pág. {h['page']}]\n{h['text']}" for h in man_hits) or "(nenhum trecho encontrado)"
         hist_txt = "\n".join(f"{'Usuário' if m['role'] == 'user' else 'Mi'}: {m['content'][:1500]}" for m in reversed(history))
         prompt = (
             f"Data de hoje: {datetime.now().strftime('%d/%m/%Y')}\n\n"
@@ -562,67 +510,55 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
             + (f"## OSs por regional de Sabará\n{region_txt}\n\n" if region_txt else "")
             + (f"## WhatsApp — últimas mensagens (← recebida, → enviada)\n{wa_txt or '(nenhuma)'}\n\n" if wa_txt or re.search(r"whats|zap|wpp|mensag", text, re.I) else "")
             + f"## Roteiros (os que batem com a pergunta em detalhe + recentes)\n{routes_txt}\n\n"
-            f"## Manuais disponíveis\n" + "\n".join(f"- {t}" for t in titles) + "\n\n"
-            f"## Trechos de manuais relevantes\n{man_txt}\n\n"
             + (f"## Fotos enviadas nesta conversa: {len(conv_photos)} (serão FOTO 1..{len(conv_photos)} do laudo)\n\n" if conv_photos else "")
             + (f"## Comprovantes lidos nas imagens desta mensagem\n{receipts_txt}\n\n" if receipts_txt else "")
             + f"## Conversa anterior\n{hist_txt or '(início)'}\n\n"
             f"## Pergunta\n{text}"
         )
         answer = ""
-        keys = _get_mi_llm_keys()
         cfg = await mi_config.get_config(mongo_db)
         use_tools = cfg.tools_enabled and cfg.execution_mode == "tools"
         ctx = mi_tools.ToolContext(db=db, mongo_db=mongo_db, payload=payload, conversation_id=cid,
                                    finance_unlocked=await _finance_unlocked(request, email, payload))
-
-        from emergentintegrations.llm.chat import LlmChat, UserMessage
-
-        if not keys:
-            logger.warning("[Mi] Nenhuma chave de IA configurada")
-
-        # Tenta as chaves em sequência (cada uma com cooldown próprio); depois o Ollama.
-        for i, key in enumerate(keys):
-            cooldown_key = f"off_{hashlib.sha256(key.encode()).hexdigest()[:16]}"
-            if time.time() < _llm_state.get(cooldown_key, 0):
-                continue
-            ctx.proposed = []
-            try:
-                chat = (LlmChat(api_key=key, session_id=f"mi-{cid}",
-                                system_message=SYSTEM_FULL + (TOOLS_PROMPT if use_tools else ""))
-                        .with_model(cfg.provider, cfg.model).with_params(**mi_config.completion_params(cfg)))
-                if use_tools:
-                    chat = chat.with_tools(mi_tools.TOOLS, tool_choice="auto")
-                    resp = await chat.send_message_with_tools(UserMessage(text=prompt))
-                    rounds = 0
-                    while resp.tool_calls and rounds < cfg.max_tool_rounds:
-                        rounds += 1
-                        for tc in resp.tool_calls:
-                            chat.add_tool_result(tc.id, await mi_tools.dispatch(ctx, tc.name, tc.arguments))
-                        resp = await chat.send_message_with_tools()
-                    answer = (resp.content or "").strip()
-                    if not answer and resp.tool_calls:
-                        answer = "Não consegui concluir a análise dentro do limite de consultas. Pode detalhar um pouco mais o pedido?"
-                    logger.info(f"[Mi] chave {i + 1}: {rounds} rodada(s) de ferramentas")
-                else:
-                    answer = (await chat.send_message(UserMessage(text=prompt)) or "").strip()
-                if answer or ctx.proposed:
-                    break
-            except Exception as e:
-                _llm_state[cooldown_key] = time.time() + cfg.key_cooldown_s
-                logger.warning(f"[Mi] Chave {i + 1} falhou: {str(e)[-200:]}")
-
-        if not answer and not ctx.proposed:
-            if not cfg.ollama_fallback:
-                raise HTTPException(status_code=424, detail="Nenhum provedor de IA respondeu. Verifique o saldo da chave de IA.")
-            try:
-                answer = await _ollama_chat(prompt)
-            except Exception as e:
-                logger.error(f"[Mi] Ollama falhou: {e!r}")
-                raise HTTPException(
-                    status_code=424,
-                    detail=("Não foi possível utilizar nenhum provedor de IA. Verifique o saldo das chaves da Mi "
-                            "(MI_LLM_KEY/MI_LLM_KEYS) e a configuração do Ollama."))
+        instructions = SYSTEM_FULL + (TOOLS_PROMPT if use_tools else "")
+        # Manuais técnicos não entram no prompt nem nas ferramentas enviadas à Meta.
+        muse_tools = [tool for tool in mi_tools.TOOLS if tool["function"]["name"] != "buscar_manuais"] if use_tools else None
+        try:
+            response = await muse.create_chat_response(
+                [{"role": "user", "content": prompt}],
+                instructions,
+                tools=muse_tools,
+                max_output_tokens=cfg.max_output_tokens,
+            )
+            rounds = 0
+            while response.get("function_calls") and rounds < cfg.max_tool_rounds:
+                if not response.get("response_id"):
+                    raise muse.MuseAPIError("A Meta não retornou response_id para continuar as ferramentas.")
+                outputs = []
+                for call in response["function_calls"]:
+                    if not call.get("call_id") or not call.get("name"):
+                        raise muse.MuseAPIError("A Meta retornou uma chamada de ferramenta incompleta.")
+                    result = await mi_tools.dispatch(ctx, call["name"], call.get("arguments") or {})
+                    outputs.append({"call_id": call["call_id"], "output": result})
+                rounds += 1
+                response = await muse.continue_chat_response(
+                    response["response_id"], outputs,
+                    instructions=instructions,
+                    tools=muse_tools,
+                    max_output_tokens=cfg.max_output_tokens,
+                )
+            answer = (response.get("message") or "").strip()
+            if response.get("status") == "incomplete":
+                answer = answer or "A resposta da MI ficou incompleta. Tente novamente com uma solicitação menor."
+            elif response.get("function_calls"):
+                answer = answer or "A MI atingiu o limite de consultas desta resposta. Peça para continuar."
+            if not answer and not ctx.proposed:
+                raise muse.MuseAPIError("A Meta não retornou uma resposta utilizável.")
+            logger.info("[MI Muse] %s rodada(s) de ferramentas", rounds)
+        except muse.MuseConfigurationError as e:
+            raise HTTPException(status_code=424, detail=str(e))
+        except muse.MuseAPIError as e:
+            raise HTTPException(status_code=502, detail=str(e))
 
         answer, acts = mi_agent.parse_actions(answer)
         acts = acts + ctx.proposed
