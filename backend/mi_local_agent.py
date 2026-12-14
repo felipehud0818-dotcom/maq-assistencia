@@ -391,7 +391,7 @@ async def queue_task(mongo_db, payload: dict, task: str, domains: list, conversa
     await mongo_db["mi_edge_tasks"].insert_one({
         "id": tid, "user_email": user_email, "task": task.strip()[:4000],
         "status": "queued", "domains": normalized_domains,
-        "log": [{"text": task[:2000], "kind": "user", "at": _iso()}],
+        "log": [{"text": "Tarefa recebida e adicionada à fila do agente Windows.", "kind": "user", "at": _iso()}],
         "results": [], "proposed_actions": [], "steps": 0, "page": {},
         "created_at": _iso(), "updated_at": _iso(), "source": "local_agent",
         "conversation_id": conversation_id, "device_id": device.get("id") if device else None,
