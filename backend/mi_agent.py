@@ -271,8 +271,8 @@ async def execute(db, a: dict, payload: dict = None):
             {"user_email": (payload or {}).get("email"), "active": True},
             {"_id": 0, "id": 1}, sort=[("last_seen", -1)])
         if not device:
-            return f"Tarefa {tid} adicionada à fila. Pareie o computador Windows na MI para executá-la."
-        return f"Tarefa {tid} enviada para o agente local. Ela começará quando o computador estiver conectado."
+            return {"text": f"Tarefa {tid} adicionada à fila. Pareie o computador Windows na MI para executá-la.", "task_id": tid}
+        return {"text": f"Tarefa {tid} enviada para o agente local. Ela começará quando o computador estiver conectado.", "task_id": tid}
     if t == "delete_os":
         num = str(a.get("os_number") or "")
         res = await db.service_orders.delete_one({"os_number": num})
