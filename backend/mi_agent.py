@@ -163,7 +163,7 @@ def summarize(a: dict) -> str:
     if t == "create_os":
         return "Criar OS: " + "; ".join(f"{k}={v}" for k, v in (a.get("fields") or {}).items() if v)
     if t == "browser_task":
-        return (f"Executar no seu navegador (extensão MI Edge): {str(a.get('task'))[:400]}"
+        return (f"Executar no Chrome do computador pareado (agente local MI, sem extensão): {str(a.get('task'))[:400]}"
                 + (f" — sites: {', '.join(a.get('domains') or [])}" if a.get("domains") else ""))
     return t
 

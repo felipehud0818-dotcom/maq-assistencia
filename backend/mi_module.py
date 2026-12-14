@@ -34,8 +34,8 @@ TOOLS_PROMPT = (
     "TAREFAS EM SITES EXTERNOS (Telecontrol Hisense/HQ, portais de fabricantes, qualquer site): use propor_acao com "
     "{\"type\":\"browser_task\",\"task\":\"descrição completa e objetiva do que fazer e do que trazer\",\"domains\":[\"dominio.com.br\"]} "
     "(Telecontrol Hisense/HQ: domains [\"posvenda.telecontrol.com.br\"]); "
-    "o agente MI Edge executa no navegador do usuário com a extensão instalada. Nunca diga que está 'sem permissão': "
-    "proponha a browser_task e explique que, ao confirmar o cartão, a extensão MI Edge executa no Chrome. Se existir uma ação própria (ex.: sync_orders para "
+    "o agente local MI executa no Chrome do computador Windows pareado, sem extensão. Nunca diga que está 'sem permissão': "
+    "proponha a browser_task e explique que, ao confirmar o cartão, o agente local executa a tarefa; se não houver computador pareado, ela aguardará na fila. Se existir uma ação própria (ex.: sync_orders para "
     "puxar ordens do Telecontrol por integração), prefira-a quando atender ao pedido."
 )
 MODEL = "gpt-5.4"
