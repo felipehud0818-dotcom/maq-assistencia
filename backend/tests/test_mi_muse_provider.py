@@ -90,3 +90,64 @@ def test_image_data_url_rejects_empty_and_unsupported_images():
 def test_function_arguments_never_returns_non_object():
     assert muse._function_arguments('["x"]') == {"_invalid_arguments_type": "list"}
     assert "_invalid_json_arguments" in muse._function_arguments("{broken")
+
+
+def test_create_chat_response_uses_meta_responses_api(monkeypatch):
+    import asyncio
+
+    captured = {}
+
+    class FakeResponses:
+        async def create(self, **kwargs):
+            captured.update(kwargs)
+            return {"id": "resp_chat", "status": "completed", "output_text": "Olá"}
+
+    class FakeClient:
+        responses = FakeResponses()
+
+        async def close(self):
+            return None
+
+    monkeypatch.setattr(muse, "_client", lambda: FakeClient())
+    result = asyncio.run(muse.create_chat_response(
+        [{"role": "user", "content": "Olá"}],
+        "Instruções",
+        tools=[{
+            "type": "function",
+            "function": {"name": "buscar_os", "parameters": {"type": "object", "properties": {}}},
+        }],
+        max_output_tokens=900,
+    ))
+    assert result["message"] == "Olá"
+    assert captured["model"] == muse.DEFAULT_MODEL
+    assert captured["tools"][0]["name"] == "buscar_os"
+    assert captured["max_output_tokens"] == 900
+
+
+def test_continue_chat_response_sends_function_call_output(monkeypatch):
+    import asyncio
+
+    captured = {}
+
+    class FakeResponses:
+        async def create(self, **kwargs):
+            captured.update(kwargs)
+            return {"id": "resp_next", "status": "completed", "output_text": "Consulta concluída"}
+
+    class FakeClient:
+        responses = FakeResponses()
+
+        async def close(self):
+            return None
+
+    monkeypatch.setattr(muse, "_client", lambda: FakeClient())
+    result = asyncio.run(muse.continue_chat_response(
+        "resp_previous",
+        [{"call_id": "call_123", "output": {"ok": True, "total": 2}}],
+        instructions="Continue",
+    ))
+    assert result["message"] == "Consulta concluída"
+    assert captured["previous_response_id"] == "resp_previous"
+    assert captured["input"][0]["type"] == "function_call_output"
+    assert captured["input"][0]["call_id"] == "call_123"
+    assert '"total": 2' in captured["input"][0]["output"]
