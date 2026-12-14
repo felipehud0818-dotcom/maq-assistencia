@@ -52,10 +52,15 @@ class BrowserDriver:
         self.allowed_domains = [str(x).lower().removeprefix("www.") for x in (allowed_domains or [])]
         self.play = sync_playwright().start()
         PROFILE.mkdir(parents=True, exist_ok=True)
-        self.context = self.play.chromium.launch_persistent_context(
-            user_data_dir=str(PROFILE), headless=False, viewport=VIEWPORT,
-            args=["--disable-extensions", "--no-first-run", "--no-default-browser-check"],
-        )
+        launch_args = {
+            "user_data_dir": str(PROFILE), "headless": False, "viewport": VIEWPORT,
+            "args": ["--disable-extensions", "--no-first-run", "--no-default-browser-check"],
+        }
+        try:
+            self.context = self.play.chromium.launch_persistent_context(channel="chrome", **launch_args)
+        except Exception:
+            # Fallback to the bundled Chromium installed by setup.bat.
+            self.context = self.play.chromium.launch_persistent_context(**launch_args)
         self.page = self.context.pages[0] if self.context.pages else self.context.new_page()
 
     def validate_page(self):
@@ -146,6 +151,9 @@ def run():
                     safety_acks = task.get("approved_safety_checks") or []
                     try:
                         driver = BrowserDriver(task.get("domains") or [])
+                        if task.get("domains"):
+                            driver.page.goto("https://" + task["domains"][0], wait_until="domcontentloaded", timeout=30000)
+                            driver.validate_page()
                     except Exception as exc:
                         api(client, "POST", f"/api/mi-local-agent/tasks/{tid}/result",
                             json={"error": "Não foi possível abrir o Chrome: " + str(exc)[:900], "call_id": call_id})
