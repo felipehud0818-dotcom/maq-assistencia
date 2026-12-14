@@ -224,6 +224,7 @@ def setup_mi_edge_routes(api_router: APIRouter, db, mongo_db, require_admin):
                 )
                 s["tool_outputs"] = []
             s["response_id"] = response.get("response_id")
+            s["response_status"] = response.get("status")
             s["pending"].extend(response.get("function_calls") or [])
             return (response.get("message") or "").strip()
         except muse.MuseConfigurationError as exc:
@@ -271,11 +272,16 @@ def setup_mi_edge_routes(api_router: APIRouter, db, mongo_db, require_admin):
                 text = await _ask(s, None)
                 continue
             SESSIONS.pop(t["id"], None)
-            await col.update_one({"id": t["id"]}, {"$set": {"status": "done", "summary": text or "Tarefa concluída.",
+            final_text = text or "O Muse encerrou sem apresentar uma confirmação verificável."
+            completed = s.get("response_status") == "completed" and bool(text)
+            final_status = "done" if completed else "error"
+            if not completed:
+                final_text = text or "A resposta do Muse ficou incompleta ou sem confirmação. A tarefa não foi marcada como concluída."
+            await col.update_one({"id": t["id"]}, {"$set": {"status": final_status, "summary": final_text,
                                                             "next_action": None, "finished_at": _now(), "updated_at": _now()}})
             full = await col.find_one({"id": t["id"]}, {"_id": 0, "id": 1, "conversation_id": 1})
-            await _report_to_chat(mongo_db, full or t, text or "Tarefa concluída.")
-            return {"task_id": t["id"], "done": True, "message": text or "Tarefa concluída."}
+            await _report_to_chat(mongo_db, full or t, final_text)
+            return {"task_id": t["id"], "done": completed, "message": final_text}
 
     async def _store_results(tid: str, args: dict) -> int:
         key = str(args.get("chave") or "id")
@@ -345,8 +351,10 @@ def setup_mi_edge_routes(api_router: APIRouter, db, mongo_db, require_admin):
         s = await _session(t, payload, page)
         if t.get("steps", 0) + 1 >= MAX_STEPS:
             SESSIONS.pop(tid, None)
-            await col.update_one({"id": tid}, {"$set": {"status": "done", "summary": "Limite de passos atingido. Divida a tarefa."}})
-            return {"task_id": tid, "done": True, "message": "Limite de passos atingido. Divida a tarefa em partes menores."}
+            message = "Limite de passos atingido. A tarefa foi pausada; retome em etapas menores."
+            await col.update_one({"id": tid}, {"$set": {"status": "paused", "pause_reason": "max_steps",
+                                                        "summary": message, "updated_at": _now()}})
+            return {"task_id": tid, "done": False, "message": message}
         if "resume_text" in s:
             text = await _ask(s, s.pop("resume_text") + f"\n\nÚltima ação: {na.get('description')} → {content[:3000]}")
         else:
