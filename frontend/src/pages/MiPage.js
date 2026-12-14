@@ -52,6 +52,7 @@ const ActionCard = ({ a, onDecide }) => (
         <p className="text-gray-500 mt-0.5">{a.result || ACTION_STATUS[a.status]}</p>
         {a.url && <a href={`${process.env.REACT_APP_BACKEND_URL}${a.url}`} target="_blank" rel="noreferrer" className="font-medium underline" style={{ color: NAVY }} data-testid="mi-pdf-link">Abrir arquivo</a>}
         {a.url2 && <a href={`${process.env.REACT_APP_BACKEND_URL}${a.url2}`} target="_blank" rel="noreferrer" className="ml-3 font-medium underline" style={{ color: NAVY }} data-testid="mi-docx-link">Baixar DOCX</a>}
+        {a.task_progress && <ProgressTimeline progress={{ status: a.task_progress.status === "done" ? "completed" : a.task_progress.status, events: (a.task_progress.events || []).map(e => ({ label: e.text, detail: e.kind === "approval" ? "Etapa de segurança" : "", at: e.at })) }} compact />}
       </div>
     </div>
     {a.status === 'pending' && (
@@ -68,19 +69,20 @@ const ProgressTimeline = ({ progress, compact = false }) => {
   if (!events.length) return null;
   const failed = progress.status === "error";
   const completed = progress.status === "completed";
+  const waiting = ["queued", "awaiting_safety_approval", "paused", "awaiting_approval"].includes(progress.status);
   return (
     <div className={"mt-3 rounded-xl border px-3 py-3 " + (compact ? "bg-gray-50 border-gray-100" : "bg-white border-gray-200 shadow-sm")} data-testid="mi-progress-timeline">
       <div className="flex items-center gap-2 mb-2">
-        {failed ? <AlertCircle size={15} className="text-red-600" /> : completed ? <Check size={15} className="text-green-600" /> : <Loader2 size={15} className="animate-spin" style={{ color: RED }} />}
-        <span className="text-xs font-semibold text-gray-800">{failed ? "Etapa interrompida" : completed ? "Etapas concluídas" : "A MI está trabalhando"}</span>
+        {failed ? <AlertCircle size={15} className="text-red-600" /> : waiting ? <AlertCircle size={15} className="text-amber-600" /> : completed ? <Check size={15} className="text-green-600" /> : <Loader2 size={15} className="animate-spin" style={{ color: RED }} />}
+        <span className="text-xs font-semibold text-gray-800">{failed ? "Etapa interrompida" : completed ? "Etapas concluídas" : progress.status === "awaiting_safety_approval" ? "Aguardando sua aprovação" : progress.status === "queued" ? "Aguardando o computador Windows" : progress.status === "paused" ? "Tarefa pausada" : "A MI está trabalhando"}</span>
         <span className="ml-auto text-[10px] text-gray-400">{events.length} etapa(s)</span>
       </div>
       <ol className="space-y-2">
         {events.map((event, index) => {
-          const current = !completed && !failed && index === events.length - 1;
+          const current = !completed && !failed && !waiting && index === events.length - 1;
           return (
             <li key={index} className="flex items-start gap-2.5">
-              <span className="mt-0.5 shrink-0">{failed && index === events.length - 1 ? <AlertCircle size={13} className="text-red-600" /> : current ? <Loader2 size={13} className="animate-spin" style={{ color: RED }} /> : <Check size={13} className="text-green-600" />}</span>
+              <span className="mt-0.5 shrink-0">{failed && index === events.length - 1 ? <AlertCircle size={13} className="text-red-600" /> : waiting && index === events.length - 1 ? <AlertCircle size={13} className="text-amber-600" /> : current ? <Loader2 size={13} className="animate-spin" style={{ color: RED }} /> : <Check size={13} className="text-green-600" />}</span>
               <span className="min-w-0"><span className="block text-xs font-medium text-gray-700">{event.label}</span>{event.detail && <span className="block text-[11px] text-gray-500 mt-0.5">{event.detail}</span>}</span>
             </li>
           );
@@ -294,6 +296,28 @@ export default function MiPage() {
   };
 
   useEffect(() => { loadConvs(); }, [loadConvs]);
+
+  const localTaskIdsKey = [...new Set(messages.flatMap(m => (m.actions || []).map(a => a.task_id).filter(Boolean)))].join("|");
+  useEffect(() => {
+    if (!localTaskIdsKey) return undefined;
+    let active = true;
+    let timer;
+    const pollTasks = async () => {
+      const rows = await Promise.all(localTaskIdsKey.split("|").map(async id => {
+        try { return [id, (await axios.get(`${API}/mi-local-agent/tasks/${id}`, auth())).data]; }
+        catch { return [id, null]; }
+      }));
+      if (!active) return;
+      const updates = Object.fromEntries(rows.filter(([, data]) => data).map(([id, data]) => [id, data]));
+      setMessages(prev => prev.map(m => ({ ...m, actions: (m.actions || []).map(a => updates[a.task_id] ? { ...a, task_progress: updates[a.task_id] } : a) })));
+      const terminal = rows.filter(([, data]) => data).every(([, data]) => ["done", "error", "paused"].includes(data.status));
+      if (terminal && timer) clearInterval(timer);
+    };
+    pollTasks();
+    timer = setInterval(pollTasks, 1800);
+    return () => { active = false; if (timer) clearInterval(timer); };
+  }, [localTaskIdsKey, auth]);
+
   useEffect(() => {
     refreshAgent();
     const timer = setInterval(refreshAgent, 15000);
