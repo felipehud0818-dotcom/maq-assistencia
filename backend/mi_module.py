@@ -424,7 +424,7 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
 
     async def _set_action_status(aid, status, result, urls=None):
         extra = {f"actions.$.{k}": v for k, v in (urls or {}).items()}
-        await mongo_db["mi_actions"].update_one({"id": aid}, {"$set": {"status": status, "result": result}})
+        await mongo_db["mi_actions"].update_one({"id": aid}, {"$set": {"status": status, "result": result, **(urls or {})}})
         await msgs.update_one({"actions.id": aid}, {"$set": {"actions.$.status": status, "actions.$.result": result, **extra}})
 
     @api_router.post("/mi/actions/{aid}/{decision}")
@@ -469,7 +469,7 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
         try:
             result = await mi_agent.execute(db, act["action"], payload)
             if isinstance(result, dict):
-                urls = {k: result[k] for k in ("url", "url2") if result.get(k)}
+                urls = {k: result[k] for k in ("url", "url2", "task_id") if result.get(k)}
                 result = result.get("text") or "Feito"
             status = "done"
         except Exception as e:
