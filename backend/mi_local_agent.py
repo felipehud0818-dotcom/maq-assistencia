@@ -74,7 +74,7 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
 
     @router.post("/pairing-code")
     async def create_pairing_code(payload: dict = Depends(require_admin)):
-        code = f"{secrets.randbelow(90000000) + 10000000}"
+        code = f"{secrets.randbelow(900000) + 100000}"
         await pairings.delete_many({"user_email": payload["email"]})
         await pairings.insert_one({
             "code_hash": _hash(code), "user_email": payload["email"],
@@ -117,14 +117,10 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
     async def agent_status(payload: dict = Depends(require_admin)):
         rows = await devices.find({"user_email": payload["email"], "active": True},
                                   {"_id": 0, "token_hash": 0}).sort("last_seen", -1).to_list(20)
-        pending = await tasks.find(
-            {"user_email": payload["email"], "source": "local_agent", "status": "awaiting_safety_approval"},
-            {"_id": 0, "id": 1, "task": 1, "pending_safety_checks": 1, "created_at": 1},
-        ).sort("created_at", 1).to_list(10)
         return {"connected": any(
             d.get("last_seen") and (_now() - datetime.fromisoformat(d["last_seen"])).total_seconds() < 45
             for d in rows
-        ), "devices": rows, "pending_approvals": pending}
+        ), "devices": rows}
 
     @router.post("/revoke/{device_id}")
     async def revoke_device(device_id: str, payload: dict = Depends(require_admin)):
@@ -139,7 +135,7 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
         approved = await tasks.find_one_and_update(
             {"user_email": device["user_email"], "device_id": device["id"],
              "source": "local_agent", "status": "running", "safety_approved": True},
-            {"$set": {"resume_approved": True, "updated_at": _iso()}, "$unset": {"safety_approved": ""}},
+            {"$set": {"safety_approved": False, "updated_at": _iso()}},
             sort=[("updated_at", 1)], return_document=ReturnDocument.AFTER,
             projection={"_id": 0, "page": 0, "log": 0},
         )
