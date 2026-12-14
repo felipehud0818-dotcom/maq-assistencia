@@ -5,20 +5,13 @@ Só parâmetros suportados pelo modelo são enviados (ex.: temperatura não vai 
 """
 import os
 import time
-from typing import Optional
-
 from pydantic import BaseModel, Field
-
-_REASONING_PREFIXES = ("gpt-5", "o1", "o3", "o4")
 
 
 class MiModelConfig(BaseModel):
     provider: str = "meta"
     model: str = "muse-spark-1.3"
-    reasoning_effort: Optional[str] = Field(default="low", pattern="^(minimal|low|medium|high)$")
-    verbosity: Optional[str] = Field(default="low", pattern="^(low|medium|high)$")
     max_output_tokens: int = Field(default=6000, ge=256, le=32000)
-    temperature: Optional[float] = Field(default=None, ge=0, le=2)
     tools_enabled: bool = True
     max_tool_rounds: int = Field(default=6, ge=1, le=12)
     execution_mode: str = Field(default="tools", pattern="^(tools|context_only)$")
@@ -28,9 +21,7 @@ class MiModelConfig(BaseModel):
     ollama_fallback: bool = False
 
 
-_ENV = {"reasoning_effort": "MI_REASONING_EFFORT", "verbosity": "MI_VERBOSITY",
-        "max_output_tokens": "MI_MAX_OUTPUT_TOKENS", "temperature": "MI_TEMPERATURE",
-        "timeout_s": "MI_TIMEOUT_S", "max_tool_rounds": "MI_MAX_TOOL_ROUNDS"}
+_ENV = {"max_output_tokens": "MI_MAX_OUTPUT_TOKENS", "max_tool_rounds": "MI_MAX_TOOL_ROUNDS"}
 _cache = {"ts": 0.0, "cfg": None}
 
 
@@ -61,15 +52,3 @@ async def save_config(mongo_db, data: dict, user: str) -> MiModelConfig:
     return cfg
 
 
-def completion_params(cfg: MiModelConfig) -> dict:
-    """Parâmetros do LiteLLM compatíveis com o modelo escolhido."""
-    reasoning = cfg.provider == "openai" and cfg.model.startswith(_REASONING_PREFIXES)
-    p = {"max_tokens": cfg.max_output_tokens, "timeout": cfg.timeout_s, "num_retries": cfg.retries}
-    if reasoning:
-        if cfg.reasoning_effort:
-            p["reasoning_effort"] = cfg.reasoning_effort
-        if cfg.verbosity:
-            p["verbosity"] = cfg.verbosity
-    elif cfg.temperature is not None:
-        p["temperature"] = cfg.temperature
-    return p
