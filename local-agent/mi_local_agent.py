@@ -135,13 +135,16 @@ def run():
                         time.sleep(POLL_SECONDS)
                         continue
                     tid = task["id"]
-                    driver = BrowserDriver(task.get("domains") or [])
-                    call_id = None
-                    safety_acks = []
+                    call_id = task.get("pending_call_id") if task.get("resume_approved") else None
+                    safety_acks = task.get("approved_safety_checks") or []
+                    try:
+                        driver = BrowserDriver(task.get("domains") or [])
+                    except Exception as exc:
+                        api(client, "POST", f"/api/mi-local-agent/tasks/{tid}/result",
+                            json={"error": "Não foi possível abrir o Chrome: " + str(exc)[:900], "call_id": call_id})
+                        raise
                     if task.get("resume_approved"):
                         approved_actions = task.get("pending_actions") or []
-                        call_id = task.get("pending_call_id")
-                        safety_acks = task.get("approved_safety_checks") or []
                         try:
                             driver.execute(approved_actions)
                             api(client, "POST", f"/api/mi-local-agent/tasks/{tid}/result",
