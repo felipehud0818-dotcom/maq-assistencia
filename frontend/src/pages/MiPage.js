@@ -310,7 +310,7 @@ export default function MiPage() {
       if (!active) return;
       const updates = Object.fromEntries(rows.filter(([, data]) => data).map(([id, data]) => [id, data]));
       setMessages(prev => prev.map(m => ({ ...m, actions: (m.actions || []).map(a => updates[a.task_id] ? { ...a, task_progress: updates[a.task_id] } : a) })));
-      const terminal = rows.filter(([, data]) => data).every(([, data]) => ["done", "error", "paused"].includes(data.status));
+      const terminal = rows.length > 0 && rows.every(([, data]) => data && ["done", "error", "paused"].includes(data.status));
       if (terminal) {
         if (timer) clearInterval(timer);
         if (activeId) {
