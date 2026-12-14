@@ -617,7 +617,8 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
                 outputs = []
                 for call in response["function_calls"]:
                     tool_labels = {"buscar_os": "ordens de serviço", "obter_os": "detalhes das OSs", "contar_os": "contagem de OSs", "buscar_roteiros": "roteiros", "obter_roteiro": "detalhes do roteiro", "resumo_financeiro": "resumo financeiro", "buscar_estoque": "estoque", "mensagens_whatsapp": "mensagens do WhatsApp", "propor_acao": "proposta de ação"}
-                    await _emit_progress(run_id, email, cid, "tool", f"Consultando {tool_labels.get(call.get("name"), "o sistema")}", f"Ferramenta: {call.get("name")}.")
+                    tool_name = call.get("name") or ""
+                    await _emit_progress(run_id, email, cid, "tool", f"Consultando {tool_labels.get(tool_name, 'o sistema')}", f"Ferramenta: {tool_name}.")
                     if not call.get("call_id") or not call.get("name"):
                         raise muse.MuseAPIError("A Meta retornou uma chamada de ferramenta incompleta.")
                     result = await mi_tools.dispatch(ctx, call["name"], call.get("arguments") or {})
