@@ -1,0 +1,4 @@
+playwright==1.58.0
+httpx==0.28.1
+pydantic==2.12.5
+keyring==25.6.0
