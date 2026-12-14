@@ -1,7 +1,7 @@
-"""Configuração central dos modelos da Mi (sem parâmetros espalhados pelo código).
+"""Configuração operacional da MI, com Meta Muse como provedor único.
 
-Ordem de precedência: padrão do código < variáveis MI_* do ambiente < ajustes do admin (Mongo `mi_settings`).
-Só parâmetros suportados pelo modelo são enviados (ex.: temperatura não vai para modelos de raciocínio).
+Parâmetros operacionais podem ser ajustados pelo ambiente ou pelo administrador.
+Provider, modelo e fallback de IA permanecem fixos para impedir troca silenciosa de provedor.
 """
 import os
 import time
