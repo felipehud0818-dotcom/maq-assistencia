@@ -21,7 +21,7 @@ def test_default_config_uses_meta_muse_without_fallback():
 
 def test_invalid_config_rejected():
     with pytest.raises(Exception):
-        mi_config.MiModelConfig(reasoning_effort="extreme")
+        mi_config.MiModelConfig(max_output_tokens=1)
 
 
 def test_every_tool_has_handler_and_schema():
