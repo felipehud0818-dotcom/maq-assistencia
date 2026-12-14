@@ -83,7 +83,7 @@ const Bubble = ({ m, onDecide }) => {
   );
 };
 
-const ConversationList = ({ convs, activeId, onSelect, onNew, onDelete, mobileOpen, agentStatus, pairCode, onPair, onDownloadAgent, onRefreshAgent }) => (
+const ConversationList = ({ convs, activeId, onSelect, onNew, onDelete, mobileOpen, agentStatus, pairCode, onPair, onDownloadAgent, onRefreshAgent, onSafetyDecision }) => (
   <aside className={`${mobileOpen ? 'flex absolute inset-y-0 left-0 z-30 shadow-xl' : 'hidden'} md:static md:shadow-none md:flex w-64 shrink-0 flex-col border-r border-gray-200 bg-white`} data-testid="mi-conversation-list">
     <div className="p-3">
       <button onClick={onNew} className="w-full flex items-center gap-2 px-3 py-2.5 rounded-lg text-white text-sm font-medium transition-opacity hover:opacity-90" style={{ background: NAVY }} data-testid="mi-new-conversation-btn">
@@ -125,6 +125,16 @@ const ConversationList = ({ convs, activeId, onSelect, onNew, onDelete, mobileOp
       {(agentStatus?.devices || []).map(device => (
         <div key={device.id} className="border-t border-gray-100 pt-2 text-[10px] text-gray-500">
           {device.name} · {device.active ? "Ativo" : "Revogado"}
+        </div>
+      ))}
+      {(agentStatus?.pending_approvals || []).map(task => (
+        <div key={task.id} className="border-t border-amber-200 pt-2 space-y-1" data-testid={`mi-agent-safety-${task.id}`}>
+          <p className="text-[10px] font-semibold text-amber-800">Aprovação de segurança necessária</p>
+          <p className="text-[10px] text-gray-600 line-clamp-2">{task.task}</p>
+          <div className="flex gap-1">
+            <button onClick={() => onSafetyDecision(task.id, "approve")} className="flex-1 rounded px-2 py-1 text-[10px] text-white" style={{ background: NAVY }}>Aprovar etapa</button>
+            <button onClick={() => onSafetyDecision(task.id, "deny")} className="flex-1 rounded border border-gray-200 px-2 py-1 text-[10px] text-gray-600">Negar</button>
+          </div>
         </div>
       ))}
     </div>
@@ -215,6 +225,18 @@ export default function MiPage() {
     }
   };
 
+  const decideAgentSafety = async (taskId, decision) => {
+    try {
+      await axios.post(`${API}/mi-local-agent/tasks/${taskId}/safety-decision`, null, {
+        ...auth(), params: { decision }
+      });
+      toast.success(decision === "approve" ? "Etapa autorizada. O agente retomará a tarefa." : "Etapa negada. A tarefa foi pausada.");
+      refreshAgent();
+    } catch (e) {
+      toast.error(e?.response?.data?.detail || "Não foi possível registrar a decisão.");
+    }
+  };
+
   const downloadLocalAgent = async () => {
     try {
       const res = await axios.get(`${API}/mi-local-agent/package.zip`, { ...auth(), responseType: "blob" });
@@ -278,7 +300,7 @@ export default function MiPage() {
     <DashboardLayout>
       <div className="relative flex h-[calc(100vh-8rem)] lg:h-[calc(100vh-10rem)] rounded-xl border border-gray-200 overflow-hidden bg-gray-50" data-testid="mi-page">
         {histOpen && <div className="md:hidden absolute inset-0 z-20 bg-black/30" onClick={() => setHistOpen(false)} data-testid="mi-history-backdrop" />}
-        <ConversationList convs={convs} activeId={activeId} mobileOpen={histOpen} agentStatus={agentStatus} pairCode={pairCode} onPair={createPairingCode} onDownloadAgent={downloadLocalAgent} onRefreshAgent={refreshAgent}
+        <ConversationList convs={convs} activeId={activeId} mobileOpen={histOpen} agentStatus={agentStatus} pairCode={pairCode} onPair={createPairingCode} onDownloadAgent={downloadLocalAgent} onRefreshAgent={refreshAgent} onSafetyDecision={decideAgentSafety}
           onSelect={(id) => { setHistOpen(false); selectConv(id); }} onNew={() => { setHistOpen(false); newConv(); }} onDelete={deleteConv} />
         <section className="flex-1 flex flex-col min-w-0">
           <div className="md:hidden p-2 border-b border-gray-200 bg-white flex items-center justify-between">
