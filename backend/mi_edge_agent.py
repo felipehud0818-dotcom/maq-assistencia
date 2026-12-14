@@ -26,6 +26,7 @@ from pydantic import BaseModel
 
 import mi_config
 import mi_tools
+import mi_muse_provider as muse
 
 logger = logging.getLogger(__name__)
 MAX_STEPS = 150
@@ -84,7 +85,7 @@ BROWSER_TOOLS = [
                  {"chave": {"type": "string", "description": "campo único, ex.: os"},
                   "itens": {"type": "array", "items": {"type": "object"}}}, ["chave", "itens"]),
 ]
-INTERNAL_TOOLS = [t for t in mi_tools.TOOLS if t["function"]["name"] not in ("propor_acao", "resumo_financeiro")]
+INTERNAL_TOOLS = [t for t in mi_tools.TOOLS if t["function"]["name"] not in ("propor_acao", "resumo_financeiro", "buscar_manuais")]
 INTERNAL = {t["function"]["name"] for t in INTERNAL_TOOLS}
 
 
@@ -190,35 +191,49 @@ def setup_mi_edge_routes(api_router: APIRouter, db, mongo_db, require_admin, get
 
     async def _new_chat(t: dict, payload: dict):
         cfg = await mi_config.get_config(mongo_db)
-        keys = [k for k in get_keys() if k]
-        if not keys:
-            raise HTTPException(status_code=424, detail="Nenhuma chave de IA configurada para a Mi.")
-        from emergentintegrations.llm.chat import LlmChat
-        last = None
-        for key in keys:
-            try:
-                chat = (LlmChat(api_key=key, session_id=f"edge-{t['id']}-{uuid.uuid4().hex[:6]}",
-                                system_message=SYSTEM + f"\n\nDomínios autorizados nesta tarefa: {', '.join(t.get('domains') or []) or '(nenhum ainda)'}")
-                        .with_model(cfg.provider, cfg.model).with_params(**mi_config.completion_params(cfg))
-                        .with_tools(BROWSER_TOOLS + INTERNAL_TOOLS, tool_choice="auto"))
-                ctx = mi_tools.ToolContext(db=db, mongo_db=mongo_db, payload=payload, conversation_id=f"edge-{t['id']}")
-                return {"chat": chat, "pending": [], "ctx": ctx, "key": key}
-            except Exception as e:
-                last = e
-        raise HTTPException(status_code=424, detail=f"IA indisponível: {last}")
+        instructions = SYSTEM + f"\n\nDomínios autorizados nesta tarefa: {', '.join(t.get('domains') or []) or '(nenhum ainda)'}"
+        instructions += "\nManuais técnicos confidenciais não podem ser enviados ao provedor externo."
+        ctx = mi_tools.ToolContext(db=db, mongo_db=mongo_db, payload=payload, conversation_id=f"edge-{t['id']}")
+        return {
+            "response_id": None,
+            "pending": [],
+            "tool_outputs": [],
+            "ctx": ctx,
+            "instructions": instructions,
+            "tools": BROWSER_TOOLS + INTERNAL_TOOLS,
+            "max_output_tokens": cfg.max_output_tokens,
+        }
 
     async def _ask(s: dict, msg) -> str:
-        from emergentintegrations.llm.chat import UserMessage
         try:
-            resp = await s["chat"].send_message_with_tools(UserMessage(text=msg) if isinstance(msg, str) else msg)
-        except Exception as e:
-            for tid, v in list(SESSIONS.items()):
-                if v is s:
+            if isinstance(msg, str):
+                response = await muse.create_chat_response(
+                    [{"role": "user", "content": msg}],
+                    s["instructions"],
+                    tools=s["tools"],
+                    max_output_tokens=s["max_output_tokens"],
+                )
+            else:
+                if not s.get("response_id") or not s["tool_outputs"]:
+                    raise muse.MuseAPIError("Não há resposta anterior ou resultado de ferramenta para continuar.")
+                response = await muse.continue_chat_response(
+                    s["response_id"], s["tool_outputs"],
+                    instructions=s["instructions"],
+                    tools=s["tools"],
+                    max_output_tokens=s["max_output_tokens"],
+                )
+                s["tool_outputs"] = []
+            s["response_id"] = response.get("response_id")
+            s["pending"].extend(response.get("function_calls") or [])
+            return (response.get("message") or "").strip()
+        except muse.MuseConfigurationError as exc:
+            raise HTTPException(status_code=424, detail=str(exc))
+        except muse.MuseAPIError as exc:
+            for tid, value in list(SESSIONS.items()):
+                if value is s:
                     SESSIONS.pop(tid, None)
-            logger.warning(f"[MI Edge] IA falhou: {str(e)[-300:]}")
-            raise HTTPException(status_code=424, detail="A IA não respondeu (saldo ou conexão). Toque em Retomar para continuar de onde parou.")
-        s["pending"].extend(resp.tool_calls or [])
-        return (resp.content or "").strip()
+            logger.warning("[MI Edge] Muse falhou: %s", type(exc).__name__)
+            raise HTTPException(status_code=502, detail="O Meta Muse não respondeu. A tarefa permanece registrada para retomada.")
 
     async def _advance(t: dict, s: dict, text: str, payload: dict) -> dict:
         """Executa ferramentas internas aqui; devolve a próxima ação de navegador (ou conclusão)."""
@@ -226,28 +241,29 @@ def setup_mi_edge_routes(api_router: APIRouter, db, mongo_db, require_admin, get
             if text:
                 await _log(t["id"], text)
             internal_round = False
-            while s["pending"] and s["pending"][0].name in INTERNAL:
+            while s["pending"] and s["pending"][0].get("name") in INTERNAL:
                 tc = s["pending"].pop(0)
-                args = tc.arguments if isinstance(tc.arguments, dict) else json.loads(tc.arguments or "{}")
-                await _log(t["id"], f"Consultando o Mastermaq: {tc.name}", "step")
-                s["chat"].add_tool_result(tc.id, await mi_tools.dispatch(s["ctx"], tc.name, args))
+                args = tc.get("arguments") or {}
+                await _log(t["id"], f"Consultando o Mastermaq: {tc['name']}", "step")
+                result = await mi_tools.dispatch(s["ctx"], tc["name"], args)
+                s["tool_outputs"].append({"call_id": tc["call_id"], "output": result})
                 internal_round = True
             if s["ctx"].proposed:
                 await col.update_one({"id": t["id"]}, {"$push": {"proposed_actions": {"$each": s["ctx"].proposed}}})
                 s["ctx"].proposed = []
             if s["pending"]:
                 tc = s["pending"][0]
-                args = tc.arguments if isinstance(tc.arguments, dict) else json.loads(tc.arguments or "{}")
-                if tc.name == "registrar_resultados":
+                args = tc.get("arguments") or {}
+                if tc.get("name") == "registrar_resultados":
                     s["pending"].pop(0)
                     n = await _store_results(t["id"], args)
-                    s["chat"].add_tool_result(tc.id, json.dumps({"ok": True, "total_registrado": n}))
+                    s["tool_outputs"].append({"call_id": tc["call_id"], "output": json.dumps({"ok": True, "total_registrado": n})})
                     if not s["pending"]:
                         text = await _ask(s, None)
                     continue
                 page = (await col.find_one({"id": t["id"]}, {"_id": 0, "page": 1}) or {}).get("page") or {}
-                risk = risk_of(tc.name, args, page, t.get("domains") or [])
-                action = {"id": tc.id, "name": tc.name, "args": args, "risk": risk, "description": describe(tc.name, args, page)}
+                risk = risk_of(tc["name"], args, page, t.get("domains") or [])
+                action = {"id": tc["call_id"], "name": tc["name"], "args": args, "risk": risk, "description": describe(tc["name"], args, page)}
                 await col.update_one({"id": t["id"]}, {"$set": {"status": "awaiting_user" if tc.name == "pedir_usuario" else "running",
                                                                 "next_action": action, "updated_at": _now()}})
                 return {"task_id": t["id"], "done": False, "action": action}
@@ -334,9 +350,9 @@ def setup_mi_edge_routes(api_router: APIRouter, db, mongo_db, require_admin, get
         if "resume_text" in s:
             text = await _ask(s, s.pop("resume_text") + f"\n\nÚltima ação: {na.get('description')} → {content[:3000]}")
         else:
-            if s["pending"] and s["pending"][0].id == body.tool_call_id:
+            if s["pending"] and s["pending"][0].get("call_id") == body.tool_call_id:
                 s["pending"].pop(0)
-            s["chat"].add_tool_result(body.tool_call_id, content)
+            s["tool_outputs"].append({"call_id": body.tool_call_id, "output": content})
             text = "" if s["pending"] else await _ask(s, None)
         return await _advance(t, s, text, payload)
 
