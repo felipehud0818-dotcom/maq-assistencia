@@ -41,7 +41,7 @@ const MessageBody = ({ content }) => (
   </div>
 );
 
-const ACTION_STATUS = { pending: 'Aguardando confirmação', done: 'Feito', canceled: 'Cancelada', error: 'Erro' };
+const ACTION_STATUS = { pending: 'Aguardando confirmação', executing: 'Em execução', done: 'Feito', canceled: 'Cancelada', error: 'Erro' };
 
 const ActionCard = ({ a, onDecide }) => (
   <div className="mt-2 rounded-lg border border-gray-200 bg-gray-50 px-3 py-2 text-xs" data-testid={`mi-action-${a.id}`}>
