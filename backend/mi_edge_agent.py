@@ -100,10 +100,10 @@ def _domain(url: str) -> str:
         return ""
 
 
-def _is_confidential_manual_url(url: str) -> bool:
+def _is_confidential_manual_url(url: str, title: str = "") -> bool:
     try:
         parsed = urlparse(str(url or ""))
-        return bool(re.search(r"\b(manual|manuais)\b", parsed.path + "?" + parsed.query, re.I))
+        return bool(re.search(r"\b(manual|manuais)\b", parsed.path + "?" + parsed.query + " " + str(title or ""), re.I))
     except Exception:
         return False
 
@@ -325,7 +325,7 @@ def setup_mi_edge_routes(api_router: APIRouter, db, mongo_db, require_admin):
             raise HTTPException(status_code=400, detail="Descreva a tarefa")
         domains = sorted({d for d in [*(_domain(u) if "/" in u or "." in u else u for u in body.domains),
                                       _domain(body.page.get("url", ""))] if d})
-        blocked_manual = _is_confidential_manual_url(body.page.get("url", ""))
+        blocked_manual = _is_confidential_manual_url(body.page.get("url", ""), body.page.get("title", ""))
         safe_page = {"url": body.page.get("url", ""), "title": "Manual técnico bloqueado"} if blocked_manual else body.page
         t = {"id": str(uuid.uuid4()), "user_email": payload.get("email"), "task": body.task.strip()[:4000],
              "status": "paused" if blocked_manual else "running", "domains": domains, "log": [], "results": [], "proposed_actions": [], "steps": 0,
@@ -352,7 +352,7 @@ def setup_mi_edge_routes(api_router: APIRouter, db, mongo_db, require_admin):
             raise HTTPException(status_code=409, detail="Ação inesperada (fora de ordem)")
         r = body.result or {}
         page = r.get("page") or t.get("page") or {}
-        if _is_confidential_manual_url(page.get("url", "")):
+        if _is_confidential_manual_url(page.get("url", ""), page.get("title", "")):
             SESSIONS.pop(tid, None)
             message = "Tela de manual técnico confidencial detectada. A tarefa foi pausada e o conteúdo não foi enviado ao Meta Muse."
             safe_page = {"url": page.get("url", ""), "title": "Manual técnico bloqueado"}
