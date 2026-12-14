@@ -77,7 +77,14 @@ class BrowserDriver:
         for action in actions:
             kind = action.get("type")
             if kind == "click":
-                self.page.mouse.click(int(action["x"]), int(action["y"]), button=action.get("button", "left"))
+                button = action.get("button", "left")
+                if button == "back":
+                    self.page.go_back()
+                elif button == "forward":
+                    self.page.go_forward()
+                else:
+                    self.page.mouse.click(int(action["x"]), int(action["y"]),
+                                          button="middle" if button == "wheel" else button)
             elif kind == "double_click":
                 self.page.mouse.dblclick(int(action["x"]), int(action["y"]))
             elif kind == "move":
