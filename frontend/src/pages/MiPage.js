@@ -328,7 +328,7 @@ export default function MiPage() {
       }
     };
     pollTasks();
-    timer = setInterval(pollTasks, 1800);
+    timer = setInterval(pollTasks, 5000);
     return () => { active = false; if (timer) clearInterval(timer); };
   }, [localTaskIdsKey, activeId, auth]);
 
