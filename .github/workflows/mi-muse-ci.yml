@@ -22,7 +22,7 @@ jobs:
         run: python -m pip install --upgrade pytest fastapi pydantic httpx openai
       - name: Compile MI backend modules
         working-directory: backend
-        run: python -m py_compile mi_muse_provider.py mi_config.py mi_agent.py mi_tools.py mi_module.py mi_edge_agent.py server.py
+        run: python -m py_compile mi_muse_provider.py mi_config.py mi_agent.py mi_tools.py mi_module.py mi_edge_agent.py mi_local_agent.py server.py ../local-agent/mi_local_agent.py
       - name: Run MI tests
         working-directory: backend
         run: python -m pytest tests/test_mi_tools.py tests/test_mi_edge.py tests/test_mi_muse_provider.py -q
