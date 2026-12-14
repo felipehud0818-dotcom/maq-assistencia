@@ -8,9 +8,10 @@ no Gerenciador de Credenciais do Windows.
 
 1. Baixe e extraia o ZIP pela seção **Agente local MI** na tela da MI.
 2. Execute `setup.bat` uma vez.
-3. Execute `start.bat`.
-4. Na MI, clique em **Gerar código de pareamento** e informe o código no terminal.
-5. Mantenha o agente aberto enquanto quiser executar tarefas.
+3. Se precisar entrar nos sites, feche o agente e execute `login.bat`; faça login no perfil dedicado e feche o Chrome.
+4. Execute `start.bat`.
+5. Na MI, clique em **Gerar código de pareamento** e informe o código no terminal.
+6. Mantenha o agente aberto enquanto quiser executar tarefas.
 
 O Chrome será aberto com perfil separado em `%LOCALAPPDATA%\Mastermaq\MI\ChromeProfile`.
 Faça login manualmente nos sites de trabalho nesse perfil. Não use o perfil pessoal.

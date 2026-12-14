@@ -101,7 +101,7 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
     @router.get("/package.zip")
     async def download_agent_package(_: dict = Depends(require_admin)):
         root = Path(__file__).resolve().parent.parent / "local-agent"
-        required = ["mi_local_agent.py", "requirements.txt", "setup.bat", "start.bat", "README.md"]
+        required = ["mi_local_agent.py", "requirements.txt", "setup.bat", "start.bat", "login.bat", "README.md"]
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as archive:
             for name in required:
