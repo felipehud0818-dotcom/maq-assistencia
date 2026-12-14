@@ -19,7 +19,7 @@ jobs:
         with:
           python-version: "3.11"
       - name: Install test dependencies
-        run: python -m pip install --upgrade pytest fastapi pydantic httpx openai
+        run: python -m pip install --upgrade pytest pytest-xdist fastapi pydantic httpx openai
       - name: Compile MI backend modules
         working-directory: backend
         run: python -m py_compile mi_muse_provider.py mi_config.py mi_agent.py mi_tools.py mi_module.py mi_edge_agent.py mi_local_agent.py server.py ../local-agent/mi_local_agent.py
