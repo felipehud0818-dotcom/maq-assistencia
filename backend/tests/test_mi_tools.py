@@ -66,3 +66,19 @@ def test_propose_action_rejects_unknown_type_and_non_admin():
 def test_finance_blocked_without_unlock():
     res = json.loads(_run(mi_tools.dispatch(_ctx(), "resumo_financeiro", {"data_inicio": "2026-01-01", "data_fim": "2026-01-31"})))
     assert res["data"]["bloqueado"] is True
+
+
+def test_saved_legacy_provider_settings_cannot_override_meta_muse():
+    class Settings:
+        async def find_one(self, *_args, **_kwargs):
+            return {"provider": "openai", "model": "gpt-5.4", "ollama_fallback": True, "max_tool_rounds": 4}
+
+    async def run():
+        mi_config._cache.update(ts=0.0, cfg=None)
+        return await mi_config.get_config({"mi_settings": Settings()})
+
+    cfg = _run(run())
+    assert cfg.provider == "meta"
+    assert cfg.model == "muse-spark-1.3"
+    assert cfg.ollama_fallback is False
+    assert cfg.max_tool_rounds == 4
