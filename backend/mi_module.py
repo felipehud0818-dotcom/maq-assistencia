@@ -489,6 +489,16 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
             prev = await msgs.find_one({"conversation_id": cid, "attachment_text": {"$nin": [None, ""]}}, {"_id": 0}, sort=[("created_at", -1)])
             attach = prev and (prev["attachment_name"], prev["attachment_text"])
             file_id = prev and prev.get("attachment_file_id")
+        manual_attachment_blocked = bool(
+            attach and re.search(
+                r"\b(manual|service\s+manual|manual\s+(?:tecnico|técnico|de\s+servico|de\s+serviço|de\s+reparo)|guia\s+tecnico)\b",
+                f"{attach[0] or ''}\n{(attach[1] or '')[:5000]}",
+                re.I,
+            )
+        )
+        if manual_attachment_blocked:
+            logger.warning("[MI] Anexo identificado como manual técnico; conteúdo não enviado ao Meta Muse.")
+            attach = None
         memories = await mi_agent.get_memories(mongo_db, email)
         receipts_txt = await mi_agent.read_receipts(body.photo_ids) if body.photo_ids else ""
 
@@ -527,6 +537,7 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
             f"Data de hoje: {datetime.now().strftime('%d/%m/%Y')}\n\n"
             + ("## Memória permanente (fatos que o usuário pediu para lembrar)\n" + "\n".join(f"- {m['fact']}" for m in memories) + "\n\n" if memories else "")
             + (f"## Documento anexado: {attach[0]}\n{attach[1][:40000]}\n\n" if attach else "")
+            + ("## Documento anexado\nO arquivo foi identificado como possível manual técnico confidencial. Seu conteúdo não foi enviado ao Meta Muse.\n\n" if manual_attachment_blocked else "")
             + f"## Resumo do banco de OSs\n{_os_cache['stats']}\n\n"
             f"## OSs relacionadas à pergunta\n{os_txt}\n\n"
             + (f"## Localização (OSs próximas, calculado pelas coordenadas)\n{geo_txt}\n\n" if geo_txt else "")
