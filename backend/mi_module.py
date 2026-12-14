@@ -575,7 +575,9 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
                 answer = answer or "A resposta da MI ficou incompleta. Tente novamente com uma solicitação menor."
             elif response.get("function_calls"):
                 answer = answer or "A MI atingiu o limite de consultas desta resposta. Peça para continuar."
-            if not answer and not ctx.proposed:
+            if not answer and ctx.proposed:
+                answer = "Preparei a ação solicitada. Revise os detalhes e confirme no cartão abaixo."
+            if not answer:
                 raise muse.MuseAPIError("A Meta não retornou uma resposta utilizável.")
             logger.info("[MI Muse] %s rodada(s) de ferramentas", rounds)
         except muse.MuseConfigurationError as e:
