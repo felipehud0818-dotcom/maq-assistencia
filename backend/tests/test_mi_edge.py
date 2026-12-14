@@ -49,3 +49,9 @@ def test_edge_agent_has_no_write_or_finance_tools():
 
 def test_confidential_manual_search_is_not_exposed_to_edge_model():
     assert "buscar_manuais" not in e.INTERNAL
+
+
+def test_confidential_manual_pages_are_blocked_before_model_context():
+    assert e._is_confidential_manual_url("https://posvenda.telecontrol.com.br/manuais/modelo.pdf")
+    assert e._is_confidential_manual_url("https://posvenda.telecontrol.com.br/os?origem=manual")
+    assert not e._is_confidential_manual_url("https://posvenda.telecontrol.com.br/os/123")
