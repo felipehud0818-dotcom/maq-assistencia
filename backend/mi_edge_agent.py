@@ -228,6 +228,8 @@ def setup_mi_edge_routes(api_router: APIRouter, db, mongo_db, require_admin):
             calls = response.get("function_calls") or []
             if calls and not s["response_id"]:
                 raise muse.MuseAPIError("A Meta não retornou response_id para continuar a tarefa.")
+            if any(not call.get("call_id") or not call.get("name") for call in calls):
+                raise muse.MuseAPIError("A Meta retornou uma chamada de ferramenta incompleta.")
             s["pending"].extend(calls)
             return (response.get("message") or "").strip()
         except muse.MuseConfigurationError as exc:
