@@ -195,23 +195,34 @@ RECEIPT_PROMPT = (
 
 
 async def read_receipts(photo_ids) -> str:
-    """Lê (visão) as fotos desta mensagem e devolve os dados dos comprovantes encontrados."""
-    import base64
+    """Analisa até três comprovantes com Meta Muse; nunca usa GPT ou chaves antigas."""
     from manuais_module import get_object
-    from emergentintegrations.llm.chat import LlmChat, UserMessage, ImageContent
+    import mi_muse_provider as muse
+
     out = []
     for i, pid in enumerate(list(photo_ids or [])[:3], 1):
         try:
             data, _ = await asyncio.to_thread(get_object, f"{FILE_PREFIX}/{pid}.jpg")
-            chat = LlmChat(api_key=os.environ.get("MI_LLM_KEY") or os.environ["EMERGENT_LLM_KEY"], session_id=f"mi-receipt-{pid}",
-                           system_message="Você extrai dados de comprovantes de pagamento brasileiros.").with_model("openai", "gpt-5.4")
-            raw = await chat.send_message(UserMessage(text=RECEIPT_PROMPT, file_contents=[ImageContent(image_base64=base64.b64encode(data).decode())]))
-            m = re.search(r"\{.*\}", raw or "", re.S)
+            response = await muse.create_chat_response(
+                [{
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": RECEIPT_PROMPT},
+                        muse.image_input(data, "image/jpeg"),
+                    ],
+                }],
+                instructions="Você extrai dados de comprovantes de pagamento brasileiros. Não invente informações; retorne somente o JSON solicitado.",
+                max_output_tokens=700,
+            )
+            raw = response.get("message") or ""
+            m = re.search(r"\{.*\}", raw, re.S)
             info = json.loads(m.group(0)) if m else {}
             if info.get("comprovante"):
-                out.append(f"- Imagem {i} (photo_id={pid}): " + "; ".join(f"{k}={v}" for k, v in info.items() if v not in (None, "", True)))
+                out.append(f"- Imagem {i} (photo_id={pid}): " + "; ".join(
+                    f"{k}={v}" for k, v in info.items() if v not in (None, "", True)
+                ))
         except Exception as e:
-            logger.warning(f"[Mi] leitura de comprovante falhou ({pid}): {e!r}")
+            logger.warning(f"[Mi] leitura de comprovante falhou ({pid}): {type(e).__name__}")
     return "\n".join(out)
 
 
