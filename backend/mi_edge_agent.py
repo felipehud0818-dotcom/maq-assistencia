@@ -103,7 +103,7 @@ def _domain(url: str) -> str:
 def _is_confidential_manual_url(url: str, title: str = "") -> bool:
     try:
         parsed = urlparse(str(url or ""))
-        return bool(re.search(r"\b(manual|manuais)\b", parsed.path + "?" + parsed.query + " " + str(title or ""), re.I))
+        return bool(re.search(r"manual|manuais", parsed.netloc + parsed.path + "?" + parsed.query + " " + str(title or ""), re.I))
     except Exception:
         return False
 
