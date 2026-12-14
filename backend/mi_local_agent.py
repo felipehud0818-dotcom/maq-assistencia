@@ -145,6 +145,10 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
             projection={"_id": 0, "page": 0, "log": 0},
         )
         if approved:
+            await tasks.update_one({"id": approved["id"]}, {"$push": {"log": {
+                "text": "Agente Windows reconectado e retomando a etapa previamente aprovada.",
+                "kind": "step", "at": _iso(),
+            }}})
             return {"task": approved}
         task = await tasks.find_one_and_update(
             {"user_email": device["user_email"], "source": "local_agent", "status": "queued",
@@ -154,6 +158,11 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
             sort=[("created_at", 1)], return_document=ReturnDocument.AFTER,
             projection={"_id": 0, "page": 0, "log": 0},
         )
+        if task:
+            await tasks.update_one({"id": task["id"]}, {"$push": {"log": {
+                "text": "Computador Windows conectado: o agente assumiu a tarefa da fila.",
+                "kind": "step", "at": _iso(),
+            }}})
         return {"task": task}
 
     @router.post("/tasks/{task_id}/observe")
