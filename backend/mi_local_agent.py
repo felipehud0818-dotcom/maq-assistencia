@@ -204,14 +204,20 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
             "muse_response_id": result.get("response_id"), "muse_last_message": result.get("message", ""),
             "muse_updated_at": _iso(), "updated_at": _iso(),
         }, "$inc": {"steps": 1}})
-        if (task.get("steps") or 0) >= MAX_STEPS:
-            await tasks.update_one({"id": task_id}, {"$set": {"status": "error", "summary": "Limite de passos atingido."}})
-            return {"done": True, "message": "Limite de passos atingido.", "computer_calls": []}
+        if (task.get("steps") or 0) + 1 >= MAX_STEPS:
+            final = "Limite de passos atingido. Divida a tarefa em etapas menores."
+            await tasks.update_one({"id": task_id}, {"$set": {"status": "error", "summary": final, "finished_at": _iso()}})
+            await _report_result(mongo_db, task, final)
+            return {"done": True, "message": final, "computer_calls": []}
         calls = result.get("computer_calls") or []
         if not calls:
-            final = result.get("message") or "O Muse encerrou sem fornecer um resumo."
+            final = result.get("message") or "O Muse encerrou sem confirmar visualmente a conclusão."
+            incomplete = result.get("status") == "incomplete"
+            status = "error" if incomplete or not result.get("message") else "done"
+            if incomplete:
+                final = "A resposta do Muse ficou incompleta. Divida a tarefa em etapas menores e tente novamente."
             await tasks.update_one({"id": task_id}, {"$set": {
-                "status": "done", "summary": final, "finished_at": _iso(), "updated_at": _iso(),
+                "status": status, "summary": final, "finished_at": _iso(), "updated_at": _iso(),
             }})
             await _report_result(mongo_db, task, final)
             return {"done": True, "message": final, "computer_calls": []}
@@ -237,6 +243,7 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
             raise HTTPException(status_code=404, detail="Tarefa sem aprovação pendente.")
         if decision == "deny":
             await tasks.update_one({"id": task_id}, {"$set": {"status": "paused", "safety_denied": True}})
+            await _report_result(mongo_db, task, "A etapa foi negada pelo administrador. A tarefa foi pausada sem executar essa ação.")
             return {"ok": True, "status": "paused"}
         if decision != "approve":
             raise HTTPException(status_code=400, detail="Decisão inválida.")

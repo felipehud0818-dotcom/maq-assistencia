@@ -21,7 +21,7 @@ Faça login manualmente nos sites de trabalho nesse perfil. Não use o perfil pe
 - Token guardado no Gerenciador de Credenciais do Windows.
 - Só são aceitos domínios incluídos na tarefa autorizada.
 - Páginas de manuais técnicos são bloqueadas antes do envio de screenshots à Meta.
-- CAPTCHA, MFA, domínio externo e verificações de segurança pausam a tarefa.
+- CAPTCHA, MFA ou domínio não autorizado interrompem a execução e devolvem o motivo à MI; verificações de segurança da Meta exigem aprovação no painel.
 - O agente não executa shell, scripts ou downloads solicitados pelo modelo.
 - Para desligar, feche a janela. Para revogar, remova o dispositivo na MI.
 
