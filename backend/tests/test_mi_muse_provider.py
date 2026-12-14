@@ -151,3 +151,13 @@ def test_continue_chat_response_sends_function_call_output(monkeypatch):
     assert captured["input"][0]["type"] == "function_call_output"
     assert captured["input"][0]["call_id"] == "call_123"
     assert '"total": 2' in captured["input"][0]["output"]
+
+
+def test_provider_never_falls_back_to_legacy_llm_keys(monkeypatch):
+    import pytest
+
+    monkeypatch.delenv("META_MUSE_API_KEY", raising=False)
+    monkeypatch.setenv("MI_LLM_KEY", "legacy-key-must-not-be-used")
+    monkeypatch.setenv("EMERGENT_LLM_KEY", "universal-key-must-not-be-used")
+    with pytest.raises(muse.MuseConfigurationError):
+        muse._client()
