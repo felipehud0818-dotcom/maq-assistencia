@@ -225,7 +225,10 @@ def setup_mi_edge_routes(api_router: APIRouter, db, mongo_db, require_admin):
                 s["tool_outputs"] = []
             s["response_id"] = response.get("response_id")
             s["response_status"] = response.get("status")
-            s["pending"].extend(response.get("function_calls") or [])
+            calls = response.get("function_calls") or []
+            if calls and not s["response_id"]:
+                raise muse.MuseAPIError("A Meta não retornou response_id para continuar a tarefa.")
+            s["pending"].extend(calls)
             return (response.get("message") or "").strip()
         except muse.MuseConfigurationError as exc:
             raise HTTPException(status_code=424, detail=str(exc))
@@ -281,7 +284,7 @@ def setup_mi_edge_routes(api_router: APIRouter, db, mongo_db, require_admin):
                                                             "next_action": None, "finished_at": _now(), "updated_at": _now()}})
             full = await col.find_one({"id": t["id"]}, {"_id": 0, "id": 1, "conversation_id": 1})
             await _report_to_chat(mongo_db, full or t, final_text)
-            return {"task_id": t["id"], "done": completed, "message": final_text}
+            return {"task_id": t["id"], "done": True, "status": final_status, "message": final_text}
 
     async def _store_results(tid: str, args: dict) -> int:
         key = str(args.get("chave") or "id")
