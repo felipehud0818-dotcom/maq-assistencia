@@ -197,9 +197,19 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
                     mime_type=body.mime_type,
                 )
         except muse.MuseConfigurationError as exc:
-            raise HTTPException(status_code=424, detail=str(exc))
+            message = str(exc)
+            await tasks.update_one({"id": task_id}, {"$set": {
+                "status": "error", "summary": message, "finished_at": _iso(), "updated_at": _iso(),
+            }})
+            await _report_result(mongo_db, task, message)
+            raise HTTPException(status_code=424, detail=message)
         except muse.MuseAPIError as exc:
-            raise HTTPException(status_code=502, detail=str(exc))
+            message = str(exc)
+            await tasks.update_one({"id": task_id}, {"$set": {
+                "status": "error", "summary": message, "finished_at": _iso(), "updated_at": _iso(),
+            }})
+            await _report_result(mongo_db, task, message)
+            raise HTTPException(status_code=502, detail=message)
         await tasks.update_one({"id": task_id}, {"$set": {
             "muse_response_id": result.get("response_id"), "muse_last_message": result.get("message", ""),
             "muse_updated_at": _iso(), "updated_at": _iso(),
