@@ -1,0 +1,28 @@
+name: MI Meta Muse tests
+
+on:
+  push:
+    branches:
+      - feature/mi-gpt-meta-muse-local-agent
+  pull_request:
+    branches:
+      - feature/mi-gpt-meta-muse-local-agent
+
+jobs:
+  backend-mi-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install test dependencies
+        run: python -m pip install --upgrade pytest fastapi pydantic httpx openai
+      - name: Compile MI backend modules
+        working-directory: backend
+        run: python -m py_compile mi_muse_provider.py mi_config.py mi_agent.py mi_tools.py mi_module.py mi_edge_agent.py server.py
+      - name: Run MI tests
+        working-directory: backend
+        run: python -m pytest tests/test_mi_tools.py tests/test_mi_edge.py tests/test_mi_muse_provider.py -q
