@@ -63,6 +63,33 @@ const ActionCard = ({ a, onDecide }) => (
   </div>
 );
 
+const ProgressTimeline = ({ progress, compact = false }) => {
+  const events = progress?.events || [];
+  if (!events.length) return null;
+  const failed = progress.status === "error";
+  const completed = progress.status === "completed";
+  return (
+    <div className={"mt-3 rounded-xl border px-3 py-3 " + (compact ? "bg-gray-50 border-gray-100" : "bg-white border-gray-200 shadow-sm")} data-testid="mi-progress-timeline">
+      <div className="flex items-center gap-2 mb-2">
+        {failed ? <AlertCircle size={15} className="text-red-600" /> : completed ? <Check size={15} className="text-green-600" /> : <Loader2 size={15} className="animate-spin" style={{ color: RED }} />}
+        <span className="text-xs font-semibold text-gray-800">{failed ? "Etapa interrompida" : completed ? "Etapas concluídas" : "A MI está trabalhando"}</span>
+        <span className="ml-auto text-[10px] text-gray-400">{events.length} etapa(s)</span>
+      </div>
+      <ol className="space-y-2">
+        {events.map((event, index) => {
+          const current = !completed && !failed && index === events.length - 1;
+          return (
+            <li key={index} className="flex items-start gap-2.5">
+              <span className="mt-0.5 shrink-0">{failed && index === events.length - 1 ? <AlertCircle size={13} className="text-red-600" /> : current ? <Loader2 size={13} className="animate-spin" style={{ color: RED }} /> : <Check size={13} className="text-green-600" />}</span>
+              <span className="min-w-0"><span className="block text-xs font-medium text-gray-700">{event.label}</span>{event.detail && <span className="block text-[11px] text-gray-500 mt-0.5">{event.detail}</span>}</span>
+            </li>
+          );
+        })}
+      </ol>
+    </div>
+  );
+};
+
 const Bubble = ({ m, onDecide }) => {
   const mine = m.role === 'user';
   return (
@@ -74,6 +101,7 @@ const Bubble = ({ m, onDecide }) => {
         className={`max-w-[80%] rounded-2xl px-4 py-3 ${mine ? 'text-white rounded-br-sm' : 'bg-white border border-gray-200 rounded-bl-sm text-gray-800'}`}
         style={mine ? { background: NAVY } : undefined}
       >
+        {m.progress?.length > 0 && <ProgressTimeline progress={{ events: m.progress, status: "completed" }} compact />}
         <MessageBody content={m.content} />
         {m.attachment_name && <p className="mt-1 text-xs opacity-80 flex items-center gap-1"><Paperclip size={12} /> {m.attachment_name}</p>}
         {m.photo_ids?.length > 0 && <p className="mt-1 text-xs opacity-80 flex items-center gap-1"><Camera size={12} /> {m.photo_ids.length} foto(s)</p>}
@@ -165,6 +193,8 @@ export default function MiPage() {
   const [messages, setMessages] = useState([]);
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
+  const [progress, setProgress] = useState(null);
+  const [progressRunId, setProgressRunId] = useState(null);
   const [attachment, setAttachment] = useState(null);
   const [photos, setPhotos] = useState([]);
   const [uploading, setUploading] = useState(false);
@@ -269,15 +299,31 @@ export default function MiPage() {
     const timer = setInterval(refreshAgent, 15000);
     return () => clearInterval(timer);
   }, [refreshAgent]);
-  useEffect(() => { endRef.current?.scrollIntoView({ behavior: 'smooth' }); }, [messages, sending]);
+  useEffect(() => { endRef.current?.scrollIntoView({ behavior: 'smooth' }); }, [messages, sending, progress]);
+
+  useEffect(() => {
+    if (!sending || !progressRunId) return undefined;
+    let active = true;
+    const poll = async () => {
+      try {
+        const res = await axios.get(`${API}/mi/progress/${progressRunId}`, auth());
+        if (active) setProgress(res.data);
+      } catch { /* a solicitação ainda pode estar sendo registrada */ }
+    };
+    poll();
+    const timer = setInterval(poll, 900);
+    return () => { active = false; clearInterval(timer); };
+  }, [sending, progressRunId, auth]);
 
   const selectConv = async (id) => {
+    setProgress(null);
+    setProgressRunId(null);
     setActiveId(id);
     try { setMessages((await axios.get(`${API}/mi/conversations/${id}/messages`, auth())).data); }
     catch { toast.error('Erro ao carregar conversa'); }
   };
 
-  const newConv = () => { setActiveId(null); setMessages([]); };
+  const newConv = () => { setActiveId(null); setMessages([]); setProgress(null); setProgressRunId(null); };
 
   const deleteConv = async (id) => {
     await axios.delete(`${API}/mi/conversations/${id}`, auth()).catch(() => {});
@@ -293,17 +339,24 @@ export default function MiPage() {
     const pics = photos;
     setAttachment(null);
     setPhotos([]);
+    const requestId = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    setProgressRunId(requestId);
+    setProgress({ id: requestId, status: 'running', stage: 'received', label: 'Solicitação recebida', events: [{ stage: 'received', label: 'Solicitação recebida', detail: 'A MI recebeu sua mensagem.', at: new Date().toISOString() }] });
     setMessages(prev => [...prev, { id: `tmp-${Date.now()}`, role: 'user', content: msg, attachment_name: att?.name, photo_ids: pics }]);
     setSending(true);
     try {
-      const res = await axios.post(`${API}/mi/chat`, { message: msg, conversation_id: activeId, attachment_name: att?.name, attachment_text: att?.text, attachment_file_id: att?.fileId, photo_ids: pics }, auth());
+      const res = await axios.post(`${API}/mi/chat`, { message: msg, conversation_id: activeId, request_id: requestId, attachment_name: att?.name, attachment_text: att?.text, attachment_file_id: att?.fileId, photo_ids: pics }, auth());
       setActiveId(res.data.conversation_id);
       setMessages(prev => [...prev, res.data.message]);
+      setProgress({ id: requestId, status: 'completed', events: res.data.message.progress || [] });
       loadConvs();
     } catch (e) {
-      toast.error(e?.response?.data?.detail || 'Erro ao falar com a Mi');
+      const detail = e?.response?.data?.detail || 'Erro ao falar com a Mi';
+      setProgress(prev => ({ ...prev, status: 'error', stage: 'error', label: 'Solicitação interrompida', events: [...(prev?.events || []), { stage: 'error', label: 'Solicitação interrompida', detail: String(detail).slice(0, 220), at: new Date().toISOString() }] }));
+      toast.error(detail);
     } finally {
       setSending(false);
+      setProgressRunId(null);
     }
   };
 
@@ -322,11 +375,7 @@ export default function MiPage() {
             {messages.length === 0 ? <EmptyState onPick={send} /> : (
               <div className="max-w-3xl mx-auto space-y-5">
                 {messages.map(m => <Bubble key={m.id} m={m} onDecide={decide} />)}
-                {sending && (
-                  <div className="flex items-center gap-2 text-sm text-gray-500" data-testid="mi-thinking">
-                    <Loader2 size={16} className="animate-spin" style={{ color: RED }} /> Pensando...
-                  </div>
-                )}
+                {(sending || progress?.status === 'error') && progress && <ProgressTimeline progress={progress} />}
                 <div ref={endRef} />
               </div>
             )}
