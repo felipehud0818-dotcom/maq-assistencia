@@ -642,8 +642,10 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
                 raise muse.MuseAPIError("A Meta não retornou uma resposta utilizável.")
             logger.info("[MI Muse] %s rodada(s) de ferramentas", rounds)
         except muse.MuseConfigurationError as e:
+            await _emit_progress(run_id, email, cid, "error", "Meta Muse indisponível", str(e), status="error")
             raise HTTPException(status_code=424, detail=str(e))
         except muse.MuseAPIError as e:
+            await _emit_progress(run_id, email, cid, "error", "Falha na comunicação com Meta Muse", str(e), status="error")
             raise HTTPException(status_code=502, detail=str(e))
 
         answer, acts = mi_agent.parse_actions(answer)
