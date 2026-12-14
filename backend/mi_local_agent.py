@@ -171,11 +171,17 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
             host = (parsed.hostname or "").lower().removeprefix("www.")
             allowed = task.get("domains") or []
             if not host or not any(host == d or host.endswith("." + d) for d in allowed):
-                await tasks.update_one({"id": task_id}, {"$set": {"status": "paused", "pause_reason": "domain_not_allowed"}})
+                await tasks.update_one({"id": task_id}, {"$push": {"log": {
+                "text": "A tarefa foi pausada porque a página abriu fora dos domínios autorizados.",
+                "kind": "approval", "at": _iso(),
+            }}, "$set": {"status": "paused", "pause_reason": "domain_not_allowed"}})
                 raise HTTPException(status_code=403, detail="Domínio fora da lista autorizada. Tarefa pausada.")
             manual_page_text = (parsed.netloc + parsed.path + parsed.query + " " + body.page_title).lower()
             if "manual" in manual_page_text or "manuais" in manual_page_text:
-                await tasks.update_one({"id": task_id}, {"$set": {"status": "paused", "pause_reason": "confidential_manual"}})
+                await tasks.update_one({"id": task_id}, {"$push": {"log": {
+                "text": "A tarefa foi pausada: a tela foi identificada como manual técnico confidencial e não será enviada à Meta.",
+                "kind": "approval", "at": _iso(),
+            }}, "$set": {"status": "paused", "pause_reason": "confidential_manual"}})
                 raise HTTPException(status_code=403, detail="Tela de manual técnico bloqueada; captura não enviada à Meta.")
         try:
             raw = base64.b64decode(body.screenshot_b64, validate=True)
@@ -204,14 +210,20 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
                 )
         except muse.MuseConfigurationError as exc:
             message = str(exc)
-            await tasks.update_one({"id": task_id}, {"$set": {
+            await tasks.update_one({"id": task_id}, {"$push": {"log": {
+                "text": "Execução interrompida: a configuração do Meta Muse não está disponível.",
+                "kind": "error", "at": _iso(),
+            }}, "$set": {
                 "status": "error", "summary": message, "finished_at": _iso(), "updated_at": _iso(),
             }})
             await _report_result(mongo_db, task, message)
             raise HTTPException(status_code=424, detail=message)
         except muse.MuseAPIError as exc:
             message = str(exc)
-            await tasks.update_one({"id": task_id}, {"$set": {
+            await tasks.update_one({"id": task_id}, {"$push": {"log": {
+                "text": "Execução interrompida: o Meta Muse retornou uma falha. A tarefa não foi declarada como concluída.",
+                "kind": "error", "at": _iso(),
+            }}, "$set": {
                 "status": "error", "summary": message, "finished_at": _iso(), "updated_at": _iso(),
             }})
             await _report_result(mongo_db, task, message)
@@ -222,7 +234,10 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
         }, "$inc": {"steps": 1}})
         if (task.get("steps") or 0) + 1 >= MAX_STEPS:
             final = "Limite de passos atingido. Divida a tarefa em etapas menores."
-            await tasks.update_one({"id": task_id}, {"$set": {"status": "error", "summary": final, "finished_at": _iso()}})
+            await tasks.update_one({"id": task_id}, {"$push": {"log": {
+                "text": "Limite de etapas atingido. A tarefa foi interrompida e não foi marcada como concluída.",
+                "kind": "error", "at": _iso(),
+            }}, "$set": {"status": "error", "summary": final, "finished_at": _iso()}})
             await _report_result(mongo_db, task, final)
             return {"done": True, "message": final, "computer_calls": []}
         calls = result.get("computer_calls") or []
@@ -236,7 +251,10 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
             status = "error" if incomplete or not result.get("message") else "done"
             if incomplete:
                 final = "A resposta do Muse ficou incompleta. Divida a tarefa em etapas menores e tente novamente."
-            await tasks.update_one({"id": task_id}, {"$set": {
+            await tasks.update_one({"id": task_id}, {"$push": {"log": {
+                "text": "Tarefa encerrada pelo Meta Muse. Status registrado pelo backend: " + status + ".",
+                "kind": "error" if status == "error" else "step", "at": _iso(),
+            }}, "$set": {
                 "status": status, "summary": final, "finished_at": _iso(), "updated_at": _iso(),
             }})
             await _report_result(mongo_db, task, final)
