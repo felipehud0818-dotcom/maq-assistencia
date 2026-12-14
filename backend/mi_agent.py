@@ -251,13 +251,17 @@ async def execute(db, a: dict, payload: dict = None):
     from routes_module import create_route, update_route, RouteCreate, RouteUpdate
     t = a["type"]
     if t == "browser_task":
-        import mi_edge_agent
+        import mi_local_agent
         from server import mongo_db
         if not str(a.get("task") or "").strip():
             raise ValueError("Tarefa vazia")
-        await mi_edge_agent.queue_task(mongo_db, payload, str(a["task"]), a.get("domains") or [], a.get("conversation_id"))
-        return ("Tarefa enviada para a extensão MI Edge. Com o Chrome aberto e a extensão instalada, ela começa sozinha "
-                "em até 30 segundos; o resultado volta para esta conversa.")
+        tid = await mi_local_agent.queue_task(mongo_db, payload, str(a["task"]), a.get("domains") or [], a.get("conversation_id"))
+        device = await mongo_db["mi_local_devices"].find_one(
+            {"user_email": (payload or {}).get("email"), "active": True},
+            {"_id": 0, "id": 1}, sort=[("last_seen", -1)])
+        if not device:
+            return f"Tarefa {tid} adicionada à fila. Pareie o computador Windows na MI para executá-la."
+        return f"Tarefa {tid} enviada para o agente local. Ela começará quando o computador estiver conectado."
     if t == "delete_os":
         num = str(a.get("os_number") or "")
         res = await db.service_orders.delete_one({"os_number": num})

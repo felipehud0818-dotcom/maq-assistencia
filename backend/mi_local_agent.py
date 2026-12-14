@@ -1,0 +1,266 @@
+"""Secure pairing and task API for the MI Windows local computer agent."""
+from __future__ import annotations
+
+import hashlib
+import secrets
+import uuid
+import base64
+from datetime import datetime, timezone, timedelta
+from typing import Optional
+
+from fastapi import APIRouter, Depends, Header, HTTPException
+from pydantic import BaseModel, Field
+from pymongo import ReturnDocument
+
+import mi_muse_provider as muse
+
+MAX_STEPS = 80
+MAX_SCREENSHOT_BYTES = 25 * 1024 * 1024
+
+
+def _now():
+    return datetime.now(timezone.utc)
+
+
+def _iso(value=None):
+    return (value or _now()).isoformat()
+
+
+def _hash(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _domain(value: str) -> str:
+    from urllib.parse import urlparse
+    raw = value if "://" in value else "https://" + value
+    return (urlparse(raw).hostname or "").lower().removeprefix("www.")
+
+
+class PairBody(BaseModel):
+    code: str = Field(min_length=6, max_length=12)
+    device_name: str = Field(default="MI Windows", min_length=1, max_length=80)
+
+
+class ScreenshotBody(BaseModel):
+    screenshot_b64: str = Field(min_length=16)
+    mime_type: str = "image/png"
+    call_id: Optional[str] = None
+    acknowledged_safety_checks: list = Field(default_factory=list)
+
+
+class PairingRoutes:
+    pass
+
+
+def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
+    router = APIRouter(prefix="/mi-local-agent", tags=["mi-local-agent"])
+    devices = mongo_db["mi_local_devices"]
+    pairings = mongo_db["mi_local_pairings"]
+    tasks = mongo_db["mi_edge_tasks"]
+
+    async def _device(authorization: Optional[str] = Header(default=None)):
+        if not authorization or not authorization.startswith("Bearer "):
+            raise HTTPException(status_code=401, detail="Token do agente ausente.")
+        token = authorization[7:].strip()
+        device = await devices.find_one({"token_hash": _hash(token), "active": True}, {"_id": 0})
+        if not device:
+            raise HTTPException(status_code=401, detail="Agente não pareado ou token revogado.")
+        await devices.update_one({"id": device["id"]}, {"$set": {"last_seen": _iso()}})
+        return device
+
+    @router.post("/pairing-code")
+    async def create_pairing_code(payload: dict = Depends(require_admin)):
+        code = f"{secrets.randbelow(900000) + 100000}"
+        await pairings.delete_many({"user_email": payload["email"]})
+        await pairings.insert_one({
+            "code_hash": _hash(code), "user_email": payload["email"],
+            "expires_at": _now() + timedelta(minutes=5), "created_at": _iso(),
+        })
+        return {"code": code, "expires_in_seconds": 300}
+
+    @router.post("/pair")
+    async def pair_agent(body: PairBody):
+        pairing = await pairings.find_one_and_delete({
+            "code_hash": _hash(body.code.strip()), "expires_at": {"$gt": _now()},
+        })
+        if not pairing:
+            raise HTTPException(status_code=400, detail="Código inválido, expirado ou já utilizado.")
+        token = secrets.token_urlsafe(48)
+        device_id = str(uuid.uuid4())
+        await devices.insert_one({
+            "id": device_id, "user_email": pairing["user_email"],
+            "name": body.device_name.strip(), "token_hash": _hash(token),
+            "active": True, "created_at": _iso(), "last_seen": _iso(),
+        })
+        return {"device_id": device_id, "device_name": body.device_name.strip(), "token": token}
+
+    @router.get("/status")
+    async def agent_status(payload: dict = Depends(require_admin)):
+        rows = await devices.find({"user_email": payload["email"], "active": True},
+                                  {"_id": 0, "token_hash": 0}).sort("last_seen", -1).to_list(20)
+        return {"connected": any(
+            d.get("last_seen") and (_now() - datetime.fromisoformat(d["last_seen"])).total_seconds() < 45
+            for d in rows
+        ), "devices": rows}
+
+    @router.post("/revoke/{device_id}")
+    async def revoke_device(device_id: str, payload: dict = Depends(require_admin)):
+        res = await devices.update_one({"id": device_id, "user_email": payload["email"]},
+                                       {"$set": {"active": False, "revoked_at": _iso()}})
+        if not res.modified_count:
+            raise HTTPException(status_code=404, detail="Dispositivo não encontrado.")
+        return {"ok": True}
+
+    @router.get("/next")
+    async def next_task(device: dict = Depends(_device)):
+        task = await tasks.find_one_and_update(
+            {"user_email": device["user_email"], "source": "local_agent", "status": "queued",
+             "$or": [{"device_id": None}, {"device_id": device["id"]}]},
+            {"$set": {"status": "running", "device_id": device["id"], "claimed_at": _iso(),
+                      "updated_at": _iso()}},
+            sort=[("created_at", 1)], return_document=ReturnDocument.AFTER,
+            projection={"_id": 0, "page": 0, "log": 0},
+        )
+        return {"task": task}
+
+    @router.post("/tasks/{task_id}/observe")
+    async def observe(task_id: str, body: ScreenshotBody, device: dict = Depends(_device)):
+        task = await tasks.find_one({"id": task_id, "device_id": device["id"],
+                                     "user_email": device["user_email"], "status": "running"}, {"_id": 0})
+        if not task:
+            raise HTTPException(status_code=404, detail="Tarefa não encontrada ou não pertence a este agente.")
+        try:
+            raw = base64.b64decode(body.screenshot_b64, validate=True)
+        except Exception:
+            raise HTTPException(status_code=400, detail="Screenshot base64 inválido.")
+        if len(raw) > MAX_SCREENSHOT_BYTES:
+            raise HTTPException(status_code=413, detail="Screenshot excede 25 MiB.")
+        try:
+            if not task.get("muse_response_id"):
+                result = await muse.start_computer_use(
+                    task["task"], raw, muse.computer_use_instructions(
+                        "Domínios autorizados: " + ", ".join(task.get("domains") or [])
+                    ), mime_type=body.mime_type,
+                )
+            else:
+                if not body.call_id:
+                    raise HTTPException(status_code=400, detail="call_id é obrigatório para continuar.")
+                result = await muse.continue_computer_use(
+                    task["muse_response_id"], body.call_id, raw,
+                    acknowledged_safety_checks=body.acknowledged_safety_checks,
+                    mime_type=body.mime_type,
+                )
+        except muse.MuseConfigurationError as exc:
+            raise HTTPException(status_code=424, detail=str(exc))
+        except muse.MuseAPIError as exc:
+            raise HTTPException(status_code=502, detail=str(exc))
+        await tasks.update_one({"id": task_id}, {"$set": {
+            "muse_response_id": result.get("response_id"), "muse_last_message": result.get("message", ""),
+            "muse_updated_at": _iso(), "updated_at": _iso(),
+        }, "$inc": {"steps": 1}})
+        if (task.get("steps") or 0) >= MAX_STEPS:
+            await tasks.update_one({"id": task_id}, {"$set": {"status": "error", "summary": "Limite de passos atingido."}})
+            return {"done": True, "message": "Limite de passos atingido.", "computer_calls": []}
+        calls = result.get("computer_calls") or []
+        if not calls:
+            final = result.get("message") or "O Muse encerrou sem fornecer um resumo."
+            await tasks.update_one({"id": task_id}, {"$set": {
+                "status": "done", "summary": final, "finished_at": _iso(), "updated_at": _iso(),
+            }})
+            await _report_result(mongo_db, task, final)
+            return {"done": True, "message": final, "computer_calls": []}
+        call = calls[0]
+        if call.get("pending_safety_checks"):
+            await tasks.update_one({"id": task_id}, {"$set": {
+                "status": "awaiting_safety_approval", "pending_safety_checks": call["pending_safety_checks"],
+                "pending_call_id": call.get("call_id"), "pending_actions": call.get("actions"),
+            }})
+            return {"done": False, "needs_approval": True, "safety_checks": call["pending_safety_checks"],
+                    "call_id": call.get("call_id"), "computer_calls": []}
+        await tasks.update_one({"id": task_id}, {"$set": {
+            "pending_call_id": call.get("call_id"), "pending_actions": call.get("actions"),
+        }})
+        return {"done": False, "needs_approval": False, "call_id": call.get("call_id"),
+                "computer_calls": call.get("actions") or []}
+
+    @router.post("/tasks/{task_id}/safety-decision")
+    async def safety_decision(task_id: str, decision: str, payload: dict = Depends(require_admin)):
+        task = await tasks.find_one({"id": task_id, "user_email": payload["email"],
+                                     "status": "awaiting_safety_approval"}, {"_id": 0})
+        if not task:
+            raise HTTPException(status_code=404, detail="Tarefa sem aprovação pendente.")
+        if decision == "deny":
+            await tasks.update_one({"id": task_id}, {"$set": {"status": "paused", "safety_denied": True}})
+            return {"ok": True, "status": "paused"}
+        if decision != "approve":
+            raise HTTPException(status_code=400, detail="Decisão inválida.")
+        await tasks.update_one({"id": task_id}, {"$set": {
+            "status": "running", "approved_safety_checks": task.get("pending_safety_checks") or [],
+            "pending_safety_checks": [], "safety_approved": True,
+        }})
+        return {"ok": True, "status": "approved", "call_id": task.get("pending_call_id"),
+                "actions": task.get("pending_actions") or []}
+
+    @router.get("/task-approval/{task_id}")
+    async def task_approval(task_id: str, payload: dict = Depends(require_admin)):
+        task = await tasks.find_one({"id": task_id, "user_email": payload["email"]},
+                                    {"_id": 0, "id": 1, "status": 1, "pending_safety_checks": 1,
+                                     "pending_actions": 1, "summary": 1})
+        if not task:
+            raise HTTPException(status_code=404, detail="Tarefa não encontrada.")
+        return task
+
+    @router.post("/tasks/{task_id}/result")
+    async def task_result(task_id: str, body: dict, device: dict = Depends(_device)):
+        task = await tasks.find_one({"id": task_id, "device_id": device["id"],
+                                     "user_email": device["user_email"]}, {"_id": 0})
+        if not task:
+            raise HTTPException(status_code=404, detail="Tarefa não encontrada.")
+        if body.get("error"):
+            status, summary = "error", str(body["error"])[:2000]
+        else:
+            status, summary = "running", "Ação executada; aguardando nova observação."
+        await tasks.update_one({"id": task_id}, {"$set": {
+            "status": status, "last_driver_result": summary, "updated_at": _iso(),
+            "pending_call_id": None, "pending_actions": None,
+            "approved_safety_checks": [],
+        }})
+        return {"ok": True, "status": status, "summary": summary}
+
+    api_router.include_router(router)
+
+
+async def queue_task(mongo_db, payload: dict, task: str, domains: list, conversation_id: str = None) -> str:
+    if not task or not task.strip():
+        raise ValueError("Tarefa vazia.")
+    user_email = (payload or {}).get("email")
+    device = await mongo_db["mi_local_devices"].find_one(
+        {"user_email": user_email, "active": True}, {"_id": 0, "id": 1},
+        sort=[("last_seen", -1)],
+    )
+    tid = str(uuid.uuid4())
+    normalized_domains = sorted({_domain(str(d)) for d in domains or [] if str(d).strip()})
+    await mongo_db["mi_edge_tasks"].insert_one({
+        "id": tid, "user_email": user_email, "task": task.strip()[:4000],
+        "status": "queued", "domains": normalized_domains,
+        "log": [{"text": task[:2000], "kind": "user", "at": _iso()}],
+        "results": [], "proposed_actions": [], "steps": 0, "page": {},
+        "created_at": _iso(), "updated_at": _iso(), "source": "local_agent",
+        "conversation_id": conversation_id, "device_id": device.get("id") if device else None,
+    })
+    return tid
+
+
+async def _report_result(mongo_db, task: dict, result: str):
+    conversation_id = task.get("conversation_id")
+    if not conversation_id:
+        return
+    now = _iso()
+    await mongo_db["mi_messages"].insert_one({
+        "id": str(uuid.uuid4()), "conversation_id": conversation_id, "role": "assistant",
+        "content": "**MI — resultado da execução no computador local**\n\n" + result[:8000],
+        "actions": [], "created_at": now,
+    })
+    await mongo_db["mi_conversations"].update_one(
+        {"id": conversation_id}, {"$set": {"updated_at": now}},
+    )
