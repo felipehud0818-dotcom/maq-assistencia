@@ -309,6 +309,7 @@ class ChatBody(BaseModel):
     attachment_text: Optional[str] = None
     attachment_file_id: Optional[str] = None
     photo_ids: List[str] = []
+    request_id: Optional[str] = None
 
 
 SYSTEM_FULL = (SYSTEM + "\nREGIONAIS DE SABARÁ (use para localizar OSs e montar roteiros):\n" + mi_agent.regions_text()
@@ -327,12 +328,33 @@ async def _finance_unlocked(request, email: str, payload: dict) -> bool:
 
 def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
     convs, msgs = mongo_db["mi_conversations"], mongo_db["mi_messages"]
+    progress_col = mongo_db["mi_progress"]
+
+    async def _emit_progress(run_id: str, email: str, cid: str, stage: str, label: str, detail: str = "", status: str = "running"):
+        event = {"stage": stage, "label": label, "detail": detail[:240], "at": datetime.now(timezone.utc).isoformat()}
+        await progress_col.update_one(
+            {"id": run_id, "user_email": email},
+            {"$set": {"conversation_id": cid, "status": status, "stage": stage, "label": label,
+                      "updated_at": event["at"]},
+             "$setOnInsert": {"created_at": event["at"]},
+             "$push": {"events": {"$each": [event], "$slice": -40}}},
+            upsert=True,
+        )
 
     async def _own_conv(cid: str, email: str):
         c = await convs.find_one({"id": cid, "user_email": email}, {"_id": 0})
         if not c:
             raise HTTPException(status_code=404, detail="Conversa não encontrada")
         return c
+
+    @api_router.get("/mi/progress/{run_id}")
+    async def mi_progress(run_id: str, payload: dict = Depends(require_admin)):
+        item = await progress_col.find_one({"id": run_id, "user_email": payload["email"]}, {"_id": 0})
+        if not item:
+            raise HTTPException(status_code=404, detail="Progresso não encontrado")
+        return {"id": item["id"], "conversation_id": item.get("conversation_id"), "status": item.get("status"),
+                "stage": item.get("stage"), "label": item.get("label"), "events": item.get("events") or [],
+                "updated_at": item.get("updated_at")}
 
     @api_router.get("/mi/conversations")
     async def list_convs(payload: dict = Depends(require_admin)):
@@ -479,6 +501,8 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
             conv = {"id": str(uuid.uuid4()), "user_email": email, "title": text[:60], "created_at": now, "updated_at": now}
             await convs.insert_one(dict(conv))
         cid = conv["id"]
+        run_id = (body.request_id or str(uuid.uuid4()))[:64]
+        await _emit_progress(run_id, email, cid, "received", "Solicitação recebida", "A MI recebeu sua mensagem.")
 
         # Novos manuais já entram no upload; isto é só rede de segurança (10 min).
         if time.time() - _index_state["last_check"] > 600:
@@ -506,6 +530,7 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
         if manual_attachment_blocked:
             logger.warning("[MI] Anexo identificado como manual técnico; conteúdo não enviado ao Meta Muse.")
             attach = None
+        await _emit_progress(run_id, email, cid, "context", "Preparando contexto", "Carregando memória, anexos e dados necessários do sistema.")
         memories = await mi_agent.get_memories(mongo_db, email)
         receipts_txt = await mi_agent.read_receipts(body.photo_ids) if body.photo_ids else ""
 
@@ -552,6 +577,7 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
                 continue
             safe_history.append(f"Usuário: {historic_text[:800]}")
         hist_txt = "\n".join(safe_history[-6:])
+        await _emit_progress(run_id, email, cid, "context_ready", "Contexto preparado", f"{len(os_hits)} OS(s) relacionadas e dados de roteiros verificados.")
         prompt = (
             f"Data de hoje: {datetime.now().strftime('%d/%m/%Y')}\n\n"
             + ("## Memória permanente (fatos que o usuário pediu para lembrar)\n" + "\n".join(f"- {m['fact']}" for m in memories) + "\n\n" if memories else "")
@@ -576,6 +602,7 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
         instructions = SYSTEM_FULL + (TOOLS_PROMPT if use_tools else "")
         # Manuais técnicos não entram no prompt nem nas ferramentas enviadas à Meta.
         muse_tools = [tool for tool in mi_tools.TOOLS if tool["function"]["name"] != "buscar_manuais"] if use_tools else None
+        await _emit_progress(run_id, email, cid, "reasoning", "Analisando com Meta Muse", "A MI está interpretando a solicitação e decidindo se precisa consultar ferramentas.")
         try:
             response = await muse.create_chat_response(
                 [{"role": "user", "content": prompt}],
@@ -589,6 +616,8 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
                     raise muse.MuseAPIError("A Meta não retornou response_id para continuar as ferramentas.")
                 outputs = []
                 for call in response["function_calls"]:
+                    tool_labels = {"buscar_os": "ordens de serviço", "obter_os": "detalhes das OSs", "contar_os": "contagem de OSs", "buscar_roteiros": "roteiros", "obter_roteiro": "detalhes do roteiro", "resumo_financeiro": "resumo financeiro", "buscar_estoque": "estoque", "mensagens_whatsapp": "mensagens do WhatsApp", "propor_acao": "proposta de ação"}
+                    await _emit_progress(run_id, email, cid, "tool", f"Consultando {tool_labels.get(call.get("name"), "o sistema")}", f"Ferramenta: {call.get("name")}.")
                     if not call.get("call_id") or not call.get("name"):
                         raise muse.MuseAPIError("A Meta retornou uma chamada de ferramenta incompleta.")
                     result = await mi_tools.dispatch(ctx, call["name"], call.get("arguments") or {})
@@ -600,6 +629,7 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
                     tools=muse_tools,
                     max_output_tokens=cfg.max_output_tokens,
                 )
+            await _emit_progress(run_id, email, cid, "synthesis", "Organizando os resultados", "A MI está consolidando as respostas das consultas.")
             answer = (response.get("message") or "").strip()
             if response.get("status") == "incomplete":
                 answer = answer or "A resposta da MI ficou incompleta. Tente novamente com uma solicitação menor."
@@ -618,6 +648,8 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
         answer, acts = mi_agent.parse_actions(answer)
         acts = acts + ctx.proposed
         actions = []
+        if acts:
+            await _emit_progress(run_id, email, cid, "approval", "Preparando ações e aprovações", f"{len(acts)} ação(ões) identificada(s); nenhuma ação sensível será executada sem autorização.")
         for a in acts:
             aid = str(uuid.uuid4())
             if a["type"] == "remember":
@@ -658,9 +690,11 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
                                                          "status": "pending", "created_at": now})
                 actions.append({"id": aid, "type": a["type"], "summary": mi_agent.summarize(a), "status": "pending"})
 
+        await _emit_progress(run_id, email, cid, "completed", "Resposta concluída", "A MI terminou esta etapa e registrou a resposta.", status="completed")
+        progress_doc = await progress_col.find_one({"id": run_id, "user_email": email}, {"_id": 0, "events": 1}) or {}
         done = datetime.now(timezone.utc).isoformat()
         reply = {"id": str(uuid.uuid4()), "conversation_id": cid, "role": "assistant", "content": answer,
-                 "actions": actions, "created_at": done}
+                 "actions": actions, "progress": progress_doc.get("events") or [], "created_at": done}
         await msgs.insert_one(dict(reply))
         await convs.update_one({"id": cid}, {"$set": {"updated_at": done}})
         return {"conversation_id": cid, "title": conv["title"], "message": reply}
