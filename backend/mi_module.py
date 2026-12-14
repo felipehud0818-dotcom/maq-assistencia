@@ -429,6 +429,10 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
         )
         if not claimed.modified_count:
             raise HTTPException(status_code=409, detail="Ação já confirmada, cancelada ou em execução.")
+        await msgs.update_one(
+            {"actions.id": aid},
+            {"$set": {"actions.$.status": "executing", "actions.$.result": "Executando..."}},
+        )
 
         act = await mongo_db["mi_actions"].find_one(
             {"id": aid, "user_email": payload["email"], "status": "executing"}, {"_id": 0}
