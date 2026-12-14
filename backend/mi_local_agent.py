@@ -48,6 +48,7 @@ class ScreenshotBody(BaseModel):
     screenshot_b64: str = Field(min_length=16)
     mime_type: str = "image/png"
     page_url: str = ""
+    page_title: str = ""
     call_id: Optional[str] = None
     acknowledged_safety_checks: list = Field(default_factory=list)
 
@@ -172,7 +173,8 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
             if not host or not any(host == d or host.endswith("." + d) for d in allowed):
                 await tasks.update_one({"id": task_id}, {"$set": {"status": "paused", "pause_reason": "domain_not_allowed"}})
                 raise HTTPException(status_code=403, detail="Domínio fora da lista autorizada. Tarefa pausada.")
-            if "manual" in (parsed.netloc + parsed.path + parsed.query).lower() or "manuais" in (parsed.netloc + parsed.path + parsed.query).lower():
+            manual_page_text = (parsed.netloc + parsed.path + parsed.query + " " + body.page_title).lower()
+            if "manual" in manual_page_text or "manuais" in manual_page_text:
                 await tasks.update_one({"id": task_id}, {"$set": {"status": "paused", "pause_reason": "confidential_manual"}})
                 raise HTTPException(status_code=403, detail="Tela de manual técnico bloqueada; captura não enviada à Meta.")
         try:
