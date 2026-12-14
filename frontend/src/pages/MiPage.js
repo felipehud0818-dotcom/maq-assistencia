@@ -311,12 +311,26 @@ export default function MiPage() {
       const updates = Object.fromEntries(rows.filter(([, data]) => data).map(([id, data]) => [id, data]));
       setMessages(prev => prev.map(m => ({ ...m, actions: (m.actions || []).map(a => updates[a.task_id] ? { ...a, task_progress: updates[a.task_id] } : a) })));
       const terminal = rows.filter(([, data]) => data).every(([, data]) => ["done", "error", "paused"].includes(data.status));
-      if (terminal && timer) clearInterval(timer);
+      if (terminal) {
+        if (timer) clearInterval(timer);
+        if (activeId) {
+          try {
+            const fresh = (await axios.get(`${API}/mi/conversations/${activeId}/messages`, auth())).data;
+            if (active) setMessages(prev => {
+              const prior = new Map(prev.map(m => [m.id, m]));
+              return fresh.map(m => ({ ...m, actions: (m.actions || []).map(a => {
+                const oldAction = (prior.get(m.id)?.actions || []).find(x => x.id === a.id);
+                return oldAction?.task_progress ? { ...a, task_progress: oldAction.task_progress } : a;
+              }) }));
+            });
+          } catch { /* a atualização da conversa pode ser repetida ao reabrir */ }
+        }
+      }
     };
     pollTasks();
     timer = setInterval(pollTasks, 1800);
     return () => { active = false; if (timer) clearInterval(timer); };
-  }, [localTaskIdsKey, auth]);
+  }, [localTaskIdsKey, activeId, auth]);
 
   useEffect(() => {
     refreshAgent();
