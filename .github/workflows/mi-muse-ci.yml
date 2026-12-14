@@ -26,3 +26,19 @@ jobs:
       - name: Run MI tests
         working-directory: backend
         run: python -m pytest tests/test_mi_tools.py tests/test_mi_edge.py tests/test_mi_muse_provider.py -q
+
+  frontend-mi-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm install --legacy-peer-deps --no-audit --no-fund
+      - name: Build frontend
+        working-directory: frontend
+        run: npm run build
