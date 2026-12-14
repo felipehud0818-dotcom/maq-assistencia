@@ -175,7 +175,7 @@ class ResumeBody(BaseModel):
     page: dict = {}
 
 
-def setup_mi_edge_routes(api_router: APIRouter, db, mongo_db, require_admin, get_keys):
+def setup_mi_edge_routes(api_router: APIRouter, db, mongo_db, require_admin):
     router = APIRouter(prefix="/mi-edge", tags=["mi-edge"])
     col = mongo_db["mi_edge_tasks"]
 
