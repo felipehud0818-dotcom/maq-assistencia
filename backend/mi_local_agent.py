@@ -319,7 +319,7 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
         task = await tasks.find_one(
             {"id": task_id, "user_email": payload["email"], "source": "local_agent"},
             {"_id": 0, "id": 1, "status": 1, "summary": 1, "steps": 1, "log": 1,
-             "results": 1, "updated_at": 1, "pending_safety_checks": 1},
+             "updated_at": 1, "pending_safety_checks": 1},
         )
         if not task:
             raise HTTPException(status_code=404, detail="Tarefa local não encontrada.")
@@ -327,7 +327,7 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
         return {
             "id": task["id"], "status": task.get("status"), "summary": task.get("summary"),
             "steps": task.get("steps") or 0, "events": log[-40:],
-            "results_count": len(task.get("results") or []),
+            "results_count": task.get("results_count") or 0,
             "pending_safety_checks": task.get("pending_safety_checks") or [],
             "updated_at": task.get("updated_at"),
         }
