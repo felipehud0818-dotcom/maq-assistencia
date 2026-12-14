@@ -285,12 +285,21 @@ async def queue_task(mongo_db, payload: dict, task: str, domains: list, conversa
     if not task or not task.strip():
         raise ValueError("Tarefa vazia.")
     user_email = (payload or {}).get("email")
+    normalized_domains = sorted({_domain(str(d)) for d in domains or [] if str(d).strip()})
+    if not normalized_domains:
+        raise ValueError("A tarefa do navegador precisa informar pelo menos um domínio autorizado.")
     device = await mongo_db["mi_local_devices"].find_one(
-        {"user_email": user_email, "active": True}, {"_id": 0, "id": 1},
+        {"user_email": user_email, "active": True}, {"_id": 0, "id": 1, "last_seen": 1},
         sort=[("last_seen", -1)],
     )
+    if device:
+        try:
+            online = (_now() - datetime.fromisoformat(device.get("last_seen") or "")).total_seconds() < 45
+        except Exception:
+            online = False
+        if not online:
+            device = None
     tid = str(uuid.uuid4())
-    normalized_domains = sorted({_domain(str(d)) for d in domains or [] if str(d).strip()})
     await mongo_db["mi_edge_tasks"].insert_one({
         "id": tid, "user_email": user_email, "task": task.strip()[:4000],
         "status": "queued", "domains": normalized_domains,

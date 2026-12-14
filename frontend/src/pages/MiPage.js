@@ -83,7 +83,7 @@ const Bubble = ({ m, onDecide }) => {
   );
 };
 
-const ConversationList = ({ convs, activeId, onSelect, onNew, onDelete, mobileOpen, agentStatus, pairCode, onPair, onDownloadAgent, onRefreshAgent, onSafetyDecision }) => (
+const ConversationList = ({ convs, activeId, onSelect, onNew, onDelete, mobileOpen, agentStatus, pairCode, onPair, onDownloadAgent, onRefreshAgent, onSafetyDecision, onRevokeDevice }) => (
   <aside className={`${mobileOpen ? 'flex absolute inset-y-0 left-0 z-30 shadow-xl' : 'hidden'} md:static md:shadow-none md:flex w-64 shrink-0 flex-col border-r border-gray-200 bg-white`} data-testid="mi-conversation-list">
     <div className="p-3">
       <button onClick={onNew} className="w-full flex items-center gap-2 px-3 py-2.5 rounded-lg text-white text-sm font-medium transition-opacity hover:opacity-90" style={{ background: NAVY }} data-testid="mi-new-conversation-btn">
@@ -125,6 +125,7 @@ const ConversationList = ({ convs, activeId, onSelect, onNew, onDelete, mobileOp
       {(agentStatus?.devices || []).map(device => (
         <div key={device.id} className="border-t border-gray-100 pt-2 text-[10px] text-gray-500">
           {device.name} · {device.active ? "Ativo" : "Revogado"}
+          {device.active && <button onClick={() => onRevokeDevice(device.id)} className="ml-2 text-red-600 underline">Revogar</button>}
         </div>
       ))}
       {(agentStatus?.pending_approvals || []).map(task => (
@@ -225,6 +226,16 @@ export default function MiPage() {
     }
   };
 
+  const revokeAgentDevice = async (deviceId) => {
+    try {
+      await axios.post(`${API}/mi-local-agent/revoke/${deviceId}`, {}, auth());
+      toast.success("Computador revogado.");
+      refreshAgent();
+    } catch (e) {
+      toast.error(e?.response?.data?.detail || "Não foi possível revogar o computador.");
+    }
+  };
+
   const decideAgentSafety = async (taskId, decision) => {
     try {
       await axios.post(`${API}/mi-local-agent/tasks/${taskId}/safety-decision`, null, {
@@ -300,7 +311,7 @@ export default function MiPage() {
     <DashboardLayout>
       <div className="relative flex h-[calc(100vh-8rem)] lg:h-[calc(100vh-10rem)] rounded-xl border border-gray-200 overflow-hidden bg-gray-50" data-testid="mi-page">
         {histOpen && <div className="md:hidden absolute inset-0 z-20 bg-black/30" onClick={() => setHistOpen(false)} data-testid="mi-history-backdrop" />}
-        <ConversationList convs={convs} activeId={activeId} mobileOpen={histOpen} agentStatus={agentStatus} pairCode={pairCode} onPair={createPairingCode} onDownloadAgent={downloadLocalAgent} onRefreshAgent={refreshAgent} onSafetyDecision={decideAgentSafety}
+        <ConversationList convs={convs} activeId={activeId} mobileOpen={histOpen} agentStatus={agentStatus} pairCode={pairCode} onPair={createPairingCode} onDownloadAgent={downloadLocalAgent} onRefreshAgent={refreshAgent} onSafetyDecision={decideAgentSafety} onRevokeDevice={revokeAgentDevice}
           onSelect={(id) => { setHistOpen(false); selectConv(id); }} onNew={() => { setHistOpen(false); newConv(); }} onDelete={deleteConv} />
         <section className="flex-1 flex flex-col min-w-0">
           <div className="md:hidden p-2 border-b border-gray-200 bg-white flex items-center justify-between">

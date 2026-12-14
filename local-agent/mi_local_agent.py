@@ -96,7 +96,11 @@ class BrowserDriver:
             elif kind == "keypress":
                 keys = action.get("keys") or []
                 if keys:
-                    self.page.keyboard.press("+".join(keys))
+                    aliases = {"CTRL": "Control", "CMD": "Meta", "COMMAND": "Meta",
+                               "OPTION": "Alt", "ALT": "Alt", "ESC": "Escape",
+                               "RETURN": "Enter", "SPACE": "Space"}
+                    normalized = [aliases.get(str(k).upper(), str(k)) for k in keys]
+                    self.page.keyboard.press("+".join(normalized))
             elif kind == "type":
                 self.page.keyboard.insert_text(str(action.get("text", "")))
             elif kind == "wait":
