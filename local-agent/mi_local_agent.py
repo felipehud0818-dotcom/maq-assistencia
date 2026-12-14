@@ -71,7 +71,8 @@ class BrowserDriver:
         host = (parsed.hostname or "").lower().removeprefix("www.")
         if not host or not any(host == d or host.endswith("." + d) for d in self.allowed_domains):
             raise PermissionError("Navegação fora dos domínios autorizados: " + host)
-        if "manual" in (parsed.netloc + parsed.path + parsed.query).lower() or "manuais" in (parsed.netloc + parsed.path + parsed.query).lower():
+        page_identity = parsed.netloc + parsed.path + parsed.query + " " + self.page.title()
+        if "manual" in page_identity.lower() or "manuais" in page_identity.lower():
             raise PermissionError("Acesso a manual técnico bloqueado para proteger conteúdo confidencial.")
 
     def screenshot(self) -> bytes:
