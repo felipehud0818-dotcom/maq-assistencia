@@ -29,7 +29,7 @@ BASE = os.getenv("MI_BACKEND_URL", "https://mastermaq-system.online").rstrip("/"
 PROFILE = Path(os.path.expandvars(os.getenv("MI_AGENT_PROFILE_DIR", os.path.join(os.path.expandvars("%LOCALAPPDATA%"), "Mastermaq", "MI", "ChromeProfile"))))
 KEYRING_SERVICE = "Mastermaq MI Local Agent"
 KEYRING_USER = "device-token"
-POLL_SECONDS = max(2, int(os.getenv("MI_AGENT_POLL_SECONDS", "3")))
+POLL_SECONDS = max(3, int(os.getenv("MI_AGENT_POLL_SECONDS", "5")))
 VIEWPORT = {"width": 1365, "height": 900}
 
 
@@ -212,13 +212,14 @@ def run():
     headers = {"Authorization": "Bearer " + token}
     driver = None
     start_tray()
-    set_tray_title("Conectado")
+    set_tray_title("Iniciando")
     log.info("Agente MI iniciado em segundo plano.")
     try:
         with httpx.Client(headers=headers) as client:
             while not STOP_EVENT.is_set():
                 try:
                     payload = api(client, "GET", "/api/mi-local-agent/next")
+                    set_tray_title("Conectado — aguardando tarefa")
                     task = payload.get("task")
                     if not task:
                         set_tray_title("Conectado — aguardando tarefa")
