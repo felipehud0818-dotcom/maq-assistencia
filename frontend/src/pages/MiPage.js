@@ -140,7 +140,7 @@ const ConversationList = ({ convs, activeId, onSelect, onNew, onDelete, mobileOp
           {agentStatus?.connected ? "Conectado" : "Desconectado"}
         </span>
       </div>
-      <p className="text-[11px] text-gray-500">Executa tarefas no Chrome deste computador, sem extensão.</p>
+      <p className="text-[11px] text-gray-500">Após a instalação única, funciona em segundo plano e não depende da aba do navegador.</p>
       {pairCode && <div className="rounded-md bg-gray-50 border border-dashed border-gray-300 p-2 text-center">
         <p className="text-[10px] text-gray-500">Código válido por 5 minutos</p>
         <p className="text-xl font-bold tracking-[0.25em] text-gray-900">{pairCode}</p>
@@ -251,7 +251,7 @@ export default function MiPage() {
     try {
       const res = await axios.post(`${API}/mi-local-agent/pairing-code`, {}, auth());
       setPairCode(res.data.code);
-      toast.success("Código gerado. Digite-o no terminal do agente Windows.");
+      toast.success("Código gerado. Informe-o na janela de pareamento do agente Windows.");
       refreshAgent();
     } catch (e) {
       toast.error(e?.response?.data?.detail || "Não foi possível gerar o código.");
@@ -289,7 +289,7 @@ export default function MiPage() {
       a.download = "mi-local-agent-windows.zip";
       a.click();
       URL.revokeObjectURL(url);
-      toast.success("Pacote baixado. Extraia e execute setup.bat.");
+      toast.success("Pacote baixado. Execute setup.bat uma única vez para instalar e ativar a inicialização automática.");
     } catch (e) {
       toast.error(e?.response?.data?.detail || "Não foi possível baixar o agente.");
     }
