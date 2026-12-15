@@ -10,7 +10,17 @@ if not exist ".venv\Scripts\python.exe" (
 )
 call ".venv\Scripts\activate.bat"
 python -m pip install --upgrade pip
+if errorlevel 1 (
+  echo Falha ao preparar o Python.
+  pause
+  exit /b 1
+)
 pip install -r requirements.txt
+if errorlevel 1 (
+  echo Falha ao instalar as dependencias do agente.
+  pause
+  exit /b 1
+)
 python -m playwright install chromium
 if errorlevel 1 (
   echo Falha ao instalar o Chromium do Playwright.
@@ -29,4 +39,3 @@ start "" "%PYTHONW%" "%AGENT%"
 echo.
 echo Instalacao concluida. O agente foi iniciado e iniciara automaticamente no login do Windows.
 echo O pareamento inicial sera solicitado em uma janela visual.
-pause
