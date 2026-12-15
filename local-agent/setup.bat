@@ -17,5 +17,16 @@ if errorlevel 1 (
   pause
   exit /b 1
 )
-echo Instalacao concluida. Execute start.bat.
+set "PYTHONW=%~dp0.venv\Scripts\pythonw.exe"
+set "AGENT=%~dp0mi_local_agent.py"
+schtasks /Create /SC ONLOGON /TN "Mastermaq MI Agent" /TR "\"%PYTHONW%\" \"%AGENT%\" " /F
+if errorlevel 1 (
+  echo Nao foi possivel configurar a inicializacao automatica.
+  pause
+  exit /b 1
+)
+start "" "%PYTHONW%" "%AGENT%"
+echo.
+echo Instalacao concluida. O agente foi iniciado e iniciara automaticamente no login do Windows.
+echo O pareamento inicial sera solicitado em uma janela visual.
 pause
