@@ -9,6 +9,7 @@ from datetime import datetime, timezone, timedelta
 from typing import Optional
 from pathlib import Path
 import io
+import os
 import zipfile
 
 from fastapi import APIRouter, Depends, Header, HTTPException
@@ -17,7 +18,10 @@ from pymongo import ReturnDocument
 
 import mi_muse_provider as muse
 
-MAX_STEPS = 80
+try:
+    MAX_STEPS = max(5, min(80, int(os.getenv("MI_LOCAL_AGENT_MAX_STEPS", "30"))))
+except ValueError:
+    MAX_STEPS = 30
 MAX_SCREENSHOT_BYTES = 25 * 1024 * 1024
 
 
