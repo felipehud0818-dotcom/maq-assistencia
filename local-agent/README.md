@@ -1,29 +1,38 @@
 # MI Local Agent para Windows
 
-Este agente permite que a MI controle uma janela Chrome dedicada, sem extensão.
-A chave Meta Muse fica exclusivamente no backend. O token do dispositivo é guardado
-no Gerenciador de Credenciais do Windows.
+O agente fica em segundo plano, com ícone na bandeja do Windows. Não é necessário manter a aba do Mastermaq aberta.
 
-## Instalação
+## Instalação única
 
-1. Baixe e extraia o ZIP pela seção **Agente local MI** na tela da MI.
-2. Execute `setup.bat` uma vez.
-3. Se precisar entrar nos sites, feche o agente e execute `login.bat`; faça login no perfil dedicado e feche o Chrome.
-4. Execute `start.bat`.
-5. Na MI, clique em **Gerar código de pareamento** e informe o código no terminal.
-6. Mantenha o agente aberto enquanto quiser executar tarefas.
+1. Baixe e extraia o pacote pela seção **Agente local MI** na tela da MI.
+2. Execute `setup.bat` uma única vez.
+3. O instalador configura a inicialização automática no login do Windows e inicia o agente.
+4. Se ainda não houver pareamento, uma janela solicitará o código gerado na tela da MI. Esse passo é feito apenas uma vez por computador.
+5. O ícone **Mastermaq MI** aparecerá perto do relógio do Windows.
 
-O Chrome será aberto com perfil separado em `%LOCALAPPDATA%\Mastermaq\MI\ChromeProfile`.
-Faça login manualmente nos sites de trabalho nesse perfil. Não use o perfil pessoal.
+Depois disso, não é necessário executar `start.bat` novamente. O agente reconecta automaticamente após quedas de rede e volta a iniciar no próximo login do Windows.
 
-## Segurança
+## Login nos sites
 
-- Conexões somente de saída HTTPS; nenhuma porta é aberta no Windows.
-- Token guardado no Gerenciador de Credenciais do Windows.
+O agente usa um perfil Chrome separado em `%LOCALAPPDATA%\Mastermaq\MI\ChromeProfile`. Para autenticar em um site pela primeira vez, feche temporariamente o agente e execute `login.bat`; faça login nesse perfil e feche o Chrome. Não use seu perfil pessoal.
+
+## Segurança e consumo
+
+- Comunicação somente de saída HTTPS; nenhuma porta é aberta no Windows.
+- Token do dispositivo guardado no Gerenciador de Credenciais do Windows.
+- O agente consulta a fila do backend, mas **não chama o Meta Muse enquanto está ocioso**.
+- O Muse só é chamado quando existe uma tarefa visual em execução.
 - Só são aceitos domínios incluídos na tarefa autorizada.
 - Páginas de manuais técnicos são bloqueadas antes do envio de screenshots à Meta.
-- CAPTCHA, MFA ou domínio não autorizado interrompem a execução e devolvem o motivo à MI; verificações de segurança da Meta exigem aprovação no painel.
+- CAPTCHA, MFA e domínios não autorizados interrompem a execução.
+- Aprovações de segurança continuam sendo feitas no painel MI.
 - O agente não executa shell, scripts ou downloads solicitados pelo modelo.
-- Para desligar, feche a janela. Para revogar, remova o dispositivo na MI.
 
-Windows 10/11, internet e Python 3.11+.
+## Controle
+
+- Ícone na bandeja: mostra que o agente está ativo.
+- Menu **Encerrar agente**: encerra a execução até o próximo login do Windows.
+- Para remover a inicialização automática: execute `schtasks /Delete /TN "Mastermaq MI Agent" /F` no Prompt de Comando.
+- Para revogar o dispositivo, use a opção **Revogar** no painel MI.
+
+Windows 10/11, internet, Python 3.11+ para a instalação inicial e Chrome ou Chromium.
