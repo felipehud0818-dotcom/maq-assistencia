@@ -5,15 +5,25 @@ import base64
 import os
 import time
 import logging
+import threading
 from pathlib import Path
 from urllib.parse import urlparse
 import keyring
+import pystray
+from PIL import Image, ImageDraw
 
 import httpx
 from playwright.sync_api import sync_playwright
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+LOG_DIR = Path(os.path.expandvars(os.path.join("%LOCALAPPDATA%", "Mastermaq", "MI")))
+LOG_DIR.mkdir(parents=True, exist_ok=True)
+logging.basicConfig(
+    filename=str(LOG_DIR / "agent.log"), level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(message)s",
+)
 log = logging.getLogger("mi-local-agent")
+STOP_EVENT = threading.Event()
+TRAY_ICON = None
 
 BASE = os.getenv("MI_BACKEND_URL", "https://mastermaq-system.online").rstrip("/")
 PROFILE = Path(os.path.expandvars(os.getenv("MI_AGENT_PROFILE_DIR", os.path.join(os.path.expandvars("%LOCALAPPDATA%"), "Mastermaq", "MI", "ChromeProfile"))))
@@ -38,13 +48,74 @@ def api(client: httpx.Client, method: str, path: str, **kwargs):
 
 
 def pair():
-    code = input("Código de pareamento exibido na MI: ").strip()
-    name = input("Nome deste computador [MI Windows]: ").strip() or "MI Windows"
-    with httpx.Client() as client:
-        data = api(client, "POST", "/api/mi-local-agent/pair",
-                   json={"code": code, "device_name": name})
-    save_token(data["token"])
-    print("Computador pareado. Guarde o token local com segurança.")
+    import tkinter as tk
+    from tkinter import messagebox, simpledialog
+
+    root = tk.Tk()
+    root.withdraw()
+    code = simpledialog.askstring(
+        "Parear computador com a MI",
+        "Gere um código na tela da MI e informe-o aqui.\nO código expira em 5 minutos.",
+        parent=root,
+    )
+    if not code:
+        root.destroy()
+        raise RuntimeError("Pareamento cancelado pelo usuário.")
+    name = simpledialog.askstring(
+        "Identificar computador", "Nome deste computador:",
+        initialvalue=os.getenv("COMPUTERNAME", "Meu computador"),
+        parent=root,
+    ) or os.getenv("COMPUTERNAME", "MI Windows")
+    try:
+        with httpx.Client() as client:
+            data = api(client, "POST", "/api/mi-local-agent/pair",
+                       json={"code": code.strip(), "device_name": name[:80]})
+        save_token(data["token"])
+        messagebox.showinfo(
+            "Mastermaq MI", "Computador pareado com sucesso.\nA MI ficará disponível em segundo plano.",
+            parent=root,
+        )
+    except Exception as exc:
+        messagebox.showerror("Falha no pareamento", str(exc)[:1000], parent=root)
+        root.destroy()
+        raise
+    root.destroy()
+
+
+def _tray_image():
+    image = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(image)
+    draw.rounded_rectangle((4, 4, 60, 60), radius=14, fill=(20, 48, 82, 255))
+    draw.text((15, 17), "MI", fill=(255, 255, 255, 255))
+    return image
+
+
+def _tray_status(icon, _item):
+    icon.notify("O agente está ativo. Ele só chama o Meta Muse quando recebe uma tarefa.", "Mastermaq MI")
+
+
+def _tray_exit(icon, _item):
+    STOP_EVENT.set()
+    icon.stop()
+
+
+def start_tray():
+    global TRAY_ICON
+    menu = pystray.Menu(
+        pystray.MenuItem("Status: agente ativo", _tray_status, enabled=False),
+        pystray.MenuItem("Sobre consumo de IA", _tray_status),
+        pystray.MenuItem("Encerrar agente", _tray_exit),
+    )
+    TRAY_ICON = pystray.Icon("MastermaqMI", _tray_image(), "Mastermaq MI — Conectando", menu)
+    TRAY_ICON.run_detached()
+
+
+def set_tray_title(value):
+    if TRAY_ICON:
+        try:
+            TRAY_ICON.title = "Mastermaq MI — " + value
+        except Exception:
+            pass
 
 
 class BrowserDriver:
@@ -135,19 +206,28 @@ def run():
     if not token:
         pair()
         token = load_token()
+    if not token:
+        raise RuntimeError("Token do dispositivo não encontrado após o pareamento.")
+
     headers = {"Authorization": "Bearer " + token}
     driver = None
-    log.info("MI Local Agent conectado. Chrome local aberto; Ctrl+C para encerrar.")
+    start_tray()
+    set_tray_title("Conectado")
+    log.info("Agente MI iniciado em segundo plano.")
     try:
         with httpx.Client(headers=headers) as client:
-            while True:
+            while not STOP_EVENT.is_set():
                 try:
                     payload = api(client, "GET", "/api/mi-local-agent/next")
                     task = payload.get("task")
                     if not task:
-                        time.sleep(POLL_SECONDS)
+                        set_tray_title("Conectado — aguardando tarefa")
+                        STOP_EVENT.wait(POLL_SECONDS)
                         continue
+
                     tid = task["id"]
+                    set_tray_title("Executando tarefa")
+                    log.info("Tarefa recebida: %s", tid)
                     call_id = task.get("pending_call_id") if task.get("resume_approved") else None
                     safety_acks = task.get("approved_safety_checks") or []
                     try:
@@ -159,6 +239,7 @@ def run():
                         api(client, "POST", f"/api/mi-local-agent/tasks/{tid}/result",
                             json={"error": "Não foi possível abrir o Chrome: " + str(exc)[:900], "call_id": call_id})
                         raise
+
                     if task.get("resume_approved"):
                         approved_actions = task.get("pending_actions") or []
                         try:
@@ -169,7 +250,8 @@ def run():
                             api(client, "POST", f"/api/mi-local-agent/tasks/{tid}/result",
                                 json={"error": str(exc)[:1000], "call_id": call_id})
                             raise
-                    while True:
+
+                    while not STOP_EVENT.is_set():
                         try:
                             shot = base64.b64encode(driver.screenshot()).decode("ascii")
                         except Exception as exc:
@@ -184,8 +266,10 @@ def run():
                             log.info("Tarefa concluída: %s", step.get("message", ""))
                             break
                         if step.get("needs_approval"):
-                            log.warning("Tarefa pausada: Muse sinalizou verificação de segurança. Aprove no painel MI.")
-                            time.sleep(5)
+                            log.warning("Tarefa aguardando aprovação de segurança.")
+                            if TRAY_ICON:
+                                TRAY_ICON.notify("A MI precisa de uma aprovação no painel do Mastermaq.", "Mastermaq MI")
+                            STOP_EVENT.wait(5)
                             break
                         actions = step.get("computer_calls") or []
                         if not actions:
@@ -202,19 +286,31 @@ def run():
                                 json={"error": str(exc)[:1000], "call_id": call_id})
                             log.exception("Falha executando ação do Muse")
                             break
-                except Exception as exc:
-                    log.exception("Falha na tarefa/comunicação: %s", exc)
-                    time.sleep(5)
+                except httpx.HTTPStatusError as exc:
+                    if exc.response.status_code == 401:
+                        log.error("Token do agente recusado ou revogado. É necessário novo pareamento.")
+                        if TRAY_ICON:
+                            TRAY_ICON.notify("Dispositivo não autorizado. Solicite novo pareamento no Mastermaq.", "Mastermaq MI")
+                        break
+                    log.exception("Falha HTTP na comunicação com o backend")
+                    set_tray_title("Reconectando")
+                    STOP_EVENT.wait(5)
+                except Exception:
+                    log.exception("Falha na tarefa/comunicação")
+                    set_tray_title("Reconectando")
+                    STOP_EVENT.wait(5)
                 finally:
                     if driver:
                         driver.close()
                         driver = None
-    except KeyboardInterrupt:
-        log.info("Agente encerrado pelo operador.")
+                    if not STOP_EVENT.is_set():
+                        set_tray_title("Conectado — aguardando tarefa")
     finally:
         if driver:
             driver.close()
-
+        if TRAY_ICON:
+            TRAY_ICON.stop()
+        log.info("Agente MI encerrado.")
 
 if __name__ == "__main__":
     run()
