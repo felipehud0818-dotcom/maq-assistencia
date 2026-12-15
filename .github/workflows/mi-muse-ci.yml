@@ -4,9 +4,11 @@ on:
   push:
     branches:
       - feature/mi-gpt-meta-muse-local-agent
+      - feature/mi-windows-resident-agent
   pull_request:
     branches:
       - feature/mi-gpt-meta-muse-local-agent
+      - feature/mi-windows-resident-agent
 
 jobs:
   backend-mi-tests:
