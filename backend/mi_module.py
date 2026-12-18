@@ -1,4 +1,5 @@
 """Mi — assistente IA com contexto de todas as OSs (Supabase) e do texto dos manuais (indexado no Mongo)."""
+import json
 import os
 import re
 import time
@@ -12,12 +13,19 @@ from datetime import datetime, timezone, timedelta
 from typing import List, Optional
 
 from fastapi import APIRouter, HTTPException, Depends, UploadFile, File, Request
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 import mi_agent
+import mi_artifacts
+import mi_capabilities
+import mi_cloud
 import mi_config
+import mi_memory
+import mi_schedules
 import mi_tools
 import mi_muse_provider as muse
+from mi_fast_path import FAST_INSTRUCTIONS, is_fast_path_message
 from manuais_module import get_object, _convert_pptx_to_pdf
 
 logger = logging.getLogger(__name__)
@@ -65,6 +73,13 @@ def _norm(s) -> str:
 
 def _tokens(q: str):
     return [t for t in re.findall(r"[a-z0-9][a-z0-9./-]*", _norm(q)) if len(t) >= 3 and t not in STOP]
+
+
+
+READ_ONLY_TOOLS = {
+    "buscar_os", "obter_os", "contar_os", "buscar_roteiros", "obter_roteiro",
+    "resumo_financeiro", "buscar_estoque", "mensagens_whatsapp",
+} | mi_capabilities.READ_ONLY_CAPABILITY_TOOLS
 
 
 async def _load_os(db):
@@ -422,6 +437,74 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
         await mongo_db["mi_memories"].delete_one({"id": mid, "user_email": payload["email"]})
         return {"ok": True}
 
+    @api_router.get("/mi/artifacts")
+    async def list_artifacts(payload: dict = Depends(require_admin)):
+        service = mi_artifacts.ArtifactService(mi_artifacts.MongoArtifactStore(mongo_db))
+        return await service.list_for_user(payload["email"])
+
+    @api_router.get("/mi/artifacts/{artifact_id}/download")
+    async def download_artifact(artifact_id: str, payload: dict = Depends(require_admin)):
+        service = mi_artifacts.ArtifactService(mi_artifacts.MongoArtifactStore(mongo_db))
+        found = await service.get_owned(artifact_id, payload["email"])
+        if not found:
+            raise HTTPException(status_code=404, detail="Arquivo não encontrado")
+        meta, data = found
+        from fastapi.responses import Response
+        return Response(content=data, media_type=meta["content_type"],
+                        headers={"Content-Disposition":
+                                 f'attachment; filename="{meta["file_name"]}"'})
+
+    @api_router.delete("/mi/artifacts/{artifact_id}")
+    async def delete_artifact(artifact_id: str, payload: dict = Depends(require_admin)):
+        service = mi_artifacts.ArtifactService(mi_artifacts.MongoArtifactStore(mongo_db))
+        return {"ok": await service.delete(artifact_id, payload["email"])}
+
+    @api_router.get("/mi/schedules")
+    async def list_schedules(payload: dict = Depends(require_admin)):
+        service = mi_schedules.ScheduleService(mi_schedules.MongoScheduleStore(mongo_db))
+        return await service.list_for_user(payload["email"])
+
+    @api_router.post("/mi/schedules")
+    async def create_schedule(body: dict, payload: dict = Depends(require_admin)):
+        service = mi_schedules.ScheduleService(mi_schedules.MongoScheduleStore(mongo_db))
+        try:
+            return await service.create(
+                user_email=payload["email"], objective=body.get("objective") or "",
+                expression=body.get("expression") or "",
+                domains=body.get("domains") or [],
+                target=body.get("target") or "auto",
+                conversation_id=body.get("conversation_id"))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    @api_router.delete("/mi/schedules/{schedule_id}")
+    async def cancel_schedule(schedule_id: str, payload: dict = Depends(require_admin)):
+        service = mi_schedules.ScheduleService(mi_schedules.MongoScheduleStore(mongo_db))
+        return {"ok": await service.cancel(schedule_id, payload["email"])}
+
+    @api_router.get("/mi/cloud-profile")
+    async def cloud_profile(payload: dict = Depends(require_admin)):
+        return {"cloud_enabled": mi_cloud.cloud_enabled(),
+                "session_opt_in": await mi_cloud.get_session_opt_in(mongo_db, payload["email"])}
+
+    @api_router.put("/mi/cloud-profile")
+    async def update_cloud_profile(body: dict, payload: dict = Depends(require_admin)):
+        return await mi_cloud.set_session_opt_in(
+            mongo_db, payload["email"], bool(body.get("session_opt_in")))
+
+    @api_router.delete("/mi/cloud-profile/session")
+    async def clear_cloud_session(payload: dict = Depends(require_admin)):
+        await mi_cloud.set_session_opt_in(mongo_db, payload["email"], False)
+        return {"ok": True, "session_opt_in": False}
+
+    @api_router.get("/mi/capabilities")
+    async def mi_capabilities_status(_: dict = Depends(require_admin)):
+        return {
+            "groups": sorted(mi_capabilities.CAPABILITY_TOOLS) + ["mastermaq"],
+            "cloud_browser_enabled": mi_cloud.cloud_enabled(),
+            "code_sandbox_enabled": mi_capabilities.sandbox_enabled(),
+        }
+
     async def _set_action_status(aid, status, result, urls=None):
         extra = {f"actions.$.{k}": v for k, v in (urls or {}).items()}
         await mongo_db["mi_actions"].update_one({"id": aid}, {"$set": {"status": status, "result": result, **(urls or {})}})
@@ -488,6 +571,80 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
         except Exception as e:
             raise HTTPException(status_code=400, detail=f"Configuração inválida: {e}")
 
+    @api_router.post("/mi/chat/stream")
+    async def mi_chat_stream(body: ChatBody, payload: dict = Depends(require_admin)):
+        """SSE streaming for the fast path only.
+
+        Returns 409 before any side effect when the message needs the full
+        context/tool path, so the frontend can fall back to POST /mi/chat.
+        """
+        text = (body.message or "").strip()
+        if not text:
+            raise HTTPException(status_code=400, detail="Mensagem vazia")
+        if not is_fast_path_message(
+            text,
+            has_attachment=bool(body.attachment_text or body.attachment_file_id),
+            has_photos=bool(body.photo_ids),
+        ):
+            raise HTTPException(status_code=409, detail="not_fast_path")
+        email = payload["email"]
+        now = datetime.now(timezone.utc).isoformat()
+        if body.conversation_id:
+            conv = await _own_conv(body.conversation_id, email)
+            history = await msgs.find({"conversation_id": conv["id"]}, {"_id": 0}).sort("created_at", -1).to_list(10)
+            if any(m.get("attachment_text") or m.get("photo_ids") for m in history) or not all(
+                is_fast_path_message(m.get("content") or "")
+                for m in history if m.get("role") == "user"
+            ):
+                raise HTTPException(status_code=409, detail="not_fast_path")
+        else:
+            conv = {"id": str(uuid.uuid4()), "user_email": email, "title": text[:60],
+                    "created_at": now, "updated_at": now}
+            await convs.insert_one(dict(conv))
+        cid = conv["id"]
+        await msgs.insert_one({"id": str(uuid.uuid4()), "conversation_id": cid, "role": "user",
+                               "content": text, "attachment_name": None, "attachment_text": None,
+                               "attachment_file_id": None, "photo_ids": [], "created_at": now})
+
+        async def events():
+            answer_parts = []
+            final = {}
+            try:
+                async for event in muse.stream_chat_response(
+                    [{"role": "user", "content": text}],
+                    FAST_INSTRUCTIONS,
+                    max_output_tokens=1200,
+                    reasoning_effort="minimal",
+                ):
+                    if event.get("type") == "delta":
+                        answer_parts.append(event.get("text") or "")
+                        yield "event: delta\ndata: " + json.dumps(
+                            {"text": event.get("text") or ""}, ensure_ascii=False) + "\n\n"
+                    elif event.get("type") == "completed":
+                        final = event.get("response") or {}
+            except Exception as exc:
+                logger.warning("[MI Muse] streaming falhou: %s", type(exc).__name__)
+                yield "event: error\ndata: " + json.dumps(
+                    {"detail": "Falha na comunicação com Meta Muse."}, ensure_ascii=False) + "\n\n"
+                return
+            answer = (final.get("message") or "".join(answer_parts)).strip()
+            if not answer:
+                yield "event: error\ndata: " + json.dumps(
+                    {"detail": "A Meta não retornou uma resposta utilizável."}, ensure_ascii=False) + "\n\n"
+                return
+            logger.info("[MI Muse] streaming caminho rápido usage=%s", final.get("usage") or {})
+            done = datetime.now(timezone.utc).isoformat()
+            reply = {"id": str(uuid.uuid4()), "conversation_id": cid, "role": "assistant",
+                     "content": answer, "actions": [], "progress": [], "created_at": done}
+            await msgs.insert_one(dict(reply))
+            await convs.update_one({"id": cid}, {"$set": {"updated_at": done}})
+            yield "event: completed\ndata: " + json.dumps(
+                {"conversation_id": cid, "title": conv["title"], "message": reply},
+                ensure_ascii=False) + "\n\n"
+
+        return StreamingResponse(events(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
     @api_router.post("/mi/chat")
     async def mi_chat(body: ChatBody, request: Request, payload: dict = Depends(require_admin)):
         text = (body.message or "").strip()
@@ -512,6 +669,45 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
         await msgs.insert_one({"id": str(uuid.uuid4()), "conversation_id": cid, "role": "user", "content": text,
                                "attachment_name": body.attachment_name, "attachment_text": body.attachment_text,
                                "attachment_file_id": body.attachment_file_id, "photo_ids": body.photo_ids, "created_at": now})
+        # Fast path: greeting/general question with no Mastermaq data involved.
+        # Skips context preload and tools entirely; any doubt falls through to
+        # the full path below.
+        history_has_files = any(m.get("attachment_text") or m.get("photo_ids") for m in history)
+        history_is_safe = all(
+            is_fast_path_message(m.get("content") or "")
+            for m in history if m.get("role") == "user"
+        )
+        if history_is_safe and not history_has_files and is_fast_path_message(
+            text,
+            has_attachment=bool(body.attachment_text or body.attachment_file_id),
+            has_photos=bool(body.photo_ids),
+        ):
+            try:
+                response = await muse.create_chat_response(
+                    [{"role": "user", "content": text}],
+                    FAST_INSTRUCTIONS,
+                    tools=None,
+                    max_output_tokens=1200,
+                    reasoning_effort="minimal",
+                )
+            except muse.MuseConfigurationError as e:
+                await _emit_progress(run_id, email, cid, "error", "Meta Muse indisponível", str(e), status="error")
+                raise HTTPException(status_code=424, detail=str(e))
+            except muse.MuseAPIError as e:
+                await _emit_progress(run_id, email, cid, "error", "Falha na comunicação com Meta Muse", str(e), status="error")
+                raise HTTPException(status_code=502, detail=str(e))
+            answer = (response.get("message") or "").strip()
+            if not answer:
+                raise HTTPException(status_code=502, detail="A Meta não retornou uma resposta utilizável.")
+            logger.info("[MI Muse] caminho rápido usage=%s", response.get("usage") or {})
+            await _emit_progress(run_id, email, cid, "completed", "Resposta concluída", "", status="completed")
+            done = datetime.now(timezone.utc).isoformat()
+            reply = {"id": str(uuid.uuid4()), "conversation_id": cid, "role": "assistant",
+                     "content": answer, "actions": [], "progress": [], "created_at": done}
+            await msgs.insert_one(dict(reply))
+            await convs.update_one({"id": cid}, {"$set": {"updated_at": done}})
+            return {"conversation_id": cid, "title": conv["title"], "message": reply}
+
         conv_photos = [p async for m in msgs.find({"conversation_id": cid, "role": "user"}, {"photo_ids": 1}).sort("created_at", 1)
                        for p in (m.get("photo_ids") or [])][-8:]
         attach = body.attachment_text and (body.attachment_name, body.attachment_text)
@@ -531,7 +727,8 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
             logger.warning("[MI] Anexo identificado como manual técnico; conteúdo não enviado ao Meta Muse.")
             attach = None
         await _emit_progress(run_id, email, cid, "context", "Preparando contexto", "Carregando memória, anexos e dados necessários do sistema.")
-        memories = await mi_agent.get_memories(mongo_db, email)
+        memories = await mi_memory.MemoryService(
+            mi_memory.MongoMemoryStore(mongo_db)).relevant(email, text)
         receipts_txt = await mi_agent.read_receipts(body.photo_ids) if body.photo_ids else ""
 
         await _load_os(db)
@@ -599,9 +796,11 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
         use_tools = cfg.tools_enabled and cfg.execution_mode == "tools"
         ctx = mi_tools.ToolContext(db=db, mongo_db=mongo_db, payload=payload, conversation_id=cid,
                                    finance_unlocked=await _finance_unlocked(request, email, payload))
-        instructions = SYSTEM_FULL + (TOOLS_PROMPT if use_tools else "")
-        # Manuais técnicos não entram no prompt nem nas ferramentas enviadas à Meta.
-        muse_tools = [tool for tool in mi_tools.TOOLS if tool["function"]["name"] != "buscar_manuais"] if use_tools else None
+        groups = mi_capabilities.select_groups(text)
+        instructions = SYSTEM_FULL + ((TOOLS_PROMPT + mi_capabilities.prompt_for_groups(groups)) if use_tools else "")
+        # Só os grupos necessários são oferecidos; manuais técnicos nunca
+        # entram no prompt nem nas ferramentas enviadas à Meta.
+        muse_tools = mi_capabilities.tools_for_groups(groups, mi_tools.MASTERMAQ_TOOLS) if use_tools else None
         await _emit_progress(run_id, email, cid, "reasoning", "Analisando com Meta Muse", "A MI está interpretando a solicitação e decidindo se precisa consultar ferramentas.")
         try:
             response = await muse.create_chat_response(
@@ -609,26 +808,38 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
                 instructions,
                 tools=muse_tools,
                 max_output_tokens=cfg.max_output_tokens,
+                reasoning_effort="low",
             )
             rounds = 0
             while response.get("function_calls") and rounds < cfg.max_tool_rounds:
                 if not response.get("response_id"):
                     raise muse.MuseAPIError("A Meta não retornou response_id para continuar as ferramentas.")
                 outputs = []
-                for call in response["function_calls"]:
-                    tool_labels = {"buscar_os": "ordens de serviço", "obter_os": "detalhes das OSs", "contar_os": "contagem de OSs", "buscar_roteiros": "roteiros", "obter_roteiro": "detalhes do roteiro", "resumo_financeiro": "resumo financeiro", "buscar_estoque": "estoque", "mensagens_whatsapp": "mensagens do WhatsApp", "propor_acao": "proposta de ação"}
-                    tool_name = call.get("name") or ""
-                    await _emit_progress(run_id, email, cid, "tool", f"Consultando {tool_labels.get(tool_name, 'o sistema')}", f"Ferramenta: {tool_name}.")
+                tool_labels = {"buscar_os": "ordens de serviço", "obter_os": "detalhes das OSs", "contar_os": "contagem de OSs", "buscar_roteiros": "roteiros", "obter_roteiro": "detalhes do roteiro", "resumo_financeiro": "resumo financeiro", "buscar_estoque": "estoque", "mensagens_whatsapp": "mensagens do WhatsApp", "propor_acao": "proposta de ação"}
+                calls = response["function_calls"]
+                for call in calls:
                     if not call.get("call_id") or not call.get("name"):
                         raise muse.MuseAPIError("A Meta retornou uma chamada de ferramenta incompleta.")
-                    result = await mi_tools.dispatch(ctx, call["name"], call.get("arguments") or {})
-                    outputs.append({"call_id": call["call_id"], "output": result})
+                    tool_name = call.get("name") or ""
+                    await _emit_progress(run_id, email, cid, "tool", f"Consultando {tool_labels.get(tool_name, 'o sistema')}", f"Ferramenta: {tool_name}.")
+                if all((c.get("name") in READ_ONLY_TOOLS) for c in calls):
+                    # Independent reads run in parallel, preserving call order.
+                    results = await asyncio.gather(*[
+                        mi_tools.dispatch(ctx, c["name"], c.get("arguments") or {}) for c in calls
+                    ])
+                    outputs = [{"call_id": c["call_id"], "output": r} for c, r in zip(calls, results)]
+                else:
+                    # Actions/proposals stay sequential and approval-gated.
+                    for call in calls:
+                        result = await mi_tools.dispatch(ctx, call["name"], call.get("arguments") or {})
+                        outputs.append({"call_id": call["call_id"], "output": result})
                 rounds += 1
                 response = await muse.continue_chat_response(
                     response["response_id"], outputs,
                     instructions=instructions,
                     tools=muse_tools,
                     max_output_tokens=cfg.max_output_tokens,
+                    reasoning_effort="low",
                 )
             await _emit_progress(run_id, email, cid, "synthesis", "Organizando os resultados", "A MI está consolidando as respostas das consultas.")
             answer = (response.get("message") or "").strip()
@@ -640,7 +851,7 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
                 answer = "Preparei a ação solicitada. Revise os detalhes e confirme no cartão abaixo."
             if not answer:
                 raise muse.MuseAPIError("A Meta não retornou uma resposta utilizável.")
-            logger.info("[MI Muse] %s rodada(s) de ferramentas", rounds)
+            logger.info("[MI Muse] %s rodada(s) de ferramentas usage=%s", rounds, response.get("usage") or {})
         except muse.MuseConfigurationError as e:
             await _emit_progress(run_id, email, cid, "error", "Meta Muse indisponível", str(e), status="error")
             raise HTTPException(status_code=424, detail=str(e))
@@ -693,6 +904,11 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
                                                          "status": "pending", "created_at": now})
                 actions.append({"id": aid, "type": a["type"], "summary": mi_agent.summarize(a), "status": "pending"})
 
+        for meta in ctx.artifacts:
+            actions.append({"id": meta["id"], "type": "artifact",
+                            "summary": f"Arquivo gerado: {meta['file_name']}",
+                            "status": "done", "artifact_id": meta["id"],
+                            "url": meta["download_url"]})
         await _emit_progress(run_id, email, cid, "completed", "Resposta concluída", "A MI terminou esta etapa e registrou a resposta.", status="completed")
         progress_doc = await progress_col.find_one({"id": run_id, "user_email": email}, {"_id": 0, "events": 1}) or {}
         done = datetime.now(timezone.utc).isoformat()

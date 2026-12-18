@@ -1,0 +1,27 @@
+# MI cloud browser worker — separate from the web tier (Chromium needs RAM).
+# Build:  docker build -f backend/Dockerfile.mi-cloud-worker -t mi-cloud-worker .
+# Run via docker-compose.mi-cloud.yml (repo root) or equivalent with >=2GB RAM.
+FROM mcr.microsoft.com/playwright/python:v1.58.0-noble
+
+WORKDIR /app/backend
+COPY backend/requirements.txt ./requirements.txt
+RUN pip install --no-cache-dir motor pymongo httpx openai fastapi pydantic \
+    openpyxl python-docx reportlab playwright==1.58.0
+COPY backend/mi_*.py ./
+RUN mkdir -p /data/mi-cloud-profiles /data/mi-cloud-work \
+    && chown -R pwuser:pwuser /data /app
+USER pwuser
+
+ENV MI_CLOUD_BROWSER_ENABLED=true \
+    MI_CLOUD_PROFILE_DIR=/data/mi-cloud-profiles \
+    MI_CLOUD_WORK_DIR=/data/mi-cloud-work \
+    MI_CLOUD_MAX_CONCURRENT=2 \
+    MI_CLOUD_SESSION_TIMEOUT=1800 \
+    PYTHONUNBUFFERED=1
+
+# Required at runtime (never baked into the image):
+#   MONGO_URL, DB_NAME, META_MUSE_API_KEY, META_MUSE_MODEL (optional)
+HEALTHCHECK --interval=30s --timeout=10s --retries=3 \
+    CMD python -m mi_cloud_worker --healthcheck || exit 1
+
+CMD ["python", "-m", "mi_cloud_worker"]

@@ -1,0 +1,29 @@
+# MI cloud browser worker (separate service; never inside the web tier).
+# Usage:
+#   cp .env.example .env   # fill MONGO_URL, DB_NAME, META_MUSE_API_KEY
+#   docker compose -f docker-compose.mi-cloud.yml up -d --build
+# The web backend must also run with MI_CLOUD_BROWSER_ENABLED=true so
+# target=auto/cloud tasks are routed here.
+services:
+  mi-cloud-worker:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile.mi-cloud-worker
+    restart: unless-stopped
+    mem_limit: 2g
+    cpus: 1.0
+    environment:
+      MI_CLOUD_BROWSER_ENABLED: "true"
+      MI_CLOUD_MAX_CONCURRENT: "${MI_CLOUD_MAX_CONCURRENT:-2}"
+      MI_CLOUD_SESSION_TIMEOUT: "${MI_CLOUD_SESSION_TIMEOUT:-1800}"
+      MONGO_URL: "${MONGO_URL:?defina MONGO_URL}"
+      DB_NAME: "${DB_NAME:-mastermaq}"
+      META_MUSE_API_KEY: "${META_MUSE_API_KEY:?defina META_MUSE_API_KEY}"
+      META_MUSE_MODEL: "${META_MUSE_MODEL:-muse-spark-1.3}"
+    volumes:
+      - mi-cloud-profiles:/data/mi-cloud-profiles
+      - mi-cloud-work:/data/mi-cloud-work
+
+volumes:
+  mi-cloud-profiles:
+  mi-cloud-work:

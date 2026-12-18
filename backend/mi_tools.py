@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 import mi_agent
+import mi_capabilities
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +34,7 @@ class ToolContext:
     conversation_id: str
     finance_unlocked: bool = False
     proposed: list = field(default_factory=list)
+    artifacts: list = field(default_factory=list)
 
 
 def _s(v):
@@ -234,8 +236,13 @@ async def propor_acao(ctx, a):
     return {"proposta_registrada": True, "aguarda_confirmacao": act["type"] in mi_agent.CONFIRM_TYPES}
 
 
+MASTERMAQ_TOOLS = list(TOOLS)
+TOOLS = MASTERMAQ_TOOLS + [tool for group in mi_capabilities.CAPABILITY_TOOLS.values()
+                           for tool in group]
+
 HANDLERS = {f.__name__: f for f in (buscar_os, obter_os, contar_os, buscar_roteiros, obter_roteiro, resumo_financeiro,
                                     buscar_estoque, buscar_manuais, mensagens_whatsapp, propor_acao)}
+HANDLERS.update(mi_capabilities.HANDLERS)
 
 
 async def dispatch(ctx: ToolContext, name: str, args) -> str:

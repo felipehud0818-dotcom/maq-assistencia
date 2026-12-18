@@ -26,7 +26,8 @@ O agente usa um perfil Chrome separado em `%LOCALAPPDATA%\Mastermaq\MI\ChromePro
 - Páginas de manuais técnicos são bloqueadas antes do envio de screenshots à Meta.
 - CAPTCHA, MFA e domínios não autorizados interrompem a execução.
 - Aprovações de segurança continuam sendo feitas no painel MI.
-- O agente não executa shell, scripts ou downloads solicitados pelo modelo.
+- O agente não executa shell nem scripts solicitados pelo modelo. Downloads
+  só dentro da tarefa autorizada e para a pasta controlada da MI.
 
 ## Controle
 
@@ -36,3 +37,35 @@ O agente usa um perfil Chrome separado em `%LOCALAPPDATA%\Mastermaq\MI\ChromePro
 - Para revogar o dispositivo, use a opção **Revogar** no painel MI.
 
 Windows 10/11, internet, Python 3.11+ para a instalação inicial e Chrome ou Chromium.
+
+## Conexão e retomada
+
+- O pacote baixado pela tela da MI já vem configurado com o endereço do
+  servidor (`mi-agent-config.json`). Para apontar para outro servidor,
+  defina a variável de ambiente `MI_BACKEND_URL` no Windows (ela tem
+  precedência sobre o arquivo).
+- Só uma instância do agente roda por vez; abrir de novo não duplica o agente.
+- O agente envia heartbeat a cada 15 segundos, então o painel continua
+  mostrando “Conectado” mesmo durante tarefas longas.
+- Se o computador reiniciar ou a conexão cair no meio de uma tarefa, ela é
+  retomada automaticamente com uma nova captura de tela antes de qualquer
+  ação — sem repetir a etapa anterior às cegas.
+
+## Executor híbrido (agente 2.0)
+
+- O agente declara capacidades ao backend e passa a executar tarefas no
+  modo híbrido: ele envia uma observação estruturada da página (elementos,
+  texto, tabelas e abas) e executa ações estruturadas (abrir, clicar,
+  digitar, selecionar, rolar, esperar, extrair tabela, baixar, enviar
+  arquivo, trocar de aba, screenshot). O modo visual antigo continua como
+  reserva para agentes desatualizados.
+- Downloads solicitados pela tarefa são salvos em
+  `%LOCALAPPDATA%\Mastermaq\MI\downloads` (máximo 25 MiB).
+- Uploads só são possíveis com arquivos que você colocar manualmente em
+  `%LOCALAPPDATA%\Mastermaq\MI\uploads` (máximo 10 MiB); a MI não acessa
+  outras pastas do computador.
+- A MI nunca digita senhas. Login, MFA e CAPTCHA pausam a tarefa e pedem
+  sua intervenção. Ações sensíveis (enviar, pagar, confirmar, excluir)
+  continuam exigindo aprovação no painel.
+- Diálogos do navegador não são confirmados automaticamente; eles são
+  registrados e mostrados à MI na próxima observação.

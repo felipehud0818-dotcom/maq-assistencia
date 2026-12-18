@@ -42,7 +42,14 @@ def _ctx(role="admin"):
 
 
 def _run(c):
-    return asyncio.get_event_loop().run_until_complete(c)
+    # Own loop: sibling suites using asyncio.run() close the ambient loop,
+    # and xdist may schedule them in this worker first.
+    loop = asyncio.new_event_loop()
+    try:
+        return loop.run_until_complete(c)
+    finally:
+        loop.close()
+        asyncio.set_event_loop(asyncio.new_event_loop())
 
 
 def test_unknown_tool_returns_error_json():

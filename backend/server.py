@@ -537,6 +537,49 @@ async def api_health():
     return {"status": "ok", "service": "mastermaq-api"}
 
 
+def _git_version_info():
+    """Commit/branch from deploy env or the local .git directory. No secrets."""
+    commit = (os.environ.get("GIT_COMMIT_SHA") or os.environ.get("APP_COMMIT_SHA")
+              or os.environ.get("SOURCE_COMMIT") or "").strip()
+    branch = (os.environ.get("GIT_BRANCH") or os.environ.get("APP_BRANCH") or "").strip()
+    if not commit or not branch:
+        try:
+            git_dir = Path(__file__).resolve().parent.parent / ".git"
+            head = (git_dir / "HEAD").read_text(encoding="utf-8").strip()
+            if head.startswith("ref:"):
+                ref = head[4:].strip()
+                branch = branch or ref.removeprefix("refs/heads/")
+                ref_file = git_dir / ref
+                if not commit and ref_file.is_file():
+                    commit = ref_file.read_text(encoding="utf-8").strip()
+                if not commit:
+                    packed = git_dir / "packed-refs"
+                    if packed.is_file():
+                        for line in packed.read_text(encoding="utf-8").splitlines():
+                            if line.endswith(" " + ref):
+                                commit = line.split(" ")[0].strip()
+                                break
+            elif head:
+                commit = commit or head
+        except Exception:
+            pass
+    return commit or "unknown", branch or "unknown"
+
+
+@api_router.get("/version")
+async def api_version():
+    commit, branch = _git_version_info()
+    return {
+        "service": "mastermaq-api",
+        "commit": commit,
+        "branch": branch,
+        "mi_provider": "meta",
+        "mi_model": (os.environ.get("META_MUSE_MODEL") or "muse-spark-1.3").strip(),
+        "mi_local_agent_routes": True,
+        "mi_chat_streaming": True,
+    }
+
+
 @api_router.get("/admin/env-check")
 async def env_check(secret: str = ""):
     """Production diagnostic endpoint.

@@ -163,7 +163,9 @@ def summarize(a: dict) -> str:
     if t == "create_os":
         return "Criar OS: " + "; ".join(f"{k}={v}" for k, v in (a.get("fields") or {}).items() if v)
     if t == "browser_task":
-        return (f"Executar no Chrome do computador pareado (agente local MI, sem extensão): {str(a.get('task'))[:400]}"
+        alvo = {"cloud": "navegador em nuvem", "local": "Chrome do computador pareado"}.get(
+            str(a.get("target") or "auto"), "navegador (nuvem ou PC local)")
+        return (f"Executar no {alvo}: {str(a.get('task'))[:400]}"
                 + (f" — sites: {', '.join(a.get('domains') or [])}" if a.get("domains") else ""))
     return t
 
@@ -262,17 +264,25 @@ async def execute(db, a: dict, payload: dict = None):
     from routes_module import create_route, update_route, RouteCreate, RouteUpdate
     t = a["type"]
     if t == "browser_task":
-        import mi_local_agent
+        import mi_cloud
         from server import mongo_db
         if not str(a.get("task") or "").strip():
             raise ValueError("Tarefa vazia")
-        tid = await mi_local_agent.queue_task(mongo_db, payload, str(a["task"]), a.get("domains") or [], a.get("conversation_id"))
-        device = await mongo_db["mi_local_devices"].find_one(
-            {"user_email": (payload or {}).get("email"), "active": True},
-            {"_id": 0, "id": 1}, sort=[("last_seen", -1)])
-        if not device:
-            return {"text": f"Tarefa {tid} adicionada à fila. Pareie o computador Windows na MI para executá-la.", "task_id": tid}
-        return {"text": f"Tarefa {tid} enviada para o agente local. Ela começará quando o computador estiver conectado.", "task_id": tid}
+        queued = await mi_cloud.queue_browser_task(
+            mongo_db, payload, str(a["task"]), a.get("domains") or [],
+            a.get("conversation_id"), max_steps=a.get("max_steps"),
+            target=str(a.get("target") or "auto"))
+        tid = queued["task_id"]
+        if queued["executor"] == "cloud":
+            text = (f"Tarefa {tid} enviada para o navegador em nuvem; roda em "
+                    "segundo plano mesmo com o PC desligado.")
+        elif await mi_cloud.local_online(mongo_db, (payload or {}).get("email")):
+            text = f"Tarefa {tid} enviada para o agente local. Ela começará agora."
+        else:
+            text = (f"Tarefa {tid} adicionada à fila. Ela começará quando o "
+                    "computador Windows conectar (ou ative o navegador em nuvem).")
+        return {"text": text, "task_id": tid, "run_id": queued.get("run_id"),
+                "executor": queued["executor"]}
     if t == "delete_os":
         num = str(a.get("os_number") or "")
         res = await db.service_orders.delete_one({"os_number": num})
