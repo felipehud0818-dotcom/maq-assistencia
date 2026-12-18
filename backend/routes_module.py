@@ -206,6 +206,24 @@ CITY_ALIASES = {"bh": "Belo Horizonte", "bhte": "Belo Horizonte", "belohte": "Be
                 "belohorizonte": "Belo Horizonte", "bhz": "Belo Horizonte"}
 
 
+_NO_NUMBER = {"", "sn", "s n", "sem numero", "sem número", "0", "-", "--"}
+
+def _clean_number(number, street):
+    """Número utilizável: limpa complemento colado ('636 apto 1' -> '636'),
+    trata S/N como ausente e extrai número embutido no fim do logradouro."""
+    raw = str(number or "").strip()
+    if _norm(raw) in _NO_NUMBER:
+        raw = ""
+    if raw:
+        m = re.match(r"^(\d+\s*[A-Za-z]?)(?:\b.*)?$", raw)
+        if m and not re.fullmatch(r"\d+\s*[A-Za-z]?", raw):
+            raw = m.group(1).replace(" ", "")
+    if not raw:
+        m = re.search(r"[,\s]+(\d{1,6}[A-Za-z]?)\s*$", str(street or ""))
+        if m:
+            return m.group(1), re.sub(r"[,\s]+\d{1,6}[A-Za-z]?\s*$", "", str(street)).strip()
+    return raw, str(street or "").strip()
+
 def _address_parts(o: dict) -> dict:
     """Endereço estruturado. NUNCA inventa UF: usa a cadastrada (ou a de 'Cidade/UF')."""
     city = str(o.get("city") or "")
@@ -214,9 +232,10 @@ def _address_parts(o: dict) -> dict:
         city, _, uf = city.partition("/")
         if not state:
             state = uf
+    number, street = _clean_number(o.get("number"), o.get("address"))
     return {
-        "street": str(o.get("address") or "").strip(),
-        "number": str(o.get("number") or "").strip(),
+        "street": street,
+        "number": number,
         "neighborhood": str(o.get("neighborhood") or "").strip(),
         "city": _norm_city(city),
         "state": _norm_uf(state),
@@ -721,7 +740,7 @@ class CacheCoordsRequest(BaseModel):
 
 
 MAX_GEOCODE_PER_CALL = 30   # chamadas pagas por requisição; o resto volta como "pending"
-_FAIL_TTL = {"blocked": 1800, "review": 600}
+_FAIL_TTL = {"blocked": 900, "review": 120}
 _geo_fail: dict = {}        # address_hash -> (resultado, expira_em). Só falhas conclusivas, com TTL.
 
 
@@ -834,6 +853,15 @@ def _evaluate(parts: dict, res: dict) -> dict:
     if ltype == "RANGE_INTERPOLATED" and not cep_ok:
         review.append("numero_interpolado_sem_cep")
 
+    # Correspondência forte: ROOFTOP com rua, número, cidade e UF exatos.
+    # Bairro/CEP divergentes ou partial_match, sozinhos, não seguram a
+    # validação: o Telecontrol nem sempre traz CEP e o nome do bairro no
+    # Google (sublocality) diverge do cadastro com frequência — era isso
+    # que deixava OSs corretas em "review" para sempre.
+    _soft = {"bairro_divergente", "cep_divergente", "cep_nao_retornado",
+             "sem_confirmacao_cep_ou_bairro", "correspondencia_parcial"}
+    if not block and ltype == "ROOFTOP" and review and set(review) <= _soft:
+        review = []
     status = "blocked" if block else ("review" if review else "approved")
     return {
         "status": status,
@@ -866,9 +894,12 @@ async def _geocode_os(db, o: dict, use_cache: bool = True) -> dict:
                     "place_id": cached.get("place_id"), "source": cached.get("source") or "google_geocoding",
                     "from_cache": True}
 
-    failed = _fail_get(addr_hash)
-    if failed:
-        return failed
+    # use_cache=False é o "Recalcular localização": ignora também o cache
+    # de falhas, senão o botão devolvia o mesmo resultado sem tentar de novo.
+    if use_cache:
+        failed = _fail_get(addr_hash)
+        if failed:
+            return failed
 
     key = os.environ.get('GOOGLE_MAPS_API_KEY', '')
     if not key:

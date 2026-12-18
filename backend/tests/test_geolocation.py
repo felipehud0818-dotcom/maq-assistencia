@@ -68,5 +68,46 @@ def test_evaluate_blocks_number_street_and_precision():
     assert rm._evaluate(parts, _google(ltype="APPROXIMATE"))["status"] == "blocked"
 
 
-def test_evaluate_reviews_divergent_cep():
-    assert rm._evaluate(rm._address_parts(OS), _google(cep="30000000", neigh="Centro"))["status"] == "review"
+def test_evaluate_approves_strong_match_despite_cep_neighborhood():
+    # ROOFTOP + rua/número/cidade/UF exatos: bairro/CEP divergentes não
+    # seguram mais a validação (Telecontrol nem sempre traz CEP e o nome
+    # do bairro do Google diverge do cadastro).
+    assert rm._evaluate(rm._address_parts(OS), _google(cep="30000000", neigh="Centro"))["status"] == "approved"
+
+
+def test_evaluate_still_reviews_interpolated_without_cep():
+    r = rm._evaluate(rm._address_parts({**OS, "cep": ""}),
+                     _google(ltype="RANGE_INTERPOLATED", cep="30000000", neigh="Centro"))
+    assert r["status"] == "review"
+
+
+def test_clean_number_variants():
+    assert rm._address_parts({**OS, "number": "636 apto 1"})["number"] == "636"
+    assert rm._address_parts({**OS, "number": "S/N", "address": "Rua Descalvado, 636"})["number"] == "636"
+    assert rm._address_parts({**OS, "number": "S/N"})["number"] == ""
+    assert "numero" in rm._missing_fields(rm._address_parts({**OS, "number": "S/N"}))
+
+
+def test_recalc_bypasses_failure_cache():
+    import asyncio
+    parts = rm._address_parts(OS)
+    rm._fail_set(rm._address_hash(parts), {"status": "review", "reasons": ["x"]})
+    try:
+        # use_cache=False ("Validar agora") não pode devolver a falha em cache;
+        # sem chave de API ele tenta de novo e retorna erro transitório.
+        old = rm.os.environ.pop("GOOGLE_MAPS_API_KEY", None)
+        try:
+            class FakeDB:
+                class geocode_cache:
+                    @staticmethod
+                    async def find_one(*a, **k):
+                        return None
+            res = asyncio.run(rm._geocode_os(FakeDB(), OS, use_cache=False))
+            assert res["status"] == "error" and res["reasons"] == ["api_key_ausente"]
+            res2 = asyncio.run(rm._geocode_os(FakeDB(), OS, use_cache=True))
+            assert res2["status"] == "review"
+        finally:
+            if old is not None:
+                rm.os.environ["GOOGLE_MAPS_API_KEY"] = old
+    finally:
+        rm._geo_fail.pop(rm._address_hash(parts), None)

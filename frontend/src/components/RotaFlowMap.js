@@ -40,8 +40,15 @@ const gmapsDir = (base, stops, rtb) => {
   const wps = (rtb ? list : list.slice(0, -1)).map(pt).join("|");
   return `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(dest)}&travelmode=driving${wps ? `&waypoints=${encodeURIComponent(wps)}` : ""}`;
 };
-const wazeUrl = (s) => (s.lat != null ? `https://waze.com/ul?ll=${s.lat},${s.lng}&navigate=yes` : null);
-const mapsUrl = (s) => (s.lat != null ? `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(pt(s))}&travelmode=driving` : null);
+// Sem ponto validado, Maps/Waze abrem a busca pelo endereço escrito:
+// o técnico nunca fica sem saída enquanto a validação é corrigida.
+const addrText = (s) => [s.address, s.order?.state, s.order?.cep].filter(Boolean).join(", ");
+const wazeUrl = (s) => (s.lat != null ? `https://waze.com/ul?ll=${s.lat},${s.lng}&navigate=yes`
+  : addrText(s) ? `https://waze.com/ul?q=${encodeURIComponent(addrText(s))}&navigate=yes` : null);
+const mapsUrl = (s) => {
+  const dest = s.lat != null ? pt(s) : addrText(s);
+  return dest ? `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(dest)}&travelmode=driving` : null;
+};
 
 function Header({ name, dark, setDark, onClose }) {
   return (
@@ -365,12 +372,11 @@ function Workspace({ config, routeId, routeName, orders, onPersistOrders, onView
       {s.os_number && <button onClick={() => onViewOS?.(s.os_number)} className="rf-btn-ghost h-10 rounded-xl text-xs" data-testid="stop-view-os-button"><Eye className="h-4 w-4" />Ver OS</button>}
       {s.os_number && <button onClick={() => sendEta(s, technician, etaById[s.id])} className="rf-btn-ghost h-10 rounded-xl text-xs" data-testid="stop-send-eta-button"><Clock className="h-4 w-4" />Enviar previsão</button>}
       {s.os_number && !isAdmin && <button onClick={() => share(s)} className="rf-btn-ghost h-10 rounded-xl text-xs" data-testid="stop-share-location-button"><Share2 className="h-4 w-4" />Compartilhar local</button>}
-      {s.lat != null ? (<>
-        <a href={mapsUrl(s)} target="_blank" rel="noreferrer" className="rf-btn-ghost h-10 rounded-xl text-xs" data-testid="stop-gmaps-button"><MapIcon className="h-4 w-4" />Google Maps</a>
-        <a href={wazeUrl(s)} target="_blank" rel="noreferrer" className="rf-btn-ghost h-10 rounded-xl text-xs" data-testid="stop-waze-button"><Navigation className="h-4 w-4" />Waze</a>
-      </>) : (<>
-        <p className="col-span-2 text-xs text-amber-300" data-testid="stop-geo-pending">Localização não validada ({geoReasonText(s.order?.reasons)}). Verifique e corrija o endereço na OS.</p>
-        {s.os_number && <button onClick={() => recalcGeo(s)} disabled={recalc === s.id} className="rf-btn-ghost col-span-2 h-10 rounded-xl text-xs" data-testid="stop-recalc-geo-button"><MapIcon className="h-4 w-4" />{recalc === s.id ? "Recalculando…" : "Recalcular localização"}</button>}
+      <a href={mapsUrl(s)} target="_blank" rel="noreferrer" className="rf-btn-ghost h-10 rounded-xl text-xs" data-testid="stop-gmaps-button"><MapIcon className="h-4 w-4" />Google Maps</a>
+      <a href={wazeUrl(s)} target="_blank" rel="noreferrer" className="rf-btn-ghost h-10 rounded-xl text-xs" data-testid="stop-waze-button"><Navigation className="h-4 w-4" />Waze</a>
+      {s.lat == null && (<>
+        <p className="col-span-2 text-xs text-amber-300" data-testid="stop-geo-pending">Localização não validada ({geoReasonText(s.order?.reasons)}). O Maps abre pelo endereço escrito; para validar, corrija o endereço na OS e toque em Validar agora.</p>
+        {s.os_number && <button onClick={() => recalcGeo(s)} disabled={recalc === s.id} className="rf-btn-ghost col-span-2 h-10 rounded-xl text-xs" data-testid="stop-recalc-geo-button"><MapIcon className="h-4 w-4" />{recalc === s.id ? "Validando…" : "Validar agora"}</button>}
       </>)}
     </div>
   );
@@ -436,7 +442,7 @@ export function RotaFlowMap({ open, onClose, routeId, routeName, orders, onPersi
         <DialogTitle className="sr-only">Mapa do roteiro</DialogTitle>
         {error ? <div className="h-full grid place-items-center text-sm text-slate-400 rf-surface">{error}</div>
           : !config ? <div className="h-full grid place-items-center rf-surface"><div className="rf-spinner" /></div>
-            : <Workspace key={dark ? "d" : "l"} config={config} routeId={routeId} routeName={routeName} orders={orders} onPersistOrders={onPersistOrders}
+            : <Workspace config={config} routeId={routeId} routeName={routeName} orders={orders} onPersistOrders={onPersistOrders}
               onViewOS={onViewOS} onClose={onClose} userName={userName} technician={technician} isAdmin={userRole !== "technician"} dark={dark} setDark={setDark} />}
       </DialogContent>
     </Dialog>

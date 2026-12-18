@@ -687,15 +687,24 @@ const RouteMapDialog = ({ open, onClose, orders, routeName, token, routeId, user
 
   const parseDuration = (durStr) => parseInt((durStr || '0').replace('s', ''), 10) || 0;
 
-  // Só coordenada aprovada (nunca texto: o Google/Waze não reinterpretam o endereço). Sem ponto → null.
+  // Validado: navega para a coordenada aprovada. Não validado: o botão NUNCA
+  // fica morto — abre a busca pelo endereço textual (o técnico confere no
+  // Maps) enquanto a validação é corrigida/recauculada.
+  const stopAddressText = (order) => [
+    [order.address, order.number].filter(Boolean).join(' '),
+    order.neighborhood, [order.city, order.state].filter(Boolean).join(' - '), order.cep,
+  ].filter(Boolean).join(', ');
   const buildStopNavUrl = (order) => {
     const p = approvedPoint(order);
-    return p ? `https://www.google.com/maps/dir/?api=1&destination=${p.lat},${p.lng}&travelmode=driving` : null;
+    const dest = p ? `${p.lat},${p.lng}` : stopAddressText(order);
+    return dest ? `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(dest)}&travelmode=driving` : null;
   };
 
   const buildStopWazeUrl = (order) => {
     const p = approvedPoint(order);
-    return p ? `https://waze.com/ul?ll=${p.lat},${p.lng}&navigate=yes` : null;
+    if (p) return `https://waze.com/ul?ll=${p.lat},${p.lng}&navigate=yes`;
+    const addr = stopAddressText(order);
+    return addr ? `https://waze.com/ul?q=${encodeURIComponent(addr)}&navigate=yes` : null;
   };
 
   // Returns the minimum distance (meters) from a point to a polyline path (array of {lat,lng}).
@@ -1801,15 +1810,14 @@ const RouteMapDialog = ({ open, onClose, orders, routeName, token, routeId, user
                         >
                           Ver OS
                         </button>
-                        {approvedPoint(o) ? (<>
-                          <a href={buildStopNavUrl(o)} target="_blank" rel="noopener noreferrer" className={`${BTN} bg-white border border-blue-300 text-blue-700`} data-testid={`map-gmaps-${o.os_number}`}>Maps</a>
-                          <a href={buildStopWazeUrl(o)} target="_blank" rel="noopener noreferrer" className={`${BTN} bg-sky-500 text-white`} data-testid={`map-waze-${o.os_number}`}>Waze</a>
-                        </>) : (<>
-                          <span className={`${BTN} bg-amber-100 text-amber-800 border border-amber-300`} data-testid={`map-geo-pending-${o.os_number}`}>
-                            Localização não validada ({geoReasonText(serverGeo[String(o.os_number)]?.reasons)}) — verifique o endereço na OS
+                        <a href={buildStopNavUrl(o)} target="_blank" rel="noopener noreferrer" className={`${BTN} bg-white border border-blue-300 text-blue-700`} data-testid={`map-gmaps-${o.os_number}`}>Maps</a>
+                        <a href={buildStopWazeUrl(o)} target="_blank" rel="noopener noreferrer" className={`${BTN} bg-sky-500 text-white`} data-testid={`map-waze-${o.os_number}`}>Waze</a>
+                        {!approvedPoint(o) && (<>
+                          <span className={`${BTN} bg-amber-100 text-amber-800 border border-amber-300`} data-testid={`map-geo-pending-${o.os_number}`} title="O Maps abre a busca pelo endereço escrito. Para validar: corrija rua/número/bairro/cidade/CEP na OS e toque em Recalcular, ou peça ao admin para confirmar o pino na tela de revisão de localização.">
+                            Localização não validada ({geoReasonText(serverGeo[String(o.os_number)]?.reasons)}) — Maps abre pelo endereço escrito
                           </span>
                           <button onClick={() => recalcGeo(o)} disabled={recalcOs === o.os_number} className={`${BTN} bg-white border border-amber-400 text-amber-800 hover:bg-amber-50`} data-testid={`map-recalc-geo-${o.os_number}`}>
-                            {recalcOs === o.os_number ? 'Recalculando…' : 'Recalcular localização'}
+                            {recalcOs === o.os_number ? 'Recalculando…' : 'Validar agora'}
                           </button>
                         </>)}
                         {/* Compartilhar localização — SEMPRE visível: usuário pode

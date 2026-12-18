@@ -376,12 +376,25 @@ class OSStopsIn(BaseModel):
 
 @router.post("/os-stops")
 async def os_stops(body: OSStopsIn, user: dict = Depends(get_current_user)):
+    """Paradas do roteiro em lote: 1 consulta ao banco e geocodificação dos
+    pendentes em paralelo (antes era 1 OS por vez, em série — abrir o
+    RotaFlow com várias OSs sem validar levava dezenas de segundos)."""
+    import asyncio
     from server import db as sysdb
-    out = []
-    for n in body.os_numbers:
-        o = await sysdb.service_orders.find_one({"os_number": str(n)}, OS_PROJ)
-        out.append(await _os_stop(o) if o else {"os_number": str(n), "lat": None, "lng": None, "precision": "not_found"})
-    return out
+    nums = [str(n) for n in body.os_numbers]
+    docs = await sysdb.service_orders.find(
+        {"os_number": {"$in": nums}}, OS_PROJ).to_list(len(nums) or 1)
+    by_num = {str(d.get("os_number")): d for d in docs}
+    sem = asyncio.Semaphore(5)
+
+    async def one(n):
+        o = by_num.get(n)
+        if not o:
+            return {"os_number": n, "lat": None, "lng": None, "precision": "not_found"}
+        async with sem:
+            return await _os_stop(o)
+
+    return await asyncio.gather(*[one(n) for n in nums])
 
 
 _os_search_cache = {"ts": 0.0, "docs": []}

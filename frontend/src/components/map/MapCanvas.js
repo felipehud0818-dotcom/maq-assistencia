@@ -6,6 +6,7 @@ import { loadGoogleMaps } from "@/lib/mapsLoader";
 export function MapCanvas({ config, onReady }) {
   const el = useRef(null);
   const created = useRef(false);
+  const mapRef = useRef(null);
   const [state, setState] = useState("loading");
   const [error, setError] = useState("");
 
@@ -35,6 +36,7 @@ export function MapCanvas({ config, onReady }) {
           tiltInteractionEnabled: true,
           headingInteractionEnabled: true,
         });
+        mapRef.current = map;
         g.event.addListenerOnce(map, "tilesloaded", () => setState((s) => (s === "error" ? s : "ready")));
         onReady(map);
       })
@@ -44,6 +46,14 @@ export function MapCanvas({ config, onReady }) {
       });
     return () => window.removeEventListener("gmaps:authfail", onAuth);
   }, [config, onReady]);
+
+  // Tema claro/escuro sem recriar o mapa (remontar recarregava tiles e travava).
+  useEffect(() => {
+    const map = mapRef.current;
+    if (map && window.google?.maps?.ColorScheme) {
+      try { map.setOptions({ colorScheme: config.dark ? window.google.maps.ColorScheme.DARK : window.google.maps.ColorScheme.LIGHT }); } catch (_) {}
+    }
+  }, [config.dark]);
 
   return (
     <div className="absolute inset-0" data-testid="map-canvas">

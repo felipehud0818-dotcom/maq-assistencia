@@ -15,6 +15,16 @@ const REASONS = {
   numero: "falta o n\u00famero",
   cidade: "falta a cidade",
   uf: "falta o estado (UF)",
+  faltando_logradouro: "falta a rua",
+  faltando_numero: "falta o número",
+  faltando_cidade: "falta a cidade",
+  faltando_uf: "falta o estado (UF)",
+  endereco_alterado_ou_coordenada_sem_validacao: "endereço alterado, aguardando validação",
+  numero_interpolado_sem_cep: "número aproximado sem CEP",
+  logradouro_parcial: "rua parcialmente conferida",
+  sem_confirmacao_cep_ou_bairro: "sem confirmação de CEP/bairro",
+  cep_nao_retornado: "CEP não confirmado",
+  correspondencia_parcial: "correspondência parcial",
 };
 
 export const geoReasonText = (reasons) => {
