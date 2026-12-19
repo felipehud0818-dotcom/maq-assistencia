@@ -224,20 +224,36 @@ def _clean_number(number, street):
             return m.group(1), re.sub(r"[,\s]+\d{1,6}[A-Za-z]?\s*$", "", str(street)).strip()
     return raw, str(street or "").strip()
 
+# Valores que o scraper/cadastro usam para "não sabemos" — NUNCA são cidade,
+# bairro ou UF de verdade. Tratá-los como dado real fazia a consulta sair
+# como "Rua X 636, Renascença, não capturado - MG" e a comparação de cidade
+# falhar para sempre (cidade_divergente), mesmo com o endereço certo.
+_PLACEHOLDERS = {"", "nao capturado", "nao capturada", "nao informado", "nao informada",
+                 "desconhecido", "desconhecida", "n a", "na", "sem cidade", "sem bairro",
+                 "sem uf", "null", "none", "-"}
+
+def _clean_place(value) -> str:
+    """Texto de cidade/bairro/UF, ou '' se for placeholder de captura."""
+    txt = str(value or "").strip()
+    return "" if _norm(txt) in _PLACEHOLDERS else txt
+
+
 def _address_parts(o: dict) -> dict:
     """Endereço estruturado. NUNCA inventa UF: usa a cadastrada (ou a de 'Cidade/UF')."""
-    city = str(o.get("city") or "")
-    state = o.get("state") or ""
-    if "/" in city:
-        city, _, uf = city.partition("/")
+    city = _clean_place(o.get("city"))
+    state = _clean_place(o.get("state"))
+    # "Belo Horizonte/MG", "Belo Horizonte - MG" e "Belo Horizonte, MG"
+    m = re.match(r"^(.*?)[\s]*[-/,][\s]*([A-Za-z]{2})$", city)
+    if m and m.group(2).upper() in UFS:
+        city = m.group(1).strip()
         if not state:
-            state = uf
+            state = m.group(2)
     number, street = _clean_number(o.get("number"), o.get("address"))
     return {
         "street": street,
         "number": number,
-        "neighborhood": str(o.get("neighborhood") or "").strip(),
-        "city": _norm_city(city),
+        "neighborhood": _clean_place(o.get("neighborhood")),
+        "city": _norm_city(city) if city else "",
         "state": _norm_uf(state),
         "cep": _digits(o.get("cep")),
     }
@@ -249,10 +265,11 @@ def _missing_fields(parts: dict) -> List[str]:
         missing.append("logradouro")
     if not _num(parts["number"]):
         missing.append("numero")
-    if not parts["city"]:
+    # Cidade/UF ausentes não são beco sem saída: rua+número+bairro/CEP/UF
+    # bastam para consultar o Google e aprovar com evidência (ver _evaluate).
+    # Só é incompleto de verdade sem nenhuma pista de localidade.
+    if not (parts["city"] or parts["state"] or parts["cep"] or parts["neighborhood"]):
         missing.append("cidade")
-    if not parts["state"]:
-        missing.append("uf")
     return missing
 
 
@@ -331,6 +348,10 @@ def _geo_doc(result: dict, source: str, user_id: Optional[str] = None) -> dict:
         "verified_at": _now(),
         "verified_by": user_id,
         "accuracy_meters": result.get("accuracy_meters"),  # só com medição real (GPS do aparelho)
+        # Cidade/UF que o Google confirmou quando o cadastro não tinha
+        # (ex.: city="não capturado" vindo do Telecontrol).
+        "detected_city": result.get("detected_city"),
+        "detected_state": result.get("detected_state"),
     }
     if st == "review" and result.get("lat") is not None:
         doc["candidate"] = {"lat": result["lat"], "lng": result["lng"]}
@@ -342,13 +363,21 @@ async def _persist_geolocation(db, os_number: str, result: dict, source: str, us
     if result["status"] == "error":
         return  # falha transitória: não sobrescreve nada
     ok = result["status"] == "approved"
+    fields = {
+        "lat": result["lat"] if ok else None,
+        "lng": result["lng"] if ok else None,
+        "geolocation": _geo_doc(result, source, user_id),
+    }
+    # Preenche cidade/UF que faltavam no cadastro com o que o Google
+    # confirmou (o hash já foi recalculado com esses valores em
+    # _geocode_os, então a aprovação continua vinculada ao endereço).
+    if ok and result.get("fill_city"):
+        fields["city"] = result["fill_city"]
+    if ok and result.get("fill_state"):
+        fields["state"] = result["fill_state"]
     await db.service_orders.update_one(
         {"os_number": os_number},
-        {"$set": {
-            "lat": result["lat"] if ok else None,
-            "lng": result["lng"] if ok else None,
-            "geolocation": _geo_doc(result, source, user_id),
-        }},
+        {"$set": fields},
     )
 
 
@@ -790,9 +819,12 @@ def _evaluate(parts: dict, res: dict) -> dict:
 
     if not _valid_br(loc.get("lat"), loc.get("lng")):
         block.append("coordenada_invalida")
-    if _norm(parts["city"]) not in cities:
+    # Cidade/UF cadastradas divergentes bloqueiam. Ausentes (ex.: scraper
+    # não capturou a cidade) não bloqueiam: a aprovação passa a exigir
+    # evidência equivalente mais abaixo (bairro, CEP ou UF conferindo).
+    if parts["city"] and _norm(parts["city"]) not in cities:
         block.append("cidade_divergente")
-    if got["state"] != parts["state"]:
+    if parts["state"] and got["state"] != parts["state"]:
         block.append("uf_divergente")
     if ltype not in ("ROOFTOP", "RANGE_INTERPOLATED"):
         block.append("precisao_aproximada")
@@ -862,6 +894,14 @@ def _evaluate(parts: dict, res: dict) -> dict:
              "sem_confirmacao_cep_ou_bairro", "correspondencia_parcial"}
     if not block and ltype == "ROOFTOP" and review and set(review) <= _soft:
         review = []
+
+    # Sem cidade cadastrada, rua+número exatos não bastam (rua homônima em
+    # outra cidade): exige ROOFTOP e pelo menos uma evidência de localidade
+    # conferindo com o resultado — bairro, CEP ou UF cadastrada.
+    if not parts["city"] and not block:
+        evidence = neigh_ok or cep_ok or (bool(parts["state"]) and got["state"] == parts["state"])
+        if ltype != "ROOFTOP" or not evidence:
+            review.append("cidade_nao_capturada_sem_evidencia")
     status = "blocked" if block else ("review" if review else "approved")
     return {
         "status": status,
@@ -871,6 +911,8 @@ def _evaluate(parts: dict, res: dict) -> dict:
         "place_id": res.get("place_id"),
         "reasons": block + review,
         "got": got,
+        "detected_city": got["city"] or None,
+        "detected_state": got["state"] or None,
     }
 
 
@@ -907,17 +949,19 @@ async def _geocode_os(db, o: dict, use_cache: bool = True) -> dict:
 
     cep = parts["cep"]
     cep_fmt = f"{cep[:5]}-{cep[5:]}" if len(cep) == 8 else cep
+    city_uf = " - ".join(x for x in [parts["city"], parts["state"]] if x)
     query = ", ".join(p for p in [
         f"{parts['street']} {parts['number']}".strip(),
         parts["neighborhood"],
-        f"{parts['city']} - {parts['state']}",
+        city_uf,
         cep_fmt,
         "Brasil",
     ] if p)
     try:
         r = await _http().get(
             "https://maps.googleapis.com/maps/api/geocode/json",
-            params={"address": query, "components": f"country:BR|administrative_area:{parts['state']}",
+            params={"address": query,
+                    "components": "country:BR" + (f"|administrative_area:{parts['state']}" if parts["state"] else ""),
                     "region": "br", "language": "pt-BR", "key": key},
             timeout=10.0,
         )
@@ -949,6 +993,19 @@ async def _geocode_os(db, o: dict, use_cache: bool = True) -> dict:
                 break
 
     result = {**base, **best, "address_hash": addr_hash, "source": "google_geocoding"}
+    if result["status"] == "approved" and (not parts["city"] or not parts["state"]):
+        # Cidade/UF inferidas e confirmadas pelo Google: preenche o que
+        # faltava e recalcula o hash já com os valores preenchidos, para a
+        # aprovação não se invalidar ao gravar a cidade na OS.
+        filled = {**parts,
+                  "city": parts["city"] or (result.get("detected_city") or ""),
+                  "state": parts["state"] or (result.get("detected_state") or "")}
+        if not parts["city"] and filled["city"]:
+            result["fill_city"] = filled["city"]
+        if not parts["state"] and filled["state"]:
+            result["fill_state"] = filled["state"]
+        result["address_hash"] = _address_hash(filled)
+        parts = filled
     await _audit(db, o, parts, result, "google_geocoding")
     if result["status"] == "approved":
         await _store_geocode_cache(db, parts, result, "google_geocoding")
@@ -1084,9 +1141,6 @@ async def cache_coords(req: CacheCoordsRequest, payload: dict = Depends(verify_t
             # Confirmação manual só pode ser feita por administrador.
             if (payload or {}).get("role") not in {"admin", "master_admin"}:
                 raise HTTPException(status_code=403, detail="Somente administradores podem confirmar localização manualmente.")
-            if not parts["city"] or not parts["state"]:
-                rejected.append({"os_number": item.os_number, "reason": "faltando_cidade_ou_uf"})
-                continue
             if not parts["street"] or not parts["number"]:
                 rejected.append({"os_number": item.os_number, "reason": "faltando_logradouro_ou_numero"})
                 continue
@@ -1113,13 +1167,21 @@ async def cache_coords(req: CacheCoordsRequest, payload: dict = Depends(verify_t
                                        if {"administrative_area_level_2", "locality"} & set(c.get("types", []))), ""))
             reverse_state = next((c.get("short_name", "").upper() for c in reverse_comps
                                   if "administrative_area_level_1" in c.get("types", [])), "")
-            if reverse_city != _norm(parts["city"]) or reverse_state != parts["state"]:
+            if (parts["city"] and reverse_city != _norm(parts["city"])) or (parts["state"] and reverse_state != parts["state"]):
                 rejected.append({"os_number": item.os_number, "reason": "ponto_fora_da_cidade_ou_uf_informada",
                                  "returned_city": reverse_city, "returned_state": reverse_state})
                 continue
+            rev_city = next((c.get("long_name", "") for c in reverse_comps
+                             if {"administrative_area_level_2", "locality"} & set(c.get("types", []))), "")
+            filled = {**parts, "city": parts["city"] or rev_city,
+                      "state": parts["state"] or reverse_state}
             res = {"status": "approved", "lat": item.lat, "lng": item.lng, "precision": "MANUAL",
                    "formatted_address": reverse.get("formatted_address"), "place_id": reverse.get("place_id"),
-                   "address_hash": addr_hash, "reasons": [], "source": "manual_confirmed"}
+                   "address_hash": _address_hash(filled), "reasons": [], "source": "manual_confirmed",
+                   "detected_city": rev_city or None, "detected_state": reverse_state or None,
+                   "fill_city": rev_city if not parts["city"] else None,
+                   "fill_state": reverse_state if not parts["state"] else None}
+            parts = filled
             await _persist_geolocation(db, item.os_number, res, "manual_confirmed", user_id)
             await _store_geocode_cache(db, parts, res, "manual_confirmed")
             await _audit(db, o, parts, res, "manual_confirmed")

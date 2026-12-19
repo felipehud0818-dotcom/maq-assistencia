@@ -61,6 +61,28 @@ def extract_brand_from_description(description: str) -> str:
     return ""
 
 
+# "não capturado" era gravado como se fosse a cidade e envenenava a
+# geocodificação (consulta e comparação de cidade falhavam para sempre).
+# Ausência de captura é string vazia; quem decide é a validação de endereço.
+_PLACEHOLDERS = {"", "não capturado", "não capturada", "nao capturado", "nao capturada",
+                 "não informado", "desconhecido", "n/a", "-", "--"}
+
+def clean_capture(value) -> str:
+    txt = str(value or "").strip()
+    return "" if txt.lower() in _PLACEHOLDERS else txt
+
+_UFS = {"AC","AL","AP","AM","BA","CE","DF","ES","GO","MA","MT","MS","MG","PA","PB",
+        "PR","PE","PI","RJ","RN","RS","RO","RR","SC","SP","SE","TO"}
+
+def parse_city_state(value):
+    """'Belo Horizonte - MG' / 'Belo Horizonte/MG' / 'Belo Horizonte, MG' -> (cidade, UF)."""
+    txt = clean_capture(value)
+    m = re.match(r"^(.*?)[\s]*[-/,][\s]*([A-Za-z]{2})$", txt)
+    if m and m.group(2).upper() in _UFS:
+        return m.group(1).strip(), m.group(2).upper()
+    return txt, ""
+
+
 class TelecontrolScraper:
     def __init__(self, login='', password='', source_label='telecontrol'):
         self.browser: Optional[Browser] = None
@@ -894,8 +916,8 @@ class TelecontrolScraper:
                                     || col('produto', 23);
                         // Referência do Produto = modelo (só Hisense)
                         const model = col('referencia do produto', 22) || col('referencia', 22);
-                        const city = col('cidade', 20) || 'não capturado';
-                        const state = col('estado', 21);
+                        const city = col('cidade', 20) || col('municipio', 20) || '';
+                        const state = col('estado', 21) || col('uf', 21);
                         const phone = col('telefone', 16);
                         // "Defeito Reclamado Cliente" (só existe no Hisense)
                         const defect = col('defeito reclamado cliente', 10)
@@ -1034,8 +1056,18 @@ class TelecontrolScraper:
             if neighborhood:
                 order_data["neighborhood"] = neighborhood
             
-            city = await get_field_value("Cidade")
-            order_data["city"] = city if city else "não capturado"
+            # Rótulo da cidade varia entre layouts (Cidade/Município/
+            # Localidade) e o valor pode vir "Belo Horizonte - MG".
+            city = ""
+            for label in ("Cidade", "Município", "Municipio", "Localidade"):
+                city = await get_field_value(label)
+                if clean_capture(city):
+                    break
+            city, city_uf = parse_city_state(city)
+            if city:
+                order_data["city"] = city
+            if city_uf and not order_data.get("state"):
+                order_data["state"] = city_uf
 
             # Serial number & opening date from detail page.
             #
@@ -1411,6 +1443,8 @@ class TelecontrolScraper:
                                               "reported_defect", "serial_number",
                                               "registration_date", "city", "state"):
                                         v = details.get(k)
+                                        if k in ("city", "state"):
+                                            v = clean_capture(v)
                                         if k == "registration_date":
                                             v = normalize_date(v) or v
                                         if v and v != existing.get(k, ""):
@@ -1421,9 +1455,21 @@ class TelecontrolScraper:
                         if old_phone and not order_summary.get("phone1") and not any(c.isdigit() for c in old_phone):
                             update_fields["phone1"] = ""
 
+                        # Cidade/UF: a lista é mapeada por header (confiável o
+                        # bastante para PREENCHER ausência). Sem isso, OS antiga
+                        # com city="não capturado" nunca era corrigida por sync
+                        # nenhum e a geolocalização ficava bloqueada para sempre.
+                        # Dado bom existente nunca é sobrescrito pela lista.
+                        for field in ("city", "state"):
+                            if not clean_capture(existing.get(field)):
+                                val = clean_capture(order_summary.get(field))
+                                if field == "city":
+                                    val, uf = parse_city_state(val)
+                                    if uf and not clean_capture(existing.get("state")):
+                                        update_fields["state"] = uf
+                                if val:
+                                    update_fields[field] = val
                         # Update other fields if they have values and differ
-                        # NOTE: city and state NOT updated from list page (column indices unreliable)
-                        # They are only set from the detail page (fetch_order_details) for new orders
                         for field in ["customer_name", "product", "brand", "model", "phone1", 
                                       "service_type", "reported_defect", "serial_number", 
                                       "registration_date"]:
@@ -1488,8 +1534,8 @@ class TelecontrolScraper:
                             "address": details.get("address", ""),
                             "number": details.get("number", ""),
                             "neighborhood": details.get("neighborhood", ""),
-                            "city": details.get("city") or order_summary.get("city") or "não capturado",
-                            "state": details.get("state", ""),
+                            "city": clean_capture(details.get("city")) or clean_capture(order_summary.get("city")),
+                            "state": clean_capture(details.get("state")) or clean_capture(order_summary.get("state")),
                             "complement": details.get("complement"),
                             "phone1": details.get("phone1") or order_summary.get("phone1", ""),
                             "phone2": None,

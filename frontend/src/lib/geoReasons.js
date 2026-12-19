@@ -25,6 +25,8 @@ const REASONS = {
   sem_confirmacao_cep_ou_bairro: "sem confirmação de CEP/bairro",
   cep_nao_retornado: "CEP não confirmado",
   correspondencia_parcial: "correspondência parcial",
+  cidade_nao_capturada_sem_evidencia: "cidade não capturada no Telecontrol — confirme a cidade na OS",
+  api_key_ausente: "geocodificação não configurada neste ambiente",
 };
 
 export const geoReasonText = (reasons) => {

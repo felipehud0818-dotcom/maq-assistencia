@@ -111,3 +111,88 @@ def test_recalc_bypasses_failure_cache():
                 rm.os.environ["GOOGLE_MAPS_API_KEY"] = old
     finally:
         rm._geo_fail.pop(rm._address_hash(parts), None)
+
+
+def test_placeholder_city_treated_as_absent():
+    # Regressão: scraper gravava city="não capturado" e isso entrava na
+    # consulta e na comparação como se fosse a cidade.
+    for bad in ("não capturado", "Não Capturada", "n/a", "desconhecido", ""):
+        parts = rm._address_parts({**OS, "city": bad})
+        assert parts["city"] == "", bad
+        assert "cidade" not in rm._missing_fields(parts)  # bairro/UF/CEP dão evidência
+    assert rm._address_parts({**OS, "city": "Belo Horizonte - MG", "state": ""})["state"] == "MG"
+    assert "não capturado" not in rm._os_address({**OS, "city": "não capturado"})
+
+
+def test_evaluate_approves_inferred_city_with_evidence():
+    # Exemplo do Felipe: Rua Descalvado 636, Renascença, sem cidade capturada.
+    parts = rm._address_parts({**OS, "city": "não capturado"})
+    r = rm._evaluate(parts, _google())
+    assert r["status"] == "approved", r
+    assert r["detected_city"] == "Belo Horizonte" and r["detected_state"] == "MG"
+
+
+def test_evaluate_no_city_no_evidence_goes_to_review():
+    # Rua homônima sem bairro/CEP/UF conferindo: não aprova no escuro.
+    parts = rm._address_parts({**OS, "city": "não capturado", "state": "", "cep": "",
+                               "neighborhood": "Renascença"})
+    r = rm._evaluate(parts, _google(neigh="Centro", cep="30000000"))
+    assert r["status"] == "review"
+    assert "cidade_nao_capturada_sem_evidencia" in r["reasons"]
+    # Interpolado sem cidade também não aprova só com bairro.
+    parts2 = rm._address_parts({**OS, "city": "", "cep": ""})
+    r2 = rm._evaluate(parts2, _google(ltype="RANGE_INTERPOLATED", cep="30000000"))
+    assert r2["status"] == "review"
+
+
+def test_geocode_query_omits_placeholder_and_fills_city():
+    import asyncio, json
+    captured = {}
+
+    class FakeResp:
+        def json(self):
+            return {"status": "OK", "results": [_google()]}
+
+    class FakeHTTP:
+        async def get(self, url, params=None, timeout=None):
+            captured.update(params or {})
+            return FakeResp()
+
+    class FakeColl:
+        async def find_one(self, *a, **k):
+            return None
+        async def insert_one(self, doc):
+            captured.setdefault("inserts", []).append(doc)
+        async def update_one(self, *a, **k):
+            return None
+
+    class FakeDB:
+        geocode_cache = FakeColl()
+        geocode_audit = FakeColl()
+
+    old_http, old_key = rm._http, rm.os.environ.get("GOOGLE_MAPS_API_KEY")
+    rm._http = lambda: FakeHTTP()
+    rm.os.environ["GOOGLE_MAPS_API_KEY"] = "test-key"
+    try:
+        res = asyncio.run(rm._geocode_os(FakeDB(), {**OS, "city": "não capturado"}, use_cache=False))
+    finally:
+        rm._http = old_http
+        if old_key is None:
+            rm.os.environ.pop("GOOGLE_MAPS_API_KEY", None)
+        else:
+            rm.os.environ["GOOGLE_MAPS_API_KEY"] = old_key
+    assert "não capturado" not in captured["address"]
+    assert res["status"] == "approved", res
+    assert res["fill_city"] == "Belo Horizonte"
+    # Hash já com a cidade preenchida: gravar a cidade não invalida a aprovação.
+    filled = {**OS, "city": res["fill_city"]}
+    assert res["address_hash"] == rm._address_hash(rm._address_parts(filled))
+
+
+def test_scraper_city_capture_helpers():
+    import telecontrol_scraper as ts
+    assert ts.clean_capture("não capturado") == ""
+    assert ts.clean_capture(" Belo Horizonte ") == "Belo Horizonte"
+    assert ts.parse_city_state("Belo Horizonte - MG") == ("Belo Horizonte", "MG")
+    assert ts.parse_city_state("Contagem/MG") == ("Contagem", "MG")
+    assert ts.parse_city_state("não capturado") == ("", "")
