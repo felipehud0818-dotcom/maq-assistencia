@@ -5,6 +5,7 @@ configured API base URL. Credentials are read exclusively from META_MUSE_API_KEY
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import logging
@@ -221,19 +222,13 @@ async def create_chat_response(
         raise MuseAPIError(f"Falha na Meta Model API: {type(exc).__name__}") from exc
 
 
-async def continue_chat_response(
-    response_id: str,
-    tool_outputs: List[Dict[str, Any]],
-    *,
-    instructions: str,
-    tools: Optional[List[Dict[str, Any]]] = None,
-    max_output_tokens: int = 6000,
-    model: Optional[str] = None,
-    reasoning_effort: Optional[str] = "low",
-) -> Dict[str, Any]:
-    """Continue a response after backend tool execution."""
-    if not response_id:
-        raise ValueError("response_id é obrigatório para continuar a resposta.")
+def function_call_output_inputs(tool_outputs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Build Responses API function_call_output inputs from tool results.
+
+    Shared by the non-streaming continuation and by streaming callers, which
+    pass these inputs to stream_chat_response together with
+    previous_response_id.
+    """
     if not tool_outputs:
         raise ValueError("É necessário fornecer ao menos um resultado de ferramenta.")
     inputs = []
@@ -248,6 +243,23 @@ async def continue_chat_response(
             "call_id": output["call_id"],
             "output": value,
         })
+    return inputs
+
+
+async def continue_chat_response(
+    response_id: str,
+    tool_outputs: List[Dict[str, Any]],
+    *,
+    instructions: str,
+    tools: Optional[List[Dict[str, Any]]] = None,
+    max_output_tokens: int = 6000,
+    model: Optional[str] = None,
+    reasoning_effort: Optional[str] = "low",
+) -> Dict[str, Any]:
+    """Continue a response after backend tool execution."""
+    if not response_id:
+        raise ValueError("response_id é obrigatório para continuar a resposta.")
+    inputs = function_call_output_inputs(tool_outputs)
     return await create_chat_response(
         inputs, instructions, tools=tools, max_output_tokens=max_output_tokens,
         model=model, previous_response_id=response_id, reasoning_effort=reasoning_effort,
@@ -339,15 +351,37 @@ async def stream_chat_response(
     messages: List[Dict[str, Any]],
     instructions: str,
     *,
+    tools: Optional[List[Dict[str, Any]]] = None,
+    tool_choice: str = "auto",
+    previous_response_id: Optional[str] = None,
     max_output_tokens: int = 1200,
     model: Optional[str] = None,
     reasoning_effort: Optional[str] = "minimal",
 ) -> AsyncIterator[Dict[str, Any]]:
-    """Stream a fast-path conversational response.
+    """Stream a conversational response, with or without tools.
 
-    Yields {"type": "delta", "text": ...} events and a final
-    {"type": "completed", "response": parse_response(...)} event.
-    Commentary-phase text is never yielded as answer text.
+    ``messages`` is the Responses API input: regular chat messages, or
+    function_call_output items (see function_call_output_inputs) when
+    continuing after tool execution with ``previous_response_id``.
+
+    Yields typed events:
+    - {"type": "commentary", "text": ...}: commentary-phase text. This is
+      progress narration for a collapsible status area, never answer text.
+    - {"type": "status", "stage": ..., "text": ...}: other progress signals
+      (for example reasoning summaries), also never answer text.
+    - {"type": "delta", "text": ...}: final-answer text only. The phase is
+      tracked per item_id from response.output_item.added, so commentary
+      deltas cannot leak into the answer. Deltas whose item phase is unknown
+      (older payloads without output_item events) are treated as final text,
+      preserving the original fast-path behaviour.
+    - {"type": "tool_call", "call": {...}, "name": ..., "call_id": ...,
+      "arguments": {...}}: a completed function/computer call request.
+    - {"type": "completed", "response": parse_response(...),
+      "response_id": ..., "usage": {...}}: terminal event.
+
+    Cancelling the consumer (task cancellation or aclose()) closes the
+    underlying stream and propagates CancelledError instead of converting
+    it into an API error.
     """
     if not messages:
         raise ValueError("A entrada da conversa não pode estar vazia.")
@@ -361,24 +395,127 @@ async def stream_chat_response(
     effort = validate_reasoning_effort(reasoning_effort)
     if effort:
         request["reasoning"] = {"effort": effort}
+    if tools:
+        request["tools"] = responses_tools(tools)
+        request["tool_choice"] = tool_choice
+        request["parallel_tool_calls"] = True
+    if previous_response_id:
+        request["previous_response_id"] = previous_response_id
     client = _client()
     final_response = None
+    phases: Dict[str, Optional[str]] = {}
+    last_message_phase: Optional[str] = None
+    emitted_calls = set()
+    stream = None
     try:
         stream = await client.responses.create(**request)
         async for event in stream:
             data = _dump(event) if not isinstance(event, dict) else event
             event_type = data.get("type") or ""
-            if event_type == "response.output_text.delta" and data.get("delta"):
-                yield {"type": "delta", "text": str(data["delta"])}
+            if event_type in ("response.output_item.added", "response.output_item.done"):
+                item = data.get("item") or {}
+                if item.get("id"):
+                    phases[str(item["id"])] = item.get("phase")
+                if item.get("type") == "message":
+                    last_message_phase = item.get("phase")
+                if event_type == "response.output_item.done" and item.get("type") in (
+                        "function_call", "computer_call"):
+                    call = _stream_tool_call(item)
+                    key = call.get("call_id") or call.get("id")
+                    if key and key not in emitted_calls:
+                        emitted_calls.add(key)
+                        yield {"type": "tool_call", "call": call,
+                               "name": call.get("name"), "call_id": call.get("call_id"),
+                               "arguments": call.get("arguments") or {}}
+            elif event_type in ("response.output_text.delta", "response.refusal.delta") \
+                    and data.get("delta"):
+                phase = phases.get(str(data.get("item_id") or ""))
+                if phase is None and not data.get("item_id"):
+                    phase = last_message_phase
+                text = str(data["delta"])
+                if phase == "commentary":
+                    yield {"type": "commentary", "text": text, "phase": phase,
+                           "item_id": data.get("item_id")}
+                else:
+                    yield {"type": "delta", "text": text, "phase": phase,
+                           "item_id": data.get("item_id")}
+            elif event_type in ("response.reasoning_summary_text.delta",
+                                "response.reasoning_text.delta") and data.get("delta"):
+                yield {"type": "status", "stage": "reasoning",
+                       "text": str(data["delta"]), "item_id": data.get("item_id")}
+            elif event_type == "error":
+                error = data.get("error")
+                detail = (error.get("message") if isinstance(error, dict) else error) \
+                    or data.get("message") or "erro"
+                raise MuseAPIError(f"Falha na Meta Model API: {str(detail)[:200]}")
             elif event_type in ("response.completed", "response.incomplete", "response.failed"):
                 final_response = data.get("response") or data
-    except (MuseConfigurationError, ValueError):
+    except (MuseConfigurationError, ValueError, MuseAPIError):
+        raise
+    except asyncio.CancelledError:
         raise
     except Exception as exc:
         logger.exception("[MI Muse] Falha no streaming")
         raise MuseAPIError(f"Falha na Meta Model API: {type(exc).__name__}") from exc
-    yield {"type": "completed", "response": parse_response(final_response or {})}
+    finally:
+        # Release the HTTP stream on completion, error, cancellation and
+        # aclose() alike; never let cleanup mask the original outcome.
+        close = getattr(stream, "close", None) or getattr(stream, "aclose", None)
+        if close is not None:
+            try:
+                result = close()
+                if asyncio.iscoroutine(result):
+                    await asyncio.shield(result)
+            except Exception:
+                pass
+    parsed = parse_response(final_response or {})
+    # Surface any call that only appears in the terminal payload (no
+    # output_item.done was streamed for it).
+    for call in parsed.get("function_calls") or []:
+        key = call.get("call_id") or call.get("id")
+        if key and key not in emitted_calls:
+            emitted_calls.add(key)
+            yield {"type": "tool_call", "call": call, "name": call.get("name"),
+                   "call_id": call.get("call_id"),
+                   "arguments": call.get("arguments") or {}}
+    yield {"type": "completed", "response": parsed,
+           "response_id": parsed.get("response_id"),
+           "usage": parsed.get("usage") or {}}
 
+
+def _stream_tool_call(item: Dict[str, Any]) -> Dict[str, Any]:
+    if item.get("type") == "computer_call":
+        return {"id": item.get("id"), "call_id": item.get("call_id"),
+                "name": "computer", "arguments": {},
+                "actions": item.get("actions") or [],
+                "pending_safety_checks": item.get("pending_safety_checks") or [],
+                "status": item.get("status")}
+    return {"id": item.get("id"), "call_id": item.get("call_id"),
+            "name": item.get("name"),
+            "arguments": _function_arguments(item.get("arguments")),
+            "status": item.get("status")}
+
+
+async def stream_continue_chat_response(
+    response_id: str,
+    tool_outputs: List[Dict[str, Any]],
+    *,
+    instructions: str,
+    tools: Optional[List[Dict[str, Any]]] = None,
+    max_output_tokens: int = 6000,
+    model: Optional[str] = None,
+    reasoning_effort: Optional[str] = "low",
+) -> AsyncIterator[Dict[str, Any]]:
+    """Streaming counterpart of continue_chat_response (same event types)."""
+    if not response_id:
+        raise ValueError("response_id é obrigatório para continuar a resposta.")
+    inputs = function_call_output_inputs(tool_outputs)
+    async for event in stream_chat_response(
+        inputs, instructions, tools=tools, previous_response_id=response_id,
+        max_output_tokens=max_output_tokens, model=model,
+        reasoning_effort=reasoning_effort,
+    ):
+        yield event
 
 WEB_SEARCH_TOOL = {"type": "web_search"}
 

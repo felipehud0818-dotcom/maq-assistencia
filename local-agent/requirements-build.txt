@@ -1,0 +1,4 @@
+# Somente para gerar o instalador no Windows (build_installer.ps1).
+# Não entra no pacote .zip nem é necessário para rodar o agente.
+-r requirements.txt
+pyinstaller>=6.0,<7

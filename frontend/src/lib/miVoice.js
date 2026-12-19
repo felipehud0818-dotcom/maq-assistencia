@@ -1,0 +1,371 @@
+// Lógica pura da conversa por voz da MI (sem React, sem DOM além de leitura
+// de capacidades). A tela (MiPage) executa os "efeitos" retornados pelo
+// reducer: start-recognition, stop-recognition, cancel-speech, speak, send.
+//
+// Privacidade: a MI nunca grava nem envia áudio. O reconhecimento é o do
+// navegador (Web Speech API); a tela só recebe a transcrição em texto e é
+// esse texto que segue pelo fluxo normal de envio. O microfone só é aberto
+// depois que o usuário ativa o modo voz (permissão sob demanda).
+
+export const VOICE_STATUS = {
+  IDLE: 'idle',
+  LISTENING: 'listening',
+  THINKING: 'thinking',
+  SPEAKING: 'speaking',
+  ERROR: 'error',
+};
+
+export const VOICE_EFFECT = {
+  START_RECOGNITION: 'start-recognition',
+  STOP_RECOGNITION: 'stop-recognition',
+  CANCEL_SPEECH: 'cancel-speech',
+  SPEAK: 'speak',
+  SEND: 'send',
+};
+
+export const VOICE_STATUS_LABEL = {
+  idle: 'Voz desligada',
+  listening: 'Ouvindo… pode falar',
+  thinking: 'Pensando…',
+  speaking: 'Falando… toque no microfone para interromper',
+  error: 'Voz indisponível',
+};
+
+export function createVoiceState({ continuous = false } = {}) {
+  return {
+    status: VOICE_STATUS.IDLE,
+    continuous: Boolean(continuous),
+    interimTranscript: '',
+    error: null,
+  };
+}
+
+const fx = (...effects) => effects.filter(Boolean);
+const startFx = () => ({ type: VOICE_EFFECT.START_RECOGNITION });
+const stopFx = () => ({ type: VOICE_EFFECT.STOP_RECOGNITION });
+const cancelFx = () => ({ type: VOICE_EFFECT.CANCEL_SPEECH });
+
+// Reducer puro: (state, action) -> { state, effects }.
+// Ações: ACTIVATE, DEACTIVATE, TOGGLE, SET_CONTINUOUS, INTERIM, FINAL,
+// RECOGNITION_ENDED, RECOGNITION_ERROR, RESPONSE, SEND_FAILED,
+// SPEECH_ENDED, BARGE_IN.
+export function voiceReducer(state, action) {
+  const s = state || createVoiceState();
+  const type = action?.type;
+  switch (type) {
+    case 'SET_CONTINUOUS': {
+      const continuous = Boolean(action.value);
+      // Ligar durante a fala arma o "ouvido" de interrupção; desligar
+      // durante a fala o desarma. Nos demais estados só muda a preferência
+      // (não abre o microfone: permissão só ao ativar o modo voz).
+      const effects = s.status === VOICE_STATUS.SPEAKING
+        ? fx(continuous ? startFx() : stopFx())
+        : [];
+      return { state: { ...s, continuous }, effects };
+    }
+
+    case 'ACTIVATE': {
+      if (s.status === VOICE_STATUS.LISTENING) return { state: s, effects: [] };
+      const continuous = action.continuous === undefined ? s.continuous : Boolean(action.continuous);
+      return {
+        state: { ...s, status: VOICE_STATUS.LISTENING, continuous, interimTranscript: '', error: null },
+        effects: fx(s.status === VOICE_STATUS.SPEAKING ? cancelFx() : null, startFx()),
+      };
+    }
+
+    case 'DEACTIVATE':
+      if (s.status === VOICE_STATUS.IDLE) return { state: { ...s, interimTranscript: '' }, effects: [] };
+      return {
+        state: { ...s, status: VOICE_STATUS.IDLE, interimTranscript: '', error: null },
+        effects: fx(stopFx(), cancelFx()),
+      };
+
+    case 'TOGGLE': {
+      // Clicar de novo: ouvindo -> desliga; falando -> interrompe e volta a
+      // ouvir (barge-in manual); pensando -> desarma (a resposta não será
+      // falada nem o microfone reabrirá); desligado/erro -> liga.
+      if (s.status === VOICE_STATUS.LISTENING) {
+        return { state: { ...s, status: VOICE_STATUS.IDLE, interimTranscript: '' }, effects: fx(stopFx()) };
+      }
+      if (s.status === VOICE_STATUS.SPEAKING) {
+        return {
+          state: { ...s, status: VOICE_STATUS.LISTENING, interimTranscript: '', error: null },
+          effects: fx(cancelFx(), startFx()),
+        };
+      }
+      if (s.status === VOICE_STATUS.THINKING) {
+        return { state: { ...s, status: VOICE_STATUS.IDLE, interimTranscript: '' }, effects: [] };
+      }
+      return voiceReducer(s, { type: 'ACTIVATE' });
+    }
+
+    case 'INTERIM': {
+      if (s.status !== VOICE_STATUS.LISTENING) return { state: s, effects: [] };
+      return { state: { ...s, interimTranscript: String(action.text || '') }, effects: [] };
+    }
+
+    case 'FINAL': {
+      const text = String(action.text || '').trim();
+      // Transcrição final também vale durante a fala (barge-in por voz já
+      // filtrado contra eco pela tela): vira o próximo comando.
+      if (s.status !== VOICE_STATUS.LISTENING && s.status !== VOICE_STATUS.SPEAKING) {
+        return { state: s, effects: [] };
+      }
+      if (!text) {
+        if (s.continuous) {
+          return { state: { ...s, status: VOICE_STATUS.LISTENING, interimTranscript: '' }, effects: fx(startFx()) };
+        }
+        return { state: { ...s, status: VOICE_STATUS.IDLE, interimTranscript: '' }, effects: fx(stopFx(), cancelFx()) };
+      }
+      return {
+        state: { ...s, status: VOICE_STATUS.THINKING, interimTranscript: '', error: null },
+        effects: fx(
+          s.status === VOICE_STATUS.SPEAKING ? cancelFx() : null,
+          stopFx(),
+          { type: VOICE_EFFECT.SEND, text },
+        ),
+      };
+    }
+
+    case 'BARGE_IN': {
+      // Usuário começou a falar por cima da resposta: corta a fala e segue
+      // ouvindo na MESMA sessão de reconhecimento (não reinicia, para não
+      // perder o começo da frase).
+      if (s.status !== VOICE_STATUS.SPEAKING) return { state: s, effects: [] };
+      return {
+        state: { ...s, status: VOICE_STATUS.LISTENING, interimTranscript: '', error: null },
+        effects: fx(cancelFx()),
+      };
+    }
+
+    case 'RECOGNITION_ENDED': {
+      // Sessão terminou (silêncio/timeout do navegador). Em conversa
+      // contínua reabre; falando, reabre só o "ouvido" de interrupção.
+      if (s.status === VOICE_STATUS.LISTENING) {
+        if (s.continuous) return { state: { ...s, interimTranscript: '' }, effects: fx(startFx()) };
+        return { state: { ...s, status: VOICE_STATUS.IDLE, interimTranscript: '' }, effects: [] };
+      }
+      if (s.status === VOICE_STATUS.SPEAKING && s.continuous) {
+        return { state: s, effects: fx(startFx()) };
+      }
+      return { state: s, effects: [] };
+    }
+
+    case 'RECOGNITION_ERROR': {
+      const kind = classifyRecognitionError(action.error);
+      if (kind === 'aborted') return { state: s, effects: [] }; // fomos nós que paramos
+      if (kind === 'not-allowed' || kind === 'service-not-allowed' || kind === 'audio-capture') {
+        return {
+          state: { ...s, status: VOICE_STATUS.ERROR, interimTranscript: '', error: kind },
+          effects: fx(stopFx(), cancelFx()),
+        };
+      }
+      // no-speech / network / desconhecido: transitório.
+      if ((s.status === VOICE_STATUS.LISTENING || s.status === VOICE_STATUS.SPEAKING) && s.continuous) {
+        return { state: { ...s, interimTranscript: '', error: kind }, effects: fx(startFx()) };
+      }
+      if (s.status === VOICE_STATUS.LISTENING) {
+        return { state: { ...s, status: VOICE_STATUS.IDLE, interimTranscript: '', error: kind }, effects: [] };
+      }
+      return { state: { ...s, error: kind }, effects: [] };
+    }
+
+    case 'RESPONSE': {
+      // Só fala se o modo voz continua armado (pensando). Se o usuário
+      // desarmou durante a espera, a resposta fica só na tela.
+      if (s.status !== VOICE_STATUS.THINKING) return { state: s, effects: [] };
+      const text = String(action.text || '').trim();
+      if (!text) {
+        if (s.continuous) {
+          return { state: { ...s, status: VOICE_STATUS.LISTENING }, effects: fx(startFx()) };
+        }
+        return { state: { ...s, status: VOICE_STATUS.IDLE }, effects: [] };
+      }
+      return {
+        state: { ...s, status: VOICE_STATUS.SPEAKING, interimTranscript: '' },
+        // Em conversa contínua o reconhecimento reabre durante a fala para
+        // permitir interrupção falando por cima (com filtro de eco na tela).
+        effects: fx({ type: VOICE_EFFECT.SPEAK, text }, s.continuous ? startFx() : null),
+      };
+    }
+
+    case 'SEND_FAILED': {
+      if (s.status !== VOICE_STATUS.THINKING) return { state: s, effects: [] };
+      if (s.continuous) {
+        return { state: { ...s, status: VOICE_STATUS.LISTENING, error: 'send-failed' }, effects: fx(startFx()) };
+      }
+      return { state: { ...s, status: VOICE_STATUS.IDLE, error: 'send-failed' }, effects: [] };
+    }
+
+    case 'SPEECH_ENDED': {
+      if (s.status !== VOICE_STATUS.SPEAKING) return { state: s, effects: [] };
+      if (s.continuous) {
+        return { state: { ...s, status: VOICE_STATUS.LISTENING, interimTranscript: '' }, effects: fx(startFx()) };
+      }
+      return { state: { ...s, status: VOICE_STATUS.IDLE, interimTranscript: '' }, effects: fx(stopFx()) };
+    }
+
+    default:
+      return { state: s, effects: [] };
+  }
+}
+
+export function classifyRecognitionError(error) {
+  const code = String(error?.error || error || '').toLowerCase();
+  if (['not-allowed', 'service-not-allowed', 'audio-capture', 'no-speech',
+    'network', 'aborted', 'language-not-supported'].includes(code)) return code;
+  return 'unknown';
+}
+
+export function recognitionErrorMessage(error) {
+  switch (classifyRecognitionError(error)) {
+    case 'not-allowed':
+    case 'service-not-allowed':
+      return 'Permissão de microfone negada. Libere o microfone para este site e tente de novo.';
+    case 'audio-capture':
+      return 'Nenhum microfone foi encontrado neste aparelho.';
+    case 'language-not-supported':
+      return 'Reconhecimento em português não suportado neste navegador.';
+    case 'network':
+      return 'O reconhecimento de voz do navegador falhou (rede). Tente de novo.';
+    case 'no-speech':
+      return 'Não ouvi nada. Toque no microfone e fale de novo.';
+    default:
+      return 'Não foi possível usar o microfone agora.';
+  }
+}
+
+// --- Capacidades do navegador ---------------------------------------------
+
+export function getRecognitionConstructor(win) {
+  if (!win) return null;
+  return win.SpeechRecognition || win.webkitSpeechRecognition || null;
+}
+
+export function voiceCapabilities(win) {
+  const recognition = Boolean(getRecognitionConstructor(win));
+  const synthesis = Boolean(win && win.speechSynthesis
+    && typeof win.SpeechSynthesisUtterance === 'function');
+  return { recognition, synthesis, supported: recognition };
+}
+
+// --- Transcrição ------------------------------------------------------------
+
+// Extrai texto final/interino de um evento onresult (ou objeto equivalente).
+export function extractTranscript(event) {
+  const results = event?.results || [];
+  const start = Number.isInteger(event?.resultIndex) ? event.resultIndex : 0;
+  let finalText = '';
+  let interimText = '';
+  for (let i = start; i < results.length; i += 1) {
+    const result = results[i];
+    const transcript = result?.[0]?.transcript || '';
+    if (result?.isFinal) finalText += transcript;
+    else interimText += transcript;
+  }
+  return { finalText: finalText.trim(), interimText: interimText.trim() };
+}
+
+const NUMBER_WORDS = ['zero', 'um', 'dois', 'tres', 'quatro', 'cinco', 'seis',
+  'sete', 'oito', 'nove', 'dez', 'onze', 'doze', 'treze', 'quatorze', 'quinze',
+  'dezesseis', 'dezessete', 'dezoito', 'dezenove', 'vinte'];
+
+const normalizeWords = (text) => String(text || '')
+  .toLowerCase()
+  .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+  .replace(/[^a-z0-9\s]/g, ' ')
+  .split(/\s+/).filter(Boolean)
+  // A síntese lê "3" como "três" e o reconhecimento devolve a palavra.
+  .map((w) => (/^\d+$/.test(w) && NUMBER_WORDS[Number(w)]) || w);
+
+// O microfone pode captar a própria voz sintetizada saindo do alto-falante.
+// Se quase todas as palavras ouvidas estão no texto falado, é eco, não é o
+// usuário interrompendo.
+export function isLikelyEcho(heard, spoken) {
+  const heardWords = normalizeWords(heard);
+  if (!heardWords.length) return true;
+  const spokenWords = new Set(normalizeWords(spoken));
+  if (!spokenWords.size) return false;
+  const overlap = heardWords.filter((w) => spokenWords.has(w)).length;
+  return overlap / heardWords.length >= 0.7;
+}
+
+export function isBargeIn(heard, spoken) {
+  const words = normalizeWords(heard);
+  if (words.length < 2) return false;
+  return !isLikelyEcho(heard, spoken);
+}
+
+// --- Texto para fala ---------------------------------------------------------
+
+export function stripMarkdownForSpeech(text) {
+  let out = String(text || '');
+  out = out.replace(/```[\s\S]*?```/g, ' (trecho de código na tela) ');
+  out = out.replace(/`([^`]+)`/g, '$1');
+  out = out.replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1');
+  out = out.replace(/\[([^\]]+)\]\((https?:[^)]+)\)/g, '$1');
+  out = out.replace(/https?:\/\/\S+/g, 'link na tela');
+  out = out.split('\n').map((line) => {
+    let l = line.trim();
+    if (/^\|?[\s:|-]+\|?$/.test(l) && l.includes('-')) return '';
+    if (/^\|.*\|$/.test(l)) l = l.replace(/^\||\|$/g, '').split('|').map((c) => c.trim()).filter(Boolean).join(', ');
+    l = l.replace(/^#{1,6}\s+/, '');
+    l = l.replace(/^[-*•]\s+/, '');
+    l = l.replace(/^\d+[.)]\s+/, '');
+    l = l.replace(/^>\s?/, '');
+    return l;
+  }).filter(Boolean).join('. ');
+  out = out.replace(/\*\*([^*]+)\*\*/g, '$1').replace(/\*([^*]+)\*/g, '$1');
+  out = out.replace(/_{1,2}([^_]+)_{1,2}/g, '$1');
+  out = out.replace(/\s+/g, ' ').replace(/\.\s*\./g, '.').trim();
+  return out;
+}
+
+const FULL_TEXT_NOTE = 'Deixei a resposta completa na tela.';
+
+// Resposta falada: íntegra se curta; se longa, primeiras frases + aviso de
+// que o texto completo está na tela (nunca corta no meio de uma palavra).
+export function summarizeForSpeech(text, { maxChars = 420 } = {}) {
+  const clean = stripMarkdownForSpeech(text);
+  if (!clean) return '';
+  if (clean.length <= maxChars) return clean;
+  const budget = Math.max(80, maxChars - FULL_TEXT_NOTE.length - 1);
+  const sentences = clean.match(/[^.!?…]+[.!?…]+["')\]]*\s*/g) || [clean];
+  let spoken = '';
+  for (const sentence of sentences) {
+    const piece = sentence.trim();
+    if (!piece) continue;
+    if (spoken && (spoken.length + 1 + piece.length) > budget) break;
+    if (!spoken && piece.length > budget) break;
+    spoken = spoken ? `${spoken} ${piece}` : piece;
+    if (spoken.length >= budget) break;
+  }
+  if (!spoken) {
+    const cut = clean.slice(0, budget);
+    const lastSpace = cut.lastIndexOf(' ');
+    spoken = `${(lastSpace > 40 ? cut.slice(0, lastSpace) : cut).trim()}…`;
+  }
+  if (!/[.!?…]$/.test(spoken)) spoken = `${spoken}.`;
+  return `${spoken} ${FULL_TEXT_NOTE}`;
+}
+
+// --- Escolha de voz pt-BR -----------------------------------------------------
+
+export function pickPtBrVoice(voices) {
+  const list = Array.isArray(voices) ? voices.filter(Boolean) : [];
+  if (!list.length) return null;
+  const score = (voice) => {
+    const lang = String(voice.lang || '').toLowerCase().replace('_', '-');
+    const name = String(voice.name || '').toLowerCase();
+    let points = 0;
+    if (lang === 'pt-br') points += 100;
+    else if (lang.startsWith('pt')) points += 60;
+    if (/brasil|brazil|portugu/.test(name)) points += 15;
+    if (/maria|francisca|luciana|fernanda|camila|vitoria|vitória/.test(name)) points += 5;
+    if (voice.localService) points += 3;
+    if (voice.default) points += 1;
+    return points;
+  };
+  const ranked = [...list].sort((a, b) => score(b) - score(a));
+  return score(ranked[0]) > 0 ? ranked[0] : null;
+}

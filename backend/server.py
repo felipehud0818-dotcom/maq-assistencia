@@ -3624,6 +3624,10 @@ from mi_edge_agent import setup_mi_edge_routes
 setup_mi_edge_routes(api_router, db, mongo_db, require_admin)
 from mi_local_agent import setup_mi_local_agent_routes
 setup_mi_local_agent_routes(api_router, mongo_db, require_admin)
+from mi_vault import setup_mi_vault_routes
+setup_mi_vault_routes(api_router, mongo_db, require_admin)
+from mi_subagents import setup_mi_subagent_routes
+setup_mi_subagent_routes(api_router, mongo_db, require_admin)
 
 
 async def _mi_create_os(fields: dict, payload: dict):

@@ -57,6 +57,7 @@ def build_agent_package(root: Path, backend_url: str) -> bytes:
     import json as _json
     backend_url = validate_backend_url(backend_url)
     required = ["mi_local_agent.py", "requirements.txt", "setup.bat", "start.bat", "login.bat", "README.md"]
+    optional = ["mi_agent_update.py"]
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as archive:
         for name in required:
@@ -64,6 +65,10 @@ def build_agent_package(root: Path, backend_url: str) -> bytes:
             if not path.is_file():
                 raise FileNotFoundError(name)
             archive.write(path, f"mi-local-agent/{name}")
+        for name in optional:
+            path = root / name
+            if path.is_file():
+                archive.write(path, f"mi-local-agent/{name}")
         archive.writestr(
             "mi-local-agent/mi-agent-config.json",
             _json.dumps({"backend_url": backend_url}, ensure_ascii=False, indent=2),
@@ -243,6 +248,21 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
         from fastapi.responses import Response
         return Response(payload, media_type="application/zip",
                         headers={"Content-Disposition": 'attachment; filename="mi-local-agent-windows.zip"'})
+
+    @router.get("/update-manifest.json")
+    async def agent_update_manifest():
+        """Manifesto de auto-update do agente (configurado por ambiente).
+
+        Sem MI_AGENT_UPDATE_VERSION/URL/SHA256 definidos, responde 404 e o
+        agente apenas registra a checagem sem atualizar nada.
+        """
+        version = os.getenv("MI_AGENT_UPDATE_VERSION", "").strip()
+        url = os.getenv("MI_AGENT_UPDATE_URL", "").strip()
+        sha256 = os.getenv("MI_AGENT_UPDATE_SHA256", "").strip().lower()
+        if not version or not url.startswith("https://") or len(sha256) != 64:
+            raise HTTPException(status_code=404, detail="Atualização não configurada.")
+        return {"version": version, "url": url, "sha256": sha256,
+                "notes": os.getenv("MI_AGENT_UPDATE_NOTES", "")[:500]}
 
     @router.post("/heartbeat")
     async def heartbeat(body: HeartbeatBody = HeartbeatBody(),

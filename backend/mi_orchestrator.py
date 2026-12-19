@@ -181,11 +181,15 @@ class InMemoryStore:
     async def list_runs(self, *, user_email: Optional[str] = None,
                         statuses: Optional[List[str]] = None,
                         routes: Optional[List[str]] = None,
+                        parent_run_id: Optional[str] = None,
                         limit: int = 50) -> List[dict]:
         rows = [r for r in self.runs.values()
                 if (user_email is None or r.get("user_email") == user_email)
                 and (not statuses or r.get("status") in statuses)
-                and (not routes or r.get("route") in routes)]
+                and (not routes or r.get("route") in routes)
+                and (parent_run_id is None
+                     or r.get("parent_run_id") == parent_run_id
+                     or (r.get("metadata") or {}).get("parent_run_id") == parent_run_id)]
         rows.sort(key=lambda r: r.get("created_at") or "")
         return copy.deepcopy(rows[:limit])
 
@@ -266,6 +270,7 @@ class MongoStore:
     async def list_runs(self, *, user_email: Optional[str] = None,
                         statuses: Optional[List[str]] = None,
                         routes: Optional[List[str]] = None,
+                        parent_run_id: Optional[str] = None,
                         limit: int = 50) -> List[dict]:
         query: Dict[str, Any] = {}
         if user_email:
@@ -274,6 +279,9 @@ class MongoStore:
             query["status"] = {"$in": statuses}
         if routes:
             query["route"] = {"$in": routes}
+        if parent_run_id:
+            query["$or"] = [{"parent_run_id": parent_run_id},
+                            {"metadata.parent_run_id": parent_run_id}]
         return await self.runs.find(query, {"_id": 0}).sort("created_at", 1).to_list(limit)
 
     async def append_step(self, step: dict) -> dict:
@@ -351,7 +359,8 @@ class Orchestrator:
                          conversation_id: Optional[str] = None,
                          route: str = "browser",
                          budget: Optional[Dict[str, Any]] = None,
-                         metadata: Optional[Dict[str, Any]] = None) -> dict:
+                         metadata: Optional[Dict[str, Any]] = None,
+                         parent_run_id: Optional[str] = None) -> dict:
         if not objective or not objective.strip():
             raise ValueError("Objetivo da tarefa vazio.")
         now = self._now_iso()
@@ -360,6 +369,9 @@ class Orchestrator:
             "objective": objective.strip()[:4000],
             "user_email": user_email,
             "conversation_id": conversation_id,
+            # Subagentes: run filha aponta para a run pai (também espelhado
+            # em metadata.parent_run_id para consultas antigas).
+            "parent_run_id": parent_run_id,
             "route": route,
             "status": "queued",
             "budget": normalize_budget(budget),
@@ -680,6 +692,42 @@ class Orchestrator:
             "error_kind": "permanent"})
         await self._event(run_id, "run.cancelled", {"requested_by": requested_by})
         return updated
+
+    # -- subagentes: filhas e cancelamento em cascata -----------------------
+    async def list_children(self, parent_run_id: str,
+                            limit: int = 100) -> List[dict]:
+        """Runs filhas diretas de uma run pai (subagentes)."""
+        return await self.store.list_runs(
+            parent_run_id=parent_run_id, limit=limit)
+
+    async def cancel_cascade(self, run_id: str, *,
+                             requested_by: str = "") -> List[dict]:
+        """Cancela a run e, recursivamente, todas as filhas não terminais.
+
+        Filhas já terminais são preservadas como evidência. Devolve as runs
+        efetivamente canceladas (pai primeiro).
+        """
+        cancelled: List[dict] = []
+        seen = set()
+
+        async def _walk(current_id: str, is_root: bool = False):
+            if current_id in seen:
+                return
+            seen.add(current_id)
+            children = await self.list_children(current_id)
+            for child in children:
+                await _walk(child["id"])
+            run = await self.store.get_run(current_id)
+            if run and run["status"] not in TERMINAL_STATES:
+                cancelled.append(await self.cancel(
+                    current_id, requested_by=requested_by))
+            elif is_root and run:
+                cancelled.append(run)
+
+        await _walk(run_id, is_root=True)
+        # Pai primeiro no retorno, mesmo cancelando as filhas antes.
+        cancelled.sort(key=lambda r: 0 if r["id"] == run_id else 1)
+        return cancelled
 
     async def detail(self, run_id: str) -> dict:
         run = await self.get_run(run_id)

@@ -1,7 +1,7 @@
 """MI capability registry: tool groups loaded on demand by intent.
 
 Groups: mastermaq (existing tools), web, arquivos, codigo, memoria,
-agendamento, navegador. Only the groups a message needs are offered to the
+agendamento, navegador, subagentes. Only the groups a message needs are offered to the
 model, keeping the initial prompt small. Handlers receive the same
 ToolContext as mi_tools and return JSON-able dicts.
 
@@ -107,6 +107,37 @@ CAPABILITY_TOOLS: Dict[str, list] = {
         _fn("cancelar_agendamento", "Cancela um agendamento pelo id.",
             {"schedule_id": _STR}, ["schedule_id"]),
     ],
+    "subagentes": [
+        _fn("delegar_subagentes", "Delega 1 a 4 objetivos independentes a "
+            "subagentes que rodam em paralelo com orçamento e grupos de "
+            "ferramentas próprios, e consolida os resultados com evidências. "
+            "Use para tarefas complexas/paralelizáveis (várias frentes de "
+            "pesquisa ou conferência). Subagente nunca executa ação sensível: "
+            "pedidos voltam para aprovação do usuário.",
+            {"objetivos": {"type": "array", "minItems": 1, "maxItems": 4,
+                           "items": {"type": "object",
+                                     "properties": {
+                                         "objetivo": _STR,
+                                         "grupos": {"type": "array",
+                                                    "items": {"type": "string",
+                                                              "enum": ["mastermaq", "web", "arquivos", "memoria", "agendamento", "navegador", "codigo", "subagentes"]}},
+                                         "orcamento": {"type": "object",
+                                                       "properties": {
+                                                           "max_steps": {"type": "integer", "minimum": 1, "maximum": 30},
+                                                           "max_seconds": {"type": "integer", "minimum": 10, "maximum": 1800},
+                                                           "max_tokens": {"type": "integer", "minimum": 1000, "maximum": 400000}},
+                                                       "additionalProperties": False}},
+                                     "required": ["objetivo"],
+                                     "additionalProperties": False}},
+             "grupos": {"type": "array", "items": _STR},
+             "orcamento": {"type": "object",
+                           "properties": {
+                               "max_steps": {"type": "integer"},
+                               "max_seconds": {"type": "integer"},
+                               "max_tokens": {"type": "integer"}},
+                           "additionalProperties": False}},
+            ["objetivos"]),
+    ],
     "navegador": [
         _fn("executar_no_navegador", "Propõe tarefa em site externo (navegador "
             "em nuvem ou PC local, alvo auto/cloud/local). Só executa após o "
@@ -133,6 +164,12 @@ GROUP_PROMPTS = {
     "agendamento": "AGENDAMENTO: use agendar_tarefa para pedidos recorrentes "
                    "('todo dia', 'toda segunda', 'a cada 2 horas'). Expressões: "
                    "'daily 08:00', 'weekly mon 08:00', 'every 2h' ou cron.",
+    "subagentes": "SUBAGENTES: para tarefas complexas com frentes "
+                  "independentes (ex.: conferir OSs, estoque e preços ao "
+                  "mesmo tempo), use delegar_subagentes com 1-4 objetivos "
+                  "claros e os grupos mínimos de cada um; consolide as "
+                  "evidências retornadas e apresente pedidos de aprovação "
+                  "sem executá-los. Tarefa simples: resolva direto, sem delegar.",
     "navegador": "NAVEGADOR: para tarefas em sites externos use "
                  "executar_no_navegador com os domínios autorizados; alvo auto "
                  "usa a nuvem quando disponível e o PC local como reserva. "
@@ -147,6 +184,7 @@ _INTENT_PATTERNS = {
     "codigo": r"calcul|python|c[oó]digo|script|m[eé]dia|estat[ií]stica|an[aá]lise dos dados|simula",
     "memoria": r"lembr|mem[oó]ria|esquec|guarde|anote|prefiro|minha prefer",
     "agendamento": r"agend|todo dia|toda (segunda|ter[cç]a|quarta|quinta|sexta|semana|manh[aã])|a cada \d|recorrente|monitora|me avise quando|lembrete",
+    "subagentes": r"subagente|deleg|em paralelo|ao mesmo tempo|v[aá]rias frentes|equipe de|divida (a|essa|esta) tarefa|investiga[cç][aã]o completa|levantamento completo|auditoria completa|relat[oó]rio completo",
     "navegador": r"telecontrol|portal|site|navegador|chrome|acesse|entre no|fa[cç]a login|preencha|baixe do",
 }
 
@@ -156,6 +194,38 @@ def _fold(text: str) -> str:
                    if unicodedata.category(c) != "Mn")
 
 
+def is_complex_task(text: str) -> bool:
+    """Tarefa complexa/paralelizável: várias frentes independentes.
+
+    Sinais: texto longo, várias perguntas/itens, conectivos de soma de
+    frentes e verbos de levantamento amplo. Um sinal só não basta
+    (exceto pedido explícito de paralelismo, coberto pela intenção).
+    """
+    folded = _fold(text)
+    if len(folded.strip()) < 40:
+        return False
+    signals = 0
+    if len(folded) > 240:
+        signals += 1
+    if folded.count("?") >= 2 or folded.count(";") >= 2:
+        signals += 1
+    if len(re.findall(r"(?:^|\n)\s*(?:\d+[.)]|[-*])\s", text or "")) >= 3:
+        signals += 1
+    if re.search(r"alem disso|tambem (quero|preciso|verifique|confira|pesquise)|"
+                 r"e (tambem|ainda)|por outro lado|em seguida|depois (disso|verifique|confira)",
+                 folded):
+        signals += 1
+    fronts = len(re.findall(
+        r"\b(os|ordens de servico|estoque|pecas|roteiros?|financeiro|whatsapp|"
+        r"precos?|fornecedores|clientes|tecnicos|garantias?)\b", folded))
+    if fronts >= 4:
+        signals += 1
+    if re.search(r"compare|comparativo|levantamento|auditoria|diagnostico completo|"
+                 r"analise completa|visao geral", folded):
+        signals += 1
+    return signals >= 2
+
+
 def select_groups(text: str) -> List[str]:
     """Groups a message needs. Mastermaq core is always available."""
     folded = _fold(text)
@@ -163,6 +233,10 @@ def select_groups(text: str) -> List[str]:
     for group, pattern in _INTENT_PATTERNS.items():
         if re.search(pattern, folded):
             groups.append(group)
+    # Tarefa complexa/paralelizável ganha subagentes mesmo sem o usuário
+    # pedir explicitamente; a MI decide se delega ou resolve direto.
+    if "subagentes" not in groups and is_complex_task(text):
+        groups.append("subagentes")
     # Ambiguous/general messages still get memory + navegador proposals,
     # which are cheap and commonly needed; heavy groups stay on demand.
     for group in ("memoria", "navegador"):
@@ -502,9 +576,16 @@ async def executar_no_navegador(ctx, a):
             "alvo": action["target"]}
 
 
+async def delegar_subagentes(ctx, a):
+    # Import tardio: mi_subagents usa mi_tools/mi_capabilities no dispatch
+    # restrito; importar no topo criaria ciclo.
+    import mi_subagents
+    return await mi_subagents.delegar_subagentes(ctx, a)
+
+
 HANDLERS = {f.__name__: f for f in (
     buscar_web, ler_url, pesquisar_em_paralelo, criar_arquivo, ler_arquivo,
     editar_arquivo, listar_arquivos, executar_python, lembrar_fato,
     buscar_memoria, esquecer_fato, agendar_tarefa, listar_agendamentos,
-    cancelar_agendamento, executar_no_navegador,
+    cancelar_agendamento, executar_no_navegador, delegar_subagentes,
 )}

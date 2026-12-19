@@ -2,15 +2,92 @@
 
 O agente fica em segundo plano, com ícone na bandeja do Windows. Não é necessário manter a aba do Mastermaq aberta.
 
-## Instalação única
+## Instalação única (setup)
 
-1. Baixe e extraia o pacote pela seção **Agente local MI** na tela da MI.
-2. Execute `setup.bat` uma única vez.
-3. O instalador configura a inicialização automática no login do Windows e inicia o agente.
-4. Se ainda não houver pareamento, uma janela solicitará o código gerado na tela da MI. Esse passo é feito apenas uma vez por computador.
-5. O ícone **Mastermaq MI** aparecerá perto do relógio do Windows.
+Forma recomendada: execute **`mi-agent-setup-<versão>.exe`** uma única vez.
 
-Depois disso, não é necessário executar `start.bat` novamente. O agente reconecta automaticamente após quedas de rede e volta a iniciar no próximo login do Windows.
+- Instala por usuário, sem administrador e sem terminal visível, em
+  `%LOCALAPPDATA%\Mastermaq\MI\app` (dados e logs em
+  `%LOCALAPPDATA%\Mastermaq\MI`).
+- Configura a inicialização automática no login do Windows (tarefa
+  agendada "Mastermaq MI Agent") e já inicia o agente em segundo plano.
+- Se ainda não houver pareamento, uma janela solicitará o código gerado na
+  tela da MI. Esse passo é feito apenas uma vez por computador; o token
+  fica no Gerenciador de Credenciais do Windows.
+- O ícone **Mastermaq MI** aparecerá perto do relógio do Windows.
+- Para desinstalar: **Configurações → Aplicativos → Mastermaq MI Agent**.
+  A desinstalação remove o programa e a inicialização automática, mas
+  preserva logs, o perfil Chrome separado e o token; para revogar o
+  computador, use **Revogar** no painel da MI.
+
+Depois disso, não é necessário executar nada novamente. O agente reconecta
+automaticamente após quedas de rede e volta a iniciar no próximo login do
+Windows. Requer Windows 10/11 x64, internet e Google Chrome (o instalador
+avisa se ele não for encontrado).
+
+### Instalação antiga (pacote .zip)
+
+O pacote baixado pela tela da MI continua funcionando: extraia e execute
+`setup.bat` uma única vez (requer Python 3.11+). Nesse modo não há
+desinstalador nem auto-update do executável — prefira o setup.
+
+## Gerar o instalador (Windows/CI)
+
+Não há `.exe` gerado no Linux; o build é reproduzível no Windows:
+
+```powershell
+cd local-agent
+powershell -ExecutionPolicy Bypass -File .\build_installer.ps1 `
+  -BackendUrl https://mastermaq-system.online `
+  -UpdateBaseUrl https://mastermaq-system.online/downloads/mi-agent
+```
+
+O script cria `.venv-build`, instala `requirements-build.txt`, empacota o
+agente com PyInstaller (`--onefile --windowed`, sem terminal) em
+`dist\mi-agent.exe`, gera `dist\mi-agent-<versão>.exe` +
+`dist\update-manifest.json` (SHA-256) e, se o
+[Inno Setup 6](https://jrsoftware.org/isinfo.php) estiver instalado,
+compila `installer\mi-agent.iss` → `dist\mi-agent-setup-<versão>.exe`.
+Sem Inno Setup, gera `dist\mi-agent-portable-<versão>.zip` como fallback
+(sem autostart/desinstalador automáticos) e avisa; use `-RequireInno` no
+CI para falhar nesse caso. Opções: `-BundleChromium` embute o Chromium do
+Playwright no `.exe` (bem maior; dispensa o Chrome instalado) e
+`-SignThumbprint <thumbprint>` assina executável e instalador (recomendado
+para evitar alerta do SmartScreen). As versões exatas do build ficam em
+`dist\build-versions.txt`.
+
+## Atualização automática
+
+Com o setup instalado, o agente verifica periodicamente (padrão: a cada
+6 h, primeira checagem 2 min após iniciar) um manifesto JSON:
+
+```json
+{
+  "version": "2.2.0",
+  "url": "https://mastermaq-system.online/downloads/mi-agent/mi-agent-2.2.0.exe",
+  "sha256": "<sha256 do executável>",
+  "notes": "opcional"
+}
+```
+
+- Manifesto padrão: `<backend>/api/mi-local-agent/update-manifest.json`.
+  Para apontar outro: variável `MI_AGENT_UPDATE_MANIFEST_URL` ou
+  `update_manifest_url` no `mi-agent-config.json` ao lado do `.exe`.
+- Só HTTPS (http apenas em localhost, para desenvolvimento) e o download
+  só é usado se o **SHA-256 conferir**; caso contrário é descartado.
+- A troca só acontece com o agente ocioso (nunca no meio de uma tarefa):
+  o executável novo espera o atual sair, guarda a versão anterior como
+  `mi-agent.prev.exe`, troca e relança. Se a versão nova encerrar na
+  largada, a anterior é restaurada automaticamente (rollback).
+- Modos via `MI_AGENT_AUTO_UPDATE`: `apply` (padrão), `notify` (baixa e
+  avisa, não aplica) ou `off`. Intervalo via
+  `MI_AGENT_UPDATE_CHECK_HOURS` (1 h a 7 dias).
+- Rollback manual: menu da bandeja → **Restaurar versão anterior**
+  (quando houver `mi-agent.prev.exe`). Se nem isso abrir, feche o agente,
+  renomeie `mi-agent.prev.exe` por cima de `mi-agent.exe` na pasta
+  `%LOCALAPPDATA%\Mastermaq\MI\app` e inicie de novo.
+- O auto-update não toca no token (Gerenciador de Credenciais), no
+  pareamento, no perfil Chrome nem nos logs.
 
 ## Login nos sites
 
@@ -29,14 +106,20 @@ O agente usa um perfil Chrome separado em `%LOCALAPPDATA%\Mastermaq\MI\ChromePro
 - O agente não executa shell nem scripts solicitados pelo modelo. Downloads
   só dentro da tarefa autorizada e para a pasta controlada da MI.
 
-## Controle
+## Controle e diagnóstico (bandeja)
 
-- Ícone na bandeja: mostra que o agente está ativo.
-- Menu **Encerrar agente**: encerra a execução até o próximo login do Windows.
-- Para remover a inicialização automática: execute `schtasks /Delete /TN "Mastermaq MI Agent" /F` no Prompt de Comando.
+Clique com o botão direito no ícone **Mastermaq MI** perto do relógio:
+
+- **Status**: versão e estado atual (conectado, executando tarefa,
+  reconectando…).
+- **Abrir pasta de logs** / **Abrir arquivo de log**: logs em
+  `%LOCALAPPDATA%\Mastermaq\MI\agent.log`.
+- **Verificar atualização**: checa o manifesto agora e avisa o resultado.
+- **Restaurar versão anterior**: rollback manual, quando disponível.
+- **Encerrar agente**: encerra a execução até o próximo login do Windows.
+- Para remover só a inicialização automática: execute
+  `schtasks /Delete /TN "Mastermaq MI Agent" /F` no Prompt de Comando.
 - Para revogar o dispositivo, use a opção **Revogar** no painel MI.
-
-Windows 10/11, internet, Python 3.11+ para a instalação inicial e Chrome ou Chromium.
 
 ## Conexão e retomada
 

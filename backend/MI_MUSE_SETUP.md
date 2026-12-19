@@ -141,3 +141,48 @@ em homologação antes de liberar operações reais no Telecontrol ou Financeiro
   próprias ficam para uma fase posterior.
 - Status: `GET /api/mi/capabilities`. Agendamentos também por
   `GET/POST /api/mi/schedules` e `DELETE /api/mi/schedules/{id}`.
+
+## Paridade de capacidades (streaming, subagentes, voz, cofre, instalador)
+
+- **Streaming completo**: `POST /api/mi/chat/stream` atende todas as rotas
+  (simples, dados/ferramentas, ação, navegador, anexos) com eventos SSE
+  tipados (`run.started`, `status`, `text.delta`, `tool.started/finished`,
+  `approval.required`, `artifact.created`, `run.completed/failed`) mais os
+  legados `delta/completed/error`. Cancelamento em
+  `POST /api/mi/chat/stream/{run_id}/cancel` (só o dono) e ao desconectar.
+  Commentary nunca entra na resposta final.
+- **Subagentes**: ferramenta `delegar_subagentes` (1–4 objetivos em
+  paralelo, runs filhas no orquestrador, orçamento por filho, profundidade
+  `MI_SUBAGENT_MAX_DEPTH` padrão 1/teto 2, concorrência
+  `MI_SUBAGENT_MAX_CONCURRENT` padrão 3). Subagente nunca executa ação
+  sensível: vira pedido de aprovação para o usuário. Acompanhamento em
+  `GET /api/mi-subagents/runs/{id}`, cancelamento em cascata em
+  `POST /api/mi-subagents/runs/{id}/cancel`.
+- **Voz**: botão de microfone na tela da MI com Web Speech API do navegador
+  (pt-BR, conversa contínua opcional, interrupção, resumo falado). A MI não
+  grava nem envia áudio; só a transcrição entra no chat. Requer Chrome/Edge
+  com permissão de microfone concedida pelo usuário ao ativar.
+- **Cofre de credenciais**: AES-256-GCM com chave fora do banco em
+  `MI_VAULT_KEY` (32 bytes base64 ou hex; gerar com
+  `python -c "import os,base64;print(base64.b64encode(os.urandom(32)).decode())"`).
+  Sem a chave, o cofre fica desligado. CRUD em `/api/mi-vault/credentials`;
+  a senha só é decifrada no executor, com aprovação registrada e auditoria
+  sem segredo. Nunca reutilize a chave da API como chave do cofre e faça
+  backup dela fora do servidor: sem a chave, as credenciais são ilegíveis.
+- **Avaliação/observabilidade**: `python -m mi_evals` roda a suíte offline
+  (12 casos, incluindo roteiros Telecontrol sem dados reais);
+  `GET /api/mi/evals/summary` resume latência/tokens/sucesso das runs.
+- **Instalador do agente**: `local-agent/build_installer.ps1` gera
+  `mi-agent-setup-<versão>.exe` no Windows (PyInstaller + Inno Setup),
+  instalação por usuário sem terminal, autostart no logon, bandeja,
+  pareamento único e desinstalador. Auto-update lê
+  `GET /api/mi-local-agent/update-manifest.json`, servido a partir de
+  `MI_AGENT_UPDATE_VERSION`, `MI_AGENT_UPDATE_URL` (HTTPS) e
+  `MI_AGENT_UPDATE_SHA256`; sem essas variáveis, nenhuma atualização é
+  oferecida. A aplicação verifica SHA-256, só atualiza com o agente ocioso
+  e faz rollback se a versão nova falhar ao iniciar.
+
+Limites honestos: nada disto foi validado contra a Meta API real, Windows/
+Chrome reais ou Telecontrol; o `.exe` precisa ser gerado e assinado no
+Windows/CI; integrações externas do produto Muse (outros aplicativos
+conectados do usuário) não existem na MI até serem construídas uma a uma.

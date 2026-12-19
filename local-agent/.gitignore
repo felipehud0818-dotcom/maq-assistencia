@@ -1,0 +1,7 @@
+# Artefatos de build do instalador (build_installer.ps1, no Windows)
+.venv/
+.venv-build/
+build/
+dist/
+ms-playwright/
+*.spec

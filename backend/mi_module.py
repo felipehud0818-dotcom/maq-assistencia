@@ -19,6 +19,7 @@ from pydantic import BaseModel
 import mi_agent
 import mi_artifacts
 import mi_capabilities
+import mi_evals
 import mi_cloud
 import mi_config
 import mi_memory
@@ -341,9 +342,158 @@ async def _finance_unlocked(request, email: str, payload: dict) -> bool:
         return False
 
 
+def _sse_event(event_type: str, data: dict) -> str:
+    return f"event: {event_type}\ndata: " + json.dumps(
+        data, ensure_ascii=False, default=str) + "\n\n"
+
+
+def _merge_usage(total: dict, usage) -> dict:
+    """Sum numeric usage counters across model rounds."""
+    merged = dict(total or {})
+    for key, value in (usage or {}).items():
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            merged[key] = merged.get(key, 0) + value
+        elif key not in merged:
+            merged[key] = value
+    return merged
+
+
+def _tool_result_ok(result) -> bool:
+    try:
+        parsed = json.loads(result) if isinstance(result, str) else result
+    except (TypeError, ValueError):
+        return True
+    return bool(parsed.get("ok", True)) if isinstance(parsed, dict) else True
+
+
+class _AcoesStreamFilter:
+    """Suppress a streamed <acoes>...</acoes> block (it becomes action cards).
+
+    Holds back a possible partial opening tag at a chunk boundary so the
+    block never leaks into text.delta events.
+    """
+
+    OPEN = "<acoes>"
+    CLOSE = "</acoes>"
+
+    def __init__(self):
+        self._pending = ""
+        self._suppressing = False
+
+    def feed(self, text: str) -> str:
+        data = self._pending + (text or "")
+        self._pending = ""
+        out = []
+        while data:
+            if self._suppressing:
+                idx = data.find(self.CLOSE)
+                if idx < 0:
+                    self._pending = self._held_suffix(data, self.CLOSE)
+                    break
+                data = data[idx + len(self.CLOSE):]
+                self._suppressing = False
+                continue
+            idx = data.find(self.OPEN)
+            if idx >= 0:
+                out.append(data[:idx])
+                data = data[idx + len(self.OPEN):]
+                self._suppressing = True
+                continue
+            held = self._held_suffix(data, self.OPEN)
+            out.append(data[:len(data) - len(held)])
+            self._pending = held
+            break
+        return "".join(out)
+
+    @staticmethod
+    def _held_suffix(data: str, tag: str) -> str:
+        for size in range(min(len(data), len(tag) - 1), 0, -1):
+            if data.endswith(tag[:size]):
+                return data[-size:]
+        return ""
+
+    def flush(self) -> str:
+        pending, self._pending = self._pending, ""
+        return "" if self._suppressing else pending
+
+
+async def _model_response(messages, instructions, *, tools=None,
+                          max_output_tokens=6000, reasoning_effort="low",
+                          emit=None, run_id=None, previous_response_id=None,
+                          tool_outputs=None):
+    """One model round: identical non-streaming call, or streamed events.
+
+    With ``emit`` (async callable(event_type, data)), commentary/status
+    provider events become collapsible "status" events and final-answer
+    deltas become "text.delta" events. Returns the parse_response dict in
+    both modes, so the tool loop above it is shared.
+    """
+    if emit is None:
+        if tool_outputs is not None:
+            return await muse.continue_chat_response(
+                previous_response_id, tool_outputs, instructions=instructions,
+                tools=tools, max_output_tokens=max_output_tokens,
+                reasoning_effort=reasoning_effort)
+        return await muse.create_chat_response(
+            messages, instructions, tools=tools,
+            max_output_tokens=max_output_tokens,
+            reasoning_effort=reasoning_effort,
+            previous_response_id=previous_response_id)
+    inputs = (muse.function_call_output_inputs(tool_outputs)
+              if tool_outputs is not None else messages)
+    final = {}
+    commentary_parts = []
+    acoes = _AcoesStreamFilter()
+
+    async def flush_commentary():
+        if not commentary_parts:
+            return
+        text = "".join(commentary_parts).strip()
+        commentary_parts.clear()
+        if text:
+            await emit("status", {
+                "run_id": run_id, "stage": "commentary", "label": "Atualização",
+                "detail": text[:1000], "text": text[:1000], "collapsible": True})
+
+    async def emit_delta(text):
+        if text:
+            await emit("text.delta", {"run_id": run_id, "text": text})
+
+    async for event in muse.stream_chat_response(
+            inputs, instructions, tools=tools,
+            previous_response_id=previous_response_id,
+            max_output_tokens=max_output_tokens,
+            reasoning_effort=reasoning_effort):
+        kind = event.get("type")
+        if kind in ("commentary", "status"):
+            commentary_parts.append(event.get("text") or "")
+            if sum(len(part) for part in commentary_parts) > 500:
+                await flush_commentary()
+        elif kind == "delta":
+            await flush_commentary()
+            await emit_delta(acoes.feed(event.get("text") or ""))
+        elif kind == "tool_call":
+            await flush_commentary()
+            await emit_delta(acoes.flush())
+            await emit("status", {
+                "run_id": run_id, "stage": "tool_call",
+                "label": f"Ferramenta solicitada: {event.get('name') or 'sistema'}",
+                "detail": "", "tool": event.get("name"),
+                "call_id": event.get("call_id"), "collapsible": True})
+        elif kind == "completed":
+            final = event.get("response") or {}
+    await flush_commentary()
+    if not final.get("function_calls"):
+        await emit_delta(acoes.flush())
+    if not final:
+        raise muse.MuseAPIError("A Meta não retornou uma resposta utilizável.")
+    return final
+
+
 def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
     convs, msgs = mongo_db["mi_conversations"], mongo_db["mi_messages"]
     progress_col = mongo_db["mi_progress"]
+    _stream_runs = {}  # run_id -> {"task": Task, "email": str} (streaming only)
 
     async def _emit_progress(run_id: str, email: str, cid: str, stage: str, label: str, detail: str = "", status: str = "running"):
         event = {"stage": stage, "label": label, "detail": detail[:240], "at": datetime.now(timezone.utc).isoformat()}
@@ -503,7 +653,17 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
             "groups": sorted(mi_capabilities.CAPABILITY_TOOLS) + ["mastermaq"],
             "cloud_browser_enabled": mi_cloud.cloud_enabled(),
             "code_sandbox_enabled": mi_capabilities.sandbox_enabled(),
+            "voice": "browser_web_speech",
+            "subagents": True,
+            "streaming": "full",
         }
+
+    @api_router.get("/mi/evals/summary")
+    async def mi_evals_summary(_: dict = Depends(require_admin)):
+        """Resumo de métricas das runs do orquestrador (latência/tokens/sucesso)."""
+        runs = await mongo_db["mi_runs"].find({}, {"_id": 0}).sort(
+            "created_at", -1).to_list(500)
+        return mi_evals.summarize_run_metrics(runs)
 
     async def _set_action_status(aid, status, result, urls=None):
         extra = {f"actions.$.{k}": v for k, v in (urls or {}).items()}
@@ -572,81 +732,141 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
             raise HTTPException(status_code=400, detail=f"Configuração inválida: {e}")
 
     @api_router.post("/mi/chat/stream")
-    async def mi_chat_stream(body: ChatBody, payload: dict = Depends(require_admin)):
-        """SSE streaming for the fast path only.
+    async def mi_chat_stream(body: ChatBody, request: Request, payload: dict = Depends(require_admin)):
+        """SSE streaming for every MI route (simple, data/tools, action, browser).
 
-        Returns 409 before any side effect when the message needs the full
-        context/tool path, so the frontend can fall back to POST /mi/chat.
+        Runs the same implementation as POST /mi/chat with an event callback;
+        there is no 409/not_fast_path fallback anymore. Typed events:
+        run.started, status (collapsible progress/commentary), text.delta
+        (final answer only), tool.started, tool.finished, approval.required,
+        artifact.created, run.completed, run.failed. The legacy delta /
+        completed / error events are emitted alongside for the current
+        frontend. body.request_id, when present, becomes the run_id.
         """
         text = (body.message or "").strip()
         if not text:
             raise HTTPException(status_code=400, detail="Mensagem vazia")
-        if not is_fast_path_message(
-            text,
-            has_attachment=bool(body.attachment_text or body.attachment_file_id),
-            has_photos=bool(body.photo_ids),
-        ):
-            raise HTTPException(status_code=409, detail="not_fast_path")
         email = payload["email"]
-        now = datetime.now(timezone.utc).isoformat()
         if body.conversation_id:
-            conv = await _own_conv(body.conversation_id, email)
-            history = await msgs.find({"conversation_id": conv["id"]}, {"_id": 0}).sort("created_at", -1).to_list(10)
-            if any(m.get("attachment_text") or m.get("photo_ids") for m in history) or not all(
-                is_fast_path_message(m.get("content") or "")
-                for m in history if m.get("role") == "user"
-            ):
-                raise HTTPException(status_code=409, detail="not_fast_path")
-        else:
-            conv = {"id": str(uuid.uuid4()), "user_email": email, "title": text[:60],
-                    "created_at": now, "updated_at": now}
-            await convs.insert_one(dict(conv))
-        cid = conv["id"]
-        await msgs.insert_one({"id": str(uuid.uuid4()), "conversation_id": cid, "role": "user",
-                               "content": text, "attachment_name": None, "attachment_text": None,
-                               "attachment_file_id": None, "photo_ids": [], "created_at": now})
+            await _own_conv(body.conversation_id, email)
+        run_id = (body.request_id or str(uuid.uuid4()))[:64]
+        queue: asyncio.Queue = asyncio.Queue()
+
+        async def emit(event_type, data):
+            await queue.put((event_type, data))
+
+        async def runner():
+            try:
+                result = await _mi_chat_impl(body, request, payload,
+                                             emit=emit, run_id=run_id)
+            except asyncio.CancelledError:
+                try:
+                    await asyncio.shield(progress_col.update_one(
+                        {"id": run_id, "user_email": email},
+                        {"$set": {"status": "cancelled", "stage": "cancelled",
+                                  "label": "Solicitação cancelada",
+                                  "updated_at": datetime.now(timezone.utc).isoformat()}}))
+                except Exception:
+                    pass
+                await queue.put(("run.failed", {
+                    "run_id": run_id, "detail": "Solicitação cancelada.",
+                    "cancelled": True}))
+                raise
+            except HTTPException as exc:
+                await queue.put(("run.failed", {
+                    "run_id": run_id, "detail": str(exc.detail),
+                    "status_code": exc.status_code, "cancelled": False}))
+            except Exception:
+                logger.exception("[MI] streaming falhou (run %s)", run_id)
+                await queue.put(("run.failed", {
+                    "run_id": run_id,
+                    "detail": "Falha ao processar a solicitação.",
+                    "cancelled": False}))
+            else:
+                await queue.put(("run.completed", {
+                    "run_id": run_id,
+                    "conversation_id": result["conversation_id"],
+                    "title": result["title"], "message": result["message"],
+                    "usage": result.get("usage") or {}}))
+            finally:
+                entry = _stream_runs.get(run_id)
+                if entry is not None and entry.get("task") is asyncio.current_task():
+                    _stream_runs.pop(run_id, None)
+
+        previous = _stream_runs.get(run_id)
+        if previous is not None and not previous["task"].done():
+            previous["task"].cancel()  # same run_id supersedes the old run
+        task = asyncio.create_task(runner())
+        _stream_runs[run_id] = {"task": task, "email": email}
 
         async def events():
-            answer_parts = []
-            final = {}
+            last_sent = time.time()
             try:
-                async for event in muse.stream_chat_response(
-                    [{"role": "user", "content": text}],
-                    FAST_INSTRUCTIONS,
-                    max_output_tokens=1200,
-                    reasoning_effort="minimal",
-                ):
-                    if event.get("type") == "delta":
-                        answer_parts.append(event.get("text") or "")
-                        yield "event: delta\ndata: " + json.dumps(
-                            {"text": event.get("text") or ""}, ensure_ascii=False) + "\n\n"
-                    elif event.get("type") == "completed":
-                        final = event.get("response") or {}
-            except Exception as exc:
-                logger.warning("[MI Muse] streaming falhou: %s", type(exc).__name__)
-                yield "event: error\ndata: " + json.dumps(
-                    {"detail": "Falha na comunicação com Meta Muse."}, ensure_ascii=False) + "\n\n"
-                return
-            answer = (final.get("message") or "".join(answer_parts)).strip()
-            if not answer:
-                yield "event: error\ndata: " + json.dumps(
-                    {"detail": "A Meta não retornou uma resposta utilizável."}, ensure_ascii=False) + "\n\n"
-                return
-            logger.info("[MI Muse] streaming caminho rápido usage=%s", final.get("usage") or {})
-            done = datetime.now(timezone.utc).isoformat()
-            reply = {"id": str(uuid.uuid4()), "conversation_id": cid, "role": "assistant",
-                     "content": answer, "actions": [], "progress": [], "created_at": done}
-            await msgs.insert_one(dict(reply))
-            await convs.update_one({"id": cid}, {"$set": {"updated_at": done}})
-            yield "event: completed\ndata: " + json.dumps(
-                {"conversation_id": cid, "title": conv["title"], "message": reply},
-                ensure_ascii=False) + "\n\n"
+                yield _sse_event("run.started", {
+                    "run_id": run_id, "conversation_id": body.conversation_id})
+                while True:
+                    try:
+                        event_type, data = await asyncio.wait_for(
+                            queue.get(), timeout=0.5)
+                    except asyncio.TimeoutError:
+                        # Client went away: cancel model/tools instead of
+                        # running to completion for nobody.
+                        try:
+                            disconnected = await request.is_disconnected()
+                        except Exception:
+                            disconnected = False
+                        if disconnected:
+                            task.cancel()
+                            break
+                        if task.done() and queue.empty():
+                            break
+                        if time.time() - last_sent > 15:
+                            last_sent = time.time()
+                            yield ": ping\n\n"
+                        continue
+                    last_sent = time.time()
+                    yield _sse_event(event_type, data)
+                    if event_type == "text.delta":
+                        yield _sse_event("delta", {"text": data.get("text") or ""})
+                    elif event_type == "run.completed":
+                        yield _sse_event("completed", {
+                            key: data.get(key) for key in
+                            ("conversation_id", "title", "message")})
+                        break
+                    elif event_type == "run.failed":
+                        yield _sse_event("error", {
+                            "detail": data.get("detail") or "Erro ao falar com a Mi"})
+                        break
+            finally:
+                if not task.done():
+                    task.cancel()
 
-        return StreamingResponse(events(), media_type="text/event-stream",
-                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+        return StreamingResponse(
+            events(), media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no",
+                     "X-MI-Run-Id": run_id})
 
-    @api_router.post("/mi/chat")
-    async def mi_chat(body: ChatBody, request: Request, payload: dict = Depends(require_admin)):
+    @api_router.post("/mi/chat/stream/{run_id}/cancel")
+    async def mi_chat_stream_cancel(run_id: str, payload: dict = Depends(require_admin)):
+        """Cancel an in-flight streaming run; only its owner can."""
+        entry = _stream_runs.get(run_id)
+        if entry is None or entry.get("email") != payload["email"]:
+            raise HTTPException(status_code=404, detail="Execução não encontrada")
+        if entry["task"].done():
+            return {"ok": True, "run_id": run_id, "status": "finished"}
+        entry["task"].cancel()
+        return {"ok": True, "run_id": run_id, "status": "cancelling"}
+
+    async def _mi_chat_impl(body: ChatBody, request: Request, payload: dict,
+                            emit=None, run_id=None):
+        """Full MI chat logic shared by POST /mi/chat and the SSE stream.
+
+        ``emit`` is an optional async callable(event_type, data); when given,
+        model rounds stream (status/text.delta/tool.*/approval.required/
+        artifact.created) and the caller adds run.started/completed/failed.
+        Without it the behaviour and payload are exactly the legacy ones,
+        plus an internal "usage" key the non-streaming endpoint strips.
+        """
         text = (body.message or "").strip()
         if not text:
             raise HTTPException(status_code=400, detail="Mensagem vazia")
@@ -658,8 +878,32 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
             conv = {"id": str(uuid.uuid4()), "user_email": email, "title": text[:60], "created_at": now, "updated_at": now}
             await convs.insert_one(dict(conv))
         cid = conv["id"]
-        run_id = (body.request_id or str(uuid.uuid4()))[:64]
-        await _emit_progress(run_id, email, cid, "received", "Solicitação recebida", "A MI recebeu sua mensagem.")
+        run_id = run_id or (body.request_id or str(uuid.uuid4()))[:64]
+        _emitted_artifact_ids = set()
+
+        async def progress(stage, label, detail="", status="running"):
+            await _emit_progress(run_id, email, cid, stage, label, detail, status=status)
+            if emit is not None:
+                await emit("status", {"run_id": run_id, "stage": stage, "label": label,
+                                      "detail": detail, "status": status,
+                                      "collapsible": True})
+
+        async def _emit_new_artifacts():
+            if emit is None:
+                return
+            try:
+                artifacts = list(ctx.artifacts)
+            except (NameError, UnboundLocalError):
+                return
+            fresh = [m for m in artifacts if m.get("id") not in _emitted_artifact_ids]
+            _emitted_artifact_ids.update(m.get("id") for m in fresh)
+            for meta in fresh:
+                await emit("artifact.created", {
+                    "run_id": run_id, "artifact": meta,
+                    "artifact_id": meta.get("id"),
+                    "file_name": meta.get("file_name"),
+                    "url": meta.get("download_url")})
+        await progress("received", "Solicitação recebida", "A MI recebeu sua mensagem.")
 
         # Novos manuais já entram no upload; isto é só rede de segurança (10 min).
         if time.time() - _index_state["last_check"] > 600:
@@ -683,30 +927,32 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
             has_photos=bool(body.photo_ids),
         ):
             try:
-                response = await muse.create_chat_response(
+                response = await _model_response(
                     [{"role": "user", "content": text}],
                     FAST_INSTRUCTIONS,
                     tools=None,
                     max_output_tokens=1200,
                     reasoning_effort="minimal",
+                    emit=emit, run_id=run_id,
                 )
             except muse.MuseConfigurationError as e:
-                await _emit_progress(run_id, email, cid, "error", "Meta Muse indisponível", str(e), status="error")
+                await progress("error", "Meta Muse indisponível", str(e), status="error")
                 raise HTTPException(status_code=424, detail=str(e))
             except muse.MuseAPIError as e:
-                await _emit_progress(run_id, email, cid, "error", "Falha na comunicação com Meta Muse", str(e), status="error")
+                await progress("error", "Falha na comunicação com Meta Muse", str(e), status="error")
                 raise HTTPException(status_code=502, detail=str(e))
             answer = (response.get("message") or "").strip()
             if not answer:
                 raise HTTPException(status_code=502, detail="A Meta não retornou uma resposta utilizável.")
             logger.info("[MI Muse] caminho rápido usage=%s", response.get("usage") or {})
-            await _emit_progress(run_id, email, cid, "completed", "Resposta concluída", "", status="completed")
+            await progress("completed", "Resposta concluída", "", status="completed")
             done = datetime.now(timezone.utc).isoformat()
             reply = {"id": str(uuid.uuid4()), "conversation_id": cid, "role": "assistant",
                      "content": answer, "actions": [], "progress": [], "created_at": done}
             await msgs.insert_one(dict(reply))
             await convs.update_one({"id": cid}, {"$set": {"updated_at": done}})
-            return {"conversation_id": cid, "title": conv["title"], "message": reply}
+            return {"conversation_id": cid, "title": conv["title"], "message": reply,
+                    "usage": response.get("usage") or {}}
 
         conv_photos = [p async for m in msgs.find({"conversation_id": cid, "role": "user"}, {"photo_ids": 1}).sort("created_at", 1)
                        for p in (m.get("photo_ids") or [])][-8:]
@@ -726,7 +972,7 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
         if manual_attachment_blocked:
             logger.warning("[MI] Anexo identificado como manual técnico; conteúdo não enviado ao Meta Muse.")
             attach = None
-        await _emit_progress(run_id, email, cid, "context", "Preparando contexto", "Carregando memória, anexos e dados necessários do sistema.")
+        await progress("context", "Preparando contexto", "Carregando memória, anexos e dados necessários do sistema.")
         memories = await mi_memory.MemoryService(
             mi_memory.MongoMemoryStore(mongo_db)).relevant(email, text)
         receipts_txt = await mi_agent.read_receipts(body.photo_ids) if body.photo_ids else ""
@@ -774,7 +1020,7 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
                 continue
             safe_history.append(f"Usuário: {historic_text[:800]}")
         hist_txt = "\n".join(safe_history[-6:])
-        await _emit_progress(run_id, email, cid, "context_ready", "Contexto preparado", f"{len(os_hits)} OS(s) relacionadas e dados de roteiros verificados.")
+        await progress("context_ready", "Contexto preparado", f"{len(os_hits)} OS(s) relacionadas e dados de roteiros verificados.")
         prompt = (
             f"Data de hoje: {datetime.now().strftime('%d/%m/%Y')}\n\n"
             + ("## Memória permanente (fatos que o usuário pediu para lembrar)\n" + "\n".join(f"- {m['fact']}" for m in memories) + "\n\n" if memories else "")
@@ -801,15 +1047,18 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
         # Só os grupos necessários são oferecidos; manuais técnicos nunca
         # entram no prompt nem nas ferramentas enviadas à Meta.
         muse_tools = mi_capabilities.tools_for_groups(groups, mi_tools.MASTERMAQ_TOOLS) if use_tools else None
-        await _emit_progress(run_id, email, cid, "reasoning", "Analisando com Meta Muse", "A MI está interpretando a solicitação e decidindo se precisa consultar ferramentas.")
+        await progress("reasoning", "Analisando com Meta Muse", "A MI está interpretando a solicitação e decidindo se precisa consultar ferramentas.")
+        usage_total = {}
         try:
-            response = await muse.create_chat_response(
+            response = await _model_response(
                 [{"role": "user", "content": prompt}],
                 instructions,
                 tools=muse_tools,
                 max_output_tokens=cfg.max_output_tokens,
                 reasoning_effort="low",
+                emit=emit, run_id=run_id,
             )
+            usage_total = _merge_usage(usage_total, response.get("usage"))
             rounds = 0
             while response.get("function_calls") and rounds < cfg.max_tool_rounds:
                 if not response.get("response_id"):
@@ -821,27 +1070,45 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
                     if not call.get("call_id") or not call.get("name"):
                         raise muse.MuseAPIError("A Meta retornou uma chamada de ferramenta incompleta.")
                     tool_name = call.get("name") or ""
-                    await _emit_progress(run_id, email, cid, "tool", f"Consultando {tool_labels.get(tool_name, 'o sistema')}", f"Ferramenta: {tool_name}.")
+                    await progress("tool", f"Consultando {tool_labels.get(tool_name, 'o sistema')}", f"Ferramenta: {tool_name}.")
+                async def _dispatch(call):
+                    started_at = time.time()
+                    if emit is not None:
+                        await emit("tool.started", {
+                            "run_id": run_id, "tool": call["name"], "name": call["name"],
+                            "call_id": call.get("call_id"),
+                            "label": f"Consultando {tool_labels.get(call['name'], 'o sistema')}"})
+                    result = await mi_tools.dispatch(
+                        ctx, call["name"], call.get("arguments") or {})
+                    if emit is not None:
+                        await emit("tool.finished", {
+                            "run_id": run_id, "tool": call["name"], "name": call["name"],
+                            "call_id": call.get("call_id"), "ok": _tool_result_ok(result),
+                            "duration_ms": int((time.time() - started_at) * 1000)})
+                        await _emit_new_artifacts()
+                    return result
+
                 if all((c.get("name") in READ_ONLY_TOOLS) for c in calls):
                     # Independent reads run in parallel, preserving call order.
-                    results = await asyncio.gather(*[
-                        mi_tools.dispatch(ctx, c["name"], c.get("arguments") or {}) for c in calls
-                    ])
+                    results = await asyncio.gather(*[_dispatch(c) for c in calls])
                     outputs = [{"call_id": c["call_id"], "output": r} for c, r in zip(calls, results)]
                 else:
                     # Actions/proposals stay sequential and approval-gated.
                     for call in calls:
-                        result = await mi_tools.dispatch(ctx, call["name"], call.get("arguments") or {})
+                        result = await _dispatch(call)
                         outputs.append({"call_id": call["call_id"], "output": result})
                 rounds += 1
-                response = await muse.continue_chat_response(
-                    response["response_id"], outputs,
-                    instructions=instructions,
+                response = await _model_response(
+                    [], instructions,
                     tools=muse_tools,
                     max_output_tokens=cfg.max_output_tokens,
                     reasoning_effort="low",
+                    emit=emit, run_id=run_id,
+                    previous_response_id=response["response_id"],
+                    tool_outputs=outputs,
                 )
-            await _emit_progress(run_id, email, cid, "synthesis", "Organizando os resultados", "A MI está consolidando as respostas das consultas.")
+                usage_total = _merge_usage(usage_total, response.get("usage"))
+            await progress("synthesis", "Organizando os resultados", "A MI está consolidando as respostas das consultas.")
             answer = (response.get("message") or "").strip()
             if response.get("status") == "incomplete":
                 answer = answer or "A resposta da MI ficou incompleta. Tente novamente com uma solicitação menor."
@@ -853,17 +1120,17 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
                 raise muse.MuseAPIError("A Meta não retornou uma resposta utilizável.")
             logger.info("[MI Muse] %s rodada(s) de ferramentas usage=%s", rounds, response.get("usage") or {})
         except muse.MuseConfigurationError as e:
-            await _emit_progress(run_id, email, cid, "error", "Meta Muse indisponível", str(e), status="error")
+            await progress("error", "Meta Muse indisponível", str(e), status="error")
             raise HTTPException(status_code=424, detail=str(e))
         except muse.MuseAPIError as e:
-            await _emit_progress(run_id, email, cid, "error", "Falha na comunicação com Meta Muse", str(e), status="error")
+            await progress("error", "Falha na comunicação com Meta Muse", str(e), status="error")
             raise HTTPException(status_code=502, detail=str(e))
 
         answer, acts = mi_agent.parse_actions(answer)
         acts = acts + ctx.proposed
         actions = []
         if acts:
-            await _emit_progress(run_id, email, cid, "approval", "Preparando ações e aprovações", f"{len(acts)} ação(ões) identificada(s); nenhuma ação sensível será executada sem autorização.")
+            await progress("approval", "Preparando ações e aprovações", f"{len(acts)} ação(ões) identificada(s); nenhuma ação sensível será executada sem autorização.")
         for a in acts:
             aid = str(uuid.uuid4())
             if a["type"] == "remember":
@@ -904,16 +1171,35 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
                                                          "status": "pending", "created_at": now})
                 actions.append({"id": aid, "type": a["type"], "summary": mi_agent.summarize(a), "status": "pending"})
 
+        if emit is not None:
+            for card in actions:
+                if card.get("status") == "pending":
+                    await emit("approval.required", {
+                        "run_id": run_id, "action": card,
+                        "action_id": card.get("id"),
+                        "action_type": card.get("type"),
+                        "summary": card.get("summary")})
+                elif card.get("type") == "pdf" and card.get("url"):
+                    await emit("artifact.created", {
+                        "run_id": run_id, "artifact_id": card.get("id"),
+                        "file_name": card.get("summary"), "url": card.get("url")})
+            await _emit_new_artifacts()
         for meta in ctx.artifacts:
             actions.append({"id": meta["id"], "type": "artifact",
                             "summary": f"Arquivo gerado: {meta['file_name']}",
                             "status": "done", "artifact_id": meta["id"],
                             "url": meta["download_url"]})
-        await _emit_progress(run_id, email, cid, "completed", "Resposta concluída", "A MI terminou esta etapa e registrou a resposta.", status="completed")
+        await progress("completed", "Resposta concluída", "A MI terminou esta etapa e registrou a resposta.", status="completed")
         progress_doc = await progress_col.find_one({"id": run_id, "user_email": email}, {"_id": 0, "events": 1}) or {}
         done = datetime.now(timezone.utc).isoformat()
         reply = {"id": str(uuid.uuid4()), "conversation_id": cid, "role": "assistant", "content": answer,
                  "actions": actions, "progress": progress_doc.get("events") or [], "created_at": done}
         await msgs.insert_one(dict(reply))
         await convs.update_one({"id": cid}, {"$set": {"updated_at": done}})
-        return {"conversation_id": cid, "title": conv["title"], "message": reply}
+        return {"conversation_id": cid, "title": conv["title"], "message": reply,
+                "usage": usage_total}
+
+    @api_router.post("/mi/chat")
+    async def mi_chat(body: ChatBody, request: Request, payload: dict = Depends(require_admin)):
+        result = await _mi_chat_impl(body, request, payload)
+        return {key: result[key] for key in ("conversation_id", "title", "message")}

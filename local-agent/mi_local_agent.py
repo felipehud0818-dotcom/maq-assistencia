@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import sys
 import time
 import logging
 import threading
@@ -16,10 +17,24 @@ from PIL import Image, ImageDraw
 import httpx
 from playwright.sync_api import sync_playwright
 
-AGENT_VERSION = "2.0-hybrid"
+# Build opcional com Chromium embutido (build_installer.ps1 -BundleChromium):
+# o Playwright procura os navegadores dentro do pacote congelado.
+if getattr(sys, "frozen", False):
+    _bundled_browsers = Path(getattr(sys, "_MEIPASS", "")) / "ms-playwright"
+    if _bundled_browsers.is_dir():
+        os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH",
+                              str(_bundled_browsers))
+
+try:
+    import mi_agent_update as agent_update
+except ImportError:  # pacote .zip antigo sem o módulo: segue sem auto-update
+    agent_update = None
+
+AGENT_VERSION = "2.1.0"
 CAPABILITIES = {
     "hybrid": True, "structured_snapshot": True, "downloads": True,
     "uploads": True, "tabs": True, "screenshot": True,
+    "auto_update": agent_update is not None, "tray_diagnostics": True,
 }
 if os.name == "nt":
     LOG_DIR = Path(os.path.expandvars(os.path.join("%LOCALAPPDATA%", "Mastermaq", "MI")))
@@ -33,22 +48,39 @@ logging.basicConfig(
 )
 log = logging.getLogger("mi-local-agent")
 STOP_EVENT = threading.Event()
+TASK_ACTIVE = threading.Event()
 TRAY_ICON = None
+AGENT_STATE = "Iniciando"
+UPDATE_STATE = {"last_check": None, "available": None, "staged": None,
+                "error": None}
+_UPDATE_LOCK = threading.Lock()
+
+
+def _install_dir() -> Path:
+    """Pasta do programa: ao lado do .exe (PyInstaller) ou do script."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+def _load_config() -> dict:
+    try:
+        data = json.loads((_install_dir() / "mi-agent-config.json")
+                          .read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
 
 def _backend_url() -> str:
-    """Env wins; then mi-agent-config.json beside this script (injected into
-    the downloaded package); then the production default for old installs."""
+    """Env wins; then mi-agent-config.json beside the exe/script (injected
+    into the downloaded package/installer); then the production default."""
     env = (os.getenv("MI_BACKEND_URL") or "").strip()
     if env:
         return env.rstrip("/")
-    try:
-        config = json.loads((Path(__file__).resolve().parent / "mi-agent-config.json")
-                            .read_text(encoding="utf-8"))
-        url = str(config.get("backend_url") or "").strip()
-        if url:
-            return url.rstrip("/")
-    except Exception:
-        pass
+    url = str(_load_config().get("backend_url") or "").strip()
+    if url:
+        return url.rstrip("/")
     return "https://mastermaq-system.online"
 
 
@@ -58,9 +90,24 @@ HEARTBEAT_SECONDS = max(5, int(os.getenv("MI_AGENT_HEARTBEAT_SECONDS", "15")))
 _LOCK_HANDLE = None
 
 
+_MUTEX_HANDLE = None
+
+
 def acquire_single_instance() -> bool:
-    """File lock so setup/start/autostart cannot run duplicate agents."""
-    global _LOCK_HANDLE
+    """Named mutex (Windows) + file lock: setup/start/autostart cannot run
+    duplicate agents. The installer uses the same mutex (AppMutex) to ask
+    for the agent to close before replacing the exe."""
+    global _LOCK_HANDLE, _MUTEX_HANDLE
+    if os.name == "nt":
+        try:
+            import ctypes
+            handle = ctypes.windll.kernel32.CreateMutexW(
+                None, False, "MastermaqMIAgent")
+            if not handle or ctypes.windll.kernel32.GetLastError() == 183:
+                return False  # ERROR_ALREADY_EXISTS
+            _MUTEX_HANDLE = handle
+        except Exception:
+            pass  # o lock de arquivo abaixo continua valendo
     lock_path = LOG_DIR / "agent.lock"
     handle = open(lock_path, "a+")
     try:
@@ -153,8 +200,69 @@ def _tray_image():
     return image
 
 
+def _notify(message, title="Mastermaq MI"):
+    if TRAY_ICON:
+        try:
+            TRAY_ICON.notify(message, title)
+        except Exception:
+            pass
+
+
 def _tray_status(icon, _item):
-    icon.notify("O agente está ativo. Ele só chama o Meta Muse quando recebe uma tarefa.", "Mastermaq MI")
+    icon.notify(
+        f"Versão {AGENT_VERSION} — {AGENT_STATE}. "
+        "Ele só chama o Meta Muse quando recebe uma tarefa.",
+        "Mastermaq MI")
+
+
+def _open_path(path: Path):
+    try:
+        if os.name == "nt":
+            os.startfile(str(path))  # noqa: S606 (pasta de logs do próprio agente)
+        else:
+            import subprocess
+            subprocess.Popen(["xdg-open", str(path)])
+    except Exception:
+        log.exception("Não foi possível abrir %s", path)
+
+
+def _tray_open_logs(_icon, _item):
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    _open_path(LOG_DIR)
+
+
+def _tray_open_log_file(_icon, _item):
+    log_file = LOG_DIR / "agent.log"
+    _open_path(log_file if log_file.is_file() else LOG_DIR)
+
+
+def _tray_check_update(icon, _item):
+    threading.Thread(target=_check_for_update, kwargs={"manual": True},
+                     daemon=True, name="mi-update-manual").start()
+    icon.notify("Verificando atualização…", "Mastermaq MI")
+
+
+def _previous_exe():
+    if agent_update is None or not getattr(sys, "frozen", False):
+        return None
+    prev = agent_update.previous_exe_path(Path(sys.executable))
+    return prev if prev.is_file() else None
+
+
+def _tray_rollback(icon, _item):
+    if _previous_exe() is None:
+        icon.notify("Não há versão anterior guardada.", "Mastermaq MI")
+        return
+    try:
+        agent_update.rollback(Path(sys.executable))
+    except Exception as exc:
+        log.exception("Rollback falhou")
+        icon.notify(f"Não foi possível restaurar: {exc}"[:200], "Mastermaq MI")
+        return
+    icon.notify("Restaurando a versão anterior; o agente vai reiniciar.",
+                "Mastermaq MI")
+    STOP_EVENT.set()
+    icon.stop()
 
 
 def _tray_exit(icon, _item):
@@ -165,8 +273,17 @@ def _tray_exit(icon, _item):
 def start_tray():
     global TRAY_ICON
     menu = pystray.Menu(
-        pystray.MenuItem("Status: agente ativo", _tray_status, enabled=False),
+        pystray.MenuItem(lambda _item: f"Status: {AGENT_STATE} (v{AGENT_VERSION})",
+                         _tray_status, enabled=False),
         pystray.MenuItem("Sobre consumo de IA", _tray_status),
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem("Abrir pasta de logs", _tray_open_logs),
+        pystray.MenuItem("Abrir arquivo de log", _tray_open_log_file),
+        pystray.MenuItem("Verificar atualização", _tray_check_update,
+                         visible=lambda _item: agent_update is not None),
+        pystray.MenuItem("Restaurar versão anterior", _tray_rollback,
+                         visible=lambda _item: _previous_exe() is not None),
+        pystray.Menu.SEPARATOR,
         pystray.MenuItem("Encerrar agente", _tray_exit),
     )
     TRAY_ICON = pystray.Icon("MastermaqMI", _tray_image(), "Mastermaq MI — Conectando", menu)
@@ -174,11 +291,104 @@ def start_tray():
 
 
 def set_tray_title(value):
+    global AGENT_STATE
+    AGENT_STATE = value
     if TRAY_ICON:
         try:
             TRAY_ICON.title = "Mastermaq MI — " + value
         except Exception:
             pass
+
+
+# --- Auto-update -------------------------------------------------------------
+# Verifica o manifesto, baixa com SHA-256 e aplica só com o agente ocioso.
+# O token continua no Gerenciador de Credenciais; nada aqui o lê ou move.
+
+def _update_config():
+    if agent_update is None:
+        return None
+    return agent_update.load_update_config(config=_load_config(),
+                                           backend_url=BASE)
+
+
+def _apply_staged_update(staged: Path, version: str):
+    """Espera ficar ocioso, lança o auxiliar de troca e encerra."""
+    while TASK_ACTIVE.is_set() and not STOP_EVENT.wait(5):
+        pass
+    if STOP_EVENT.is_set():
+        return
+    log.info("Aplicando atualização para %s (agente ocioso).", version)
+    _notify(f"Atualizando o agente MI para a versão {version}; "
+            "ele reinicia em seguida.")
+    agent_update.launch_apply_helper(staged, Path(sys.executable))
+    STOP_EVENT.set()
+    if TRAY_ICON:
+        try:
+            TRAY_ICON.stop()
+        except Exception:
+            pass
+
+
+def _check_for_update(manual: bool = False):
+    config = _update_config()
+    if config is None or not config.enabled:
+        if manual:
+            _notify("Atualização automática desativada ou sem manifesto "
+                    "configurado.")
+        return None
+    if not _UPDATE_LOCK.acquire(blocking=False):
+        return None
+    try:
+        UPDATE_STATE["last_check"] = time.time()
+        manifest = agent_update.check_for_update(
+            config.manifest_url, AGENT_VERSION)
+        if manifest is None:
+            UPDATE_STATE.update(available=None, error=None)
+            if manual:
+                _notify(f"O agente já está na versão mais recente "
+                        f"({AGENT_VERSION}).")
+            return None
+        UPDATE_STATE["available"] = manifest.version
+        log.info("Atualização disponível: %s -> %s",
+                 AGENT_VERSION, manifest.version)
+        staged = agent_update.download_and_stage(
+            manifest, LOG_DIR / "updates")
+        UPDATE_STATE["staged"] = str(staged)
+        UPDATE_STATE["error"] = None
+        if config.mode == "notify" or not getattr(sys, "frozen", False):
+            _notify(f"Versão {manifest.version} baixada e verificada. "
+                    "Ela será aplicada na próxima instalação/atualização "
+                    "manual." if not getattr(sys, "frozen", False) else
+                    f"Versão {manifest.version} baixada e verificada; "
+                    "aguardando aplicação.")
+            return manifest
+        threading.Thread(target=_apply_staged_update,
+                         args=(staged, manifest.version), daemon=True,
+                         name="mi-update-apply").start()
+        return manifest
+    except Exception as exc:
+        UPDATE_STATE["error"] = str(exc)[:300]
+        log.warning("Verificação de atualização falhou: %s", exc)
+        if manual:
+            _notify(f"Não foi possível verificar atualização: {exc}"[:220])
+        return None
+    finally:
+        _UPDATE_LOCK.release()
+
+
+def _update_loop():
+    config = _update_config()
+    if config is None or not config.enabled:
+        log.info("Auto-update desativado (sem manifesto ou modo off).")
+        return
+    log.info("Auto-update ativo: manifesto %s, modo %s, a cada %ss.",
+             config.manifest_url, config.mode, config.check_interval_seconds)
+    if STOP_EVENT.wait(120):  # não compete com a largada/pareamento
+        return
+    while not STOP_EVENT.is_set():
+        _check_for_update()
+        if STOP_EVENT.wait(config.check_interval_seconds):
+            return
 
 
 def _safe_title(page) -> str:
@@ -606,6 +816,8 @@ def run():
     headers = {"Authorization": "Bearer " + token}
     threading.Thread(target=_heartbeat_loop, args=(headers,), daemon=True,
                      name="mi-heartbeat").start()
+    threading.Thread(target=_update_loop, daemon=True,
+                     name="mi-update").start()
     driver = None
     start_tray()
     set_tray_title("Iniciando")
@@ -623,6 +835,7 @@ def run():
                         continue
 
                     tid = task["id"]
+                    TASK_ACTIVE.set()
                     set_tray_title("Executando tarefa")
                     log.info("Tarefa recebida: %s", tid)
                     # Approved resume executes pending actions; orphan resume
@@ -707,6 +920,7 @@ def run():
                     set_tray_title("Reconectando")
                     STOP_EVENT.wait(5)
                 finally:
+                    TASK_ACTIVE.clear()
                     if driver:
                         driver.close()
                         driver = None
@@ -720,4 +934,12 @@ def run():
         log.info("Agente MI encerrado.")
 
 if __name__ == "__main__":
+    if "--apply-update" in sys.argv:
+        # Processo auxiliar de troca: sem bandeja, sem pareamento, sem lock
+        # de instância única (quem sai é o agente atual).
+        raise SystemExit(agent_update.run_apply_cli(sys.argv[1:])
+                         if agent_update is not None else 2)
+    if "--version" in sys.argv:
+        print(AGENT_VERSION)
+        raise SystemExit(0)
     run()

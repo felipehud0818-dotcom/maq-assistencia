@@ -35,6 +35,12 @@ class ToolContext:
     finance_unlocked: bool = False
     proposed: list = field(default_factory=list)
     artifacts: list = field(default_factory=list)
+    # Subagentes (mi_subagents): profundidade atual (0 = MI principal),
+    # run sob a qual delegar (run pai das filhas) e grupos permitidos
+    # (None = sem restrição, comportamento atual da MI principal).
+    subagent_depth: int = 0
+    parent_run_id: object = None
+    allowed_groups: object = None
 
 
 def _s(v):
@@ -253,6 +259,15 @@ async def dispatch(ctx: ToolContext, name: str, args) -> str:
     try:
         if not handler:
             raise ValueError(f"ferramenta desconhecida: {name}")
+        # Defesa em profundidade: contexto de subagente (profundidade > 0)
+        # nunca executa ação sensível nem manuais, mesmo se chamado fora
+        # do dispatch restrito de mi_subagents.
+        if int(getattr(ctx, "subagent_depth", 0) or 0) > 0 and name != "delegar_subagentes":
+            import mi_subagents
+            if name not in mi_subagents.READ_ONLY_TOOLS:
+                raise ValueError(
+                    "Subagente não executa ação sensível; o pedido deve "
+                    "voltar para aprovação do usuário.")
         res = {"ok": True, "data": await handler(ctx, args)}
     except Exception as e:
         logger.warning(f"[Mi tool] {name} falhou: {e!r}")
