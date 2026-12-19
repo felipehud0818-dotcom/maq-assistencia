@@ -539,9 +539,17 @@ async def api_health():
 
 def _git_version_info():
     """Commit/branch from deploy env or the local .git directory. No secrets."""
-    commit = (os.environ.get("GIT_COMMIT_SHA") or os.environ.get("APP_COMMIT_SHA")
+    commit = (os.environ.get("GIT_COMMIT_SHA")
+              or os.environ.get("RAILWAY_GIT_COMMIT_SHA")
+              or os.environ.get("VERCEL_GIT_COMMIT_SHA")
+              or os.environ.get("RENDER_GIT_COMMIT")
+              or os.environ.get("APP_COMMIT_SHA")
               or os.environ.get("SOURCE_COMMIT") or "").strip()
-    branch = (os.environ.get("GIT_BRANCH") or os.environ.get("APP_BRANCH") or "").strip()
+    branch = (os.environ.get("GIT_BRANCH")
+              or os.environ.get("RAILWAY_GIT_BRANCH")
+              or os.environ.get("VERCEL_GIT_COMMIT_REF")
+              or os.environ.get("RENDER_GIT_BRANCH")
+              or os.environ.get("APP_BRANCH") or "").strip()
     if not commit or not branch:
         try:
             git_dir = Path(__file__).resolve().parent.parent / ".git"
@@ -577,6 +585,9 @@ async def api_version():
         "mi_model": (os.environ.get("META_MUSE_MODEL") or "muse-spark-1.3").strip(),
         "mi_local_agent_routes": True,
         "mi_chat_streaming": True,
+        "mi_persistent_browser": True,
+        "mi_task_checkpoint": True,
+        "mi_min_agent_version": "2.3.0",
     }
 
 

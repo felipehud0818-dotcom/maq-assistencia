@@ -1111,7 +1111,30 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
             await progress("synthesis", "Organizando os resultados", "A MI está consolidando as respostas das consultas.")
             answer = (response.get("message") or "").strip()
             if response.get("status") == "incomplete":
-                answer = answer or "A resposta da MI ficou incompleta. Tente novamente com uma solicitação menor."
+                # Continua automaticamente com orçamento maior; nunca
+                # pede ao usuário para reduzir/dividir a solicitação.
+                for _retry in range(2):
+                    response = await _model_response(
+                        [{"role": "user", "content":
+                          "Sua resposta anterior ficou incompleta. "
+                          "Continue exatamente de onde parou e conclua."}],
+                        instructions, tools=[],
+                        max_output_tokens=min(16000,
+                                              cfg.max_output_tokens * 2),
+                        reasoning_effort="low", emit=emit, run_id=run_id,
+                        previous_response_id=response["response_id"])
+                    usage_total = _merge_usage(
+                        usage_total, response.get("usage"))
+                    piece = (response.get("message") or "").strip()
+                    if piece:
+                        answer = (answer + "\n" + piece).strip() \
+                            if answer else piece
+                    if response.get("status") != "incomplete":
+                        break
+                if response.get("status") == "incomplete" and not answer:
+                    answer = ("A MI não conseguiu concluir esta resposta "
+                              "agora. Peça 'continua' que eu sigo de onde "
+                              "parei, sem você precisar repetir o pedido.")
             elif response.get("function_calls"):
                 answer = answer or "A MI atingiu o limite de consultas desta resposta. Peça para continuar."
             if not answer and ctx.proposed:

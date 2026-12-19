@@ -30,12 +30,13 @@ try:
 except ImportError:  # pacote .zip antigo sem o módulo: segue sem auto-update
     agent_update = None
 
-AGENT_VERSION = "2.2.0"
+AGENT_VERSION = "2.3.0"
 CAPABILITIES = {
     "hybrid": True, "structured_snapshot": True, "downloads": True,
     "uploads": True, "tabs": True, "screenshot": True,
     "auto_update": agent_update is not None, "tray_diagnostics": True,
     "login_wait": True, "login_session": True, "vault_fill": True,
+    "persistent_browser": True, "task_checkpoint": True,
 }
 LOGIN_WAIT_MESSAGE = (
     "Faça login na janela aberta do navegador e clique em "
@@ -58,6 +59,7 @@ TASK_ACTIVE = threading.Event()
 # persistent profile are single-owner).
 TRAY_LOGIN_REQUEST = threading.Event()
 TRAY_LOGIN_URL = {"url": ""}
+TRAY_CLOSE_BROWSER_REQUEST = threading.Event()
 TRAY_ICON = None
 AGENT_STATE = "Iniciando"
 UPDATE_STATE = {"last_check": None, "available": None, "staged": None,
@@ -140,7 +142,8 @@ def _heartbeat_loop(headers):
             with httpx.Client(headers=headers) as client:
                 api(client, "POST", "/api/mi-local-agent/heartbeat", timeout=15,
                     json={"capabilities": CAPABILITIES,
-                          "agent_version": AGENT_VERSION})
+                          "agent_version": AGENT_VERSION,
+                          "browser_session": BROWSER_SESSION.status()})
         except Exception:
             log.warning("Heartbeat falhou; tentando novamente no próximo ciclo.")
 PROFILE = Path(os.path.expandvars(os.getenv("MI_AGENT_PROFILE_DIR", os.path.join(os.path.expandvars("%LOCALAPPDATA%"), "Mastermaq", "MI", "ChromeProfile"))))
@@ -274,6 +277,17 @@ def _tray_rollback(icon, _item):
     icon.stop()
 
 
+def _tray_close_browser(icon, _item):
+    """Explicit user request: the ONLY tray path that closes the browser."""
+    if TASK_ACTIVE.is_set():
+        icon.notify("A MI está executando uma tarefa; o navegador fica "
+                    "aberto até ela terminar ou ser cancelada.",
+                    "Mastermaq MI")
+        return
+    TRAY_CLOSE_BROWSER_REQUEST.set()
+    icon.notify("Fechando o navegador da MI a seu pedido.", "Mastermaq MI")
+
+
 def _tray_exit(icon, _item):
     STOP_EVENT.set()
     icon.stop()
@@ -321,6 +335,7 @@ def start_tray():
                          _tray_status, enabled=False),
         pystray.MenuItem("Sobre consumo de IA", _tray_status),
         pystray.MenuItem("Abrir navegador para login", _tray_open_login),
+        pystray.MenuItem("Fechar navegador da MI", _tray_close_browser),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("Abrir pasta de logs", _tray_open_logs),
         pystray.MenuItem("Abrir arquivo de log", _tray_open_log_file),
@@ -941,6 +956,30 @@ class BrowserDriver:
         return {"ok": True, "action": "vault_fill", "submitted": submitted,
                 "url": self.current_url}
 
+    def reset_task_state(self):
+        self._elements = {}
+        self._dialogs = []
+
+    def set_domains(self, allowed_domains):
+        self.allowed_domains = [str(x).lower().removeprefix("www.")
+                                for x in (allowed_domains or [])]
+
+    def ensure_page(self):
+        """Reuse the open window/tab; only recreate a page the user closed."""
+        if self.is_closed():
+            raise RuntimeError("browser_closed_by_user")
+        try:
+            if self.page.is_closed():
+                pages = [pg for pg in self.context.pages
+                         if not pg.is_closed()]
+                self.page = pages[0] if pages else self.context.new_page()
+        except Exception:
+            pages = self.context.pages
+            if not pages:
+                raise RuntimeError("browser_closed_by_user")
+            self.page = pages[0]
+        return self.page
+
     def close(self, reason: str = "completed"):
         if getattr(self, "_closed", False):
             return
@@ -954,6 +993,88 @@ class BrowserDriver:
             self.play.stop()
         except Exception:
             pass
+
+
+class PersistentBrowserSession:
+    """The MI browser is a resident session, never a per-task window.
+
+    Felipe's rule (19/12/2026): "Ele nunca deve ser fechado." The driver
+    is created once, reused by every task (same window, tabs and logged
+    session), and only closed when the user asks explicitly (tray menu),
+    closes the window manually, or the agent itself stops. Task
+    completion, errors, cancellation and wait expiry NEVER close it.
+    """
+
+    def __init__(self, driver_factory=None):
+        self._factory = driver_factory or BrowserDriver
+        self.driver = None
+        self.opened_at = None
+        self.last_close_reason = ""
+        self.last_task_id = None
+        self._lock = threading.Lock()
+        self._cached = {"open": False, "url": "",
+                        "last_close_reason": "", "persistent": True}
+
+    def _publish(self):
+        # Called only from the main thread (Playwright owner); the
+        # heartbeat thread reads the cached snapshot.
+        driver = self.driver
+        alive = driver is not None and not driver.is_closed()
+        self._cached = {
+            "open": bool(alive),
+            "url": (driver.current_url if alive else "")[:300],
+            "last_close_reason": self.last_close_reason,
+            "persistent": True,
+        }
+
+    def ensure(self, domains=None, task_id=None):
+        with self._lock:
+            if self.driver is not None and not self.driver.is_closed():
+                self.driver.set_domains(domains or [])
+                self.driver.reset_task_state()
+                self.driver.ensure_page()
+                self._publish()
+                self.last_task_id = task_id
+                log.info("Reusando a janela aberta do navegador da MI "
+                         "(tarefa %s).", task_id)
+                return self.driver
+            if self.driver is not None:
+                # Window was open before and is gone: the user (or the OS)
+                # closed it. Record it, then reopen the persistent profile.
+                self.last_close_reason = "closed_by_user"
+                log.warning("Janela do navegador estava fechada "
+                            "(closed_by_user); reabrindo no perfil "
+                            "persistente.")
+                try:
+                    self.driver.close(reason="closed_by_user")
+                except Exception:
+                    pass
+                self.driver = None
+            self.driver = self._factory(domains or [])
+            self.opened_at = time.time()
+            self.last_task_id = task_id
+            self._publish()
+            return self.driver
+
+    def close_explicit(self, reason="closed_by_user_request"):
+        with self._lock:
+            if self.driver is not None:
+                self.driver.close(reason=reason)
+                self.driver = None
+                self.last_close_reason = reason
+                self.opened_at = None
+                self._publish()
+
+    def status(self):
+        return dict(self._cached)
+
+    def refresh_status(self):
+        with self._lock:
+            self._publish()
+        return self.status()
+
+
+BROWSER_SESSION = PersistentBrowserSession()
 
 
 # --- Waiting with the browser window open ----------------------------------
@@ -1041,10 +1162,10 @@ def wait_for_user(client, driver, task_id, *, wait_seconds=600,
                            reason=reason) if task_id else {}
         action = control.get("action")
         if control.get("cancelled") or action == "cancel":
-            _notify("Tarefa cancelada; fechando a janela da MI.")
+            _notify("Tarefa cancelada; a janela continua aberta da MI.")
             return {"outcome": "cancelled", "control": control}
         if action == "denied":
-            _notify("Aprovação negada; fechando a janela da MI sem "
+            _notify("Aprovação negada; a janela continua aberta da MI sem "
                     "executar essa etapa.")
             return {"outcome": "denied", "control": control}
         if action == "vault_fill":
@@ -1091,12 +1212,13 @@ def wait_for_user(client, driver, task_id, *, wait_seconds=600,
                 clear_polls = 0
         if clock() >= deadline:
             log.warning("Espera de %s expirou após %ss; avisando o backend "
-                        "e fechando a janela.", reason,
+                        "e a janela continua aberta.", reason,
                         int(clock() - started))
             if task_id:
                 _control(client, task_id, "expired", reason=reason, url=url)
-            _notify("Tempo de espera esgotado; a janela da MI foi fechada. "
-                    "Retome a tarefa para tentar de novo.")
+            _notify("Tempo de espera esgotado; a tarefa pausou, mas a janela "
+                    "continua aberta. Clique em 'Continuar de onde "
+                    "parou' no painel.")
             return {"outcome": "expired", "control": control}
         sleep(poll_seconds)
     return {"outcome": "stopped", "control": {}}
@@ -1417,6 +1539,12 @@ def run_visual_task(client, driver: BrowserDriver, task: dict, call_id,
             return {"denied": "denied", "expired": "expired",
                     "cancelled": "cancelled",
                     "closed_by_user": "closed_by_user"}.get(outcome, "error")
+        if step.get("retry_observe"):
+            # Incomplete do modelo: backend continua do checkpoint na
+            # mesma janela; só reobserva, sem fechar nem relogar.
+            call_id = None
+            safety_acks = []
+            continue
         if step.get("done"):
             log.info("Tarefa concluída: %s", step.get("message", ""))
             return "error" if step.get("status") == "error" else "completed"
@@ -1455,7 +1583,7 @@ def run_login_session(client, driver: BrowserDriver, task: dict):
     set_tray_title("Login manual — janela aberta")
     _notify("Faça login na janela aberta do navegador. Ela ficará aberta "
             "até você concluir e clicar em 'Já entrei, continuar' no "
-            "painel, fechar a janela ou o tempo esgotar.")
+            "painel. Ela não fecha sozinha.")
     if tid:
         _control(client, tid, "waiting", url=driver.current_url,
                  reason="login_session")
@@ -1501,11 +1629,16 @@ def run():
                 close_reason = "completed"
                 current_tid = None
                 try:
+                    if TRAY_CLOSE_BROWSER_REQUEST.is_set():
+                        TRAY_CLOSE_BROWSER_REQUEST.clear()
+                        BROWSER_SESSION.close_explicit()
+                        driver = None
+                        continue
                     if TRAY_LOGIN_REQUEST.is_set():
                         TRAY_LOGIN_REQUEST.clear()
                         url = TRAY_LOGIN_URL.get("url") or ""
                         TASK_ACTIVE.set()
-                        driver = BrowserDriver([host_of(url)])
+                        driver = BROWSER_SESSION.ensure([host_of(url)])
                         close_reason = run_login_session(client, driver, {
                             "id": None, "url": url,
                             "wait_seconds": max(60, int(os.getenv(
@@ -1535,29 +1668,48 @@ def run():
                                else None)
                     safety_acks = task.get("approved_safety_checks") or []
                     try:
-                        driver = BrowserDriver(task.get("domains") or [])
+                        # Persistent session: reuse the open window, tabs
+                        # and logged session. Never recreate per task.
+                        driver = BROWSER_SESSION.ensure(
+                            task.get("domains") or [], task_id=tid)
                         if task.get("kind") != "login_session":
-                            start_url = ""
-                            pending = task.get("vault_pending") or {}
-                            last = task.get("last_observation") or {}
-                            for candidate in (pending.get("url"),
-                                              last.get("url")):
-                                if candidate and any(
-                                        domain_matches(host_of(candidate), d)
-                                        for d in task.get("domains") or []):
-                                    start_url = candidate
-                                    break
-                            if not start_url and task.get("domains"):
-                                start_url = "https://" + task["domains"][0]
-                            if start_url:
-                                driver.page.goto(
-                                    start_url,
-                                    wait_until="domcontentloaded",
-                                    timeout=30000)
-                                # No validate_page here: a login/SSO
-                                # redirect is handled by the waiting
-                                # logic in the task loop, keeping the
-                                # window open instead of closing it.
+                            current = driver.current_url or ""
+                            already_there = bool(current) and \
+                                current != "about:blank" and any(
+                                    domain_matches(host_of(current), d)
+                                    for d in task.get("domains") or [])
+                            if already_there:
+                                # Same site already open (possibly logged
+                                # in, possibly mid-task): do NOT navigate
+                                # away or restart; observe this page.
+                                log.info("Página já aberta em %s; "
+                                         "continuando sem navegar.",
+                                         host_of(current))
+                                driver.bring_to_front()
+                            else:
+                                start_url = ""
+                                pending = task.get("vault_pending") or {}
+                                last = task.get("last_observation") or {}
+                                checkpoint = task.get("checkpoint") or {}
+                                for candidate in (pending.get("url"),
+                                                  checkpoint.get("last_url"),
+                                                  last.get("url")):
+                                    if candidate and any(
+                                            domain_matches(host_of(candidate), d)
+                                            for d in task.get("domains") or []):
+                                        start_url = candidate
+                                        break
+                                if not start_url and task.get("domains"):
+                                    start_url = "https://" + task["domains"][0]
+                                if start_url:
+                                    driver.page.goto(
+                                        start_url,
+                                        wait_until="domcontentloaded",
+                                        timeout=30000)
+                                    # No validate_page here: a login/SSO
+                                    # redirect is handled by the waiting
+                                    # logic in the task loop, keeping the
+                                    # window open instead of closing it.
                     except Exception as exc:
                         close_reason = "error"
                         api(client, "POST",
@@ -1592,23 +1744,32 @@ def run():
                     STOP_EVENT.wait(5)
                 finally:
                     TASK_ACTIVE.clear()
-                    if driver:
-                        # The ONLY close point for a task window, reached
-                        # after completion/cancel/deny/expiry/error --
-                        # never while waiting for login or approval.
+                    # NEVER close the browser at task end: completion,
+                    # error, cancellation, denial and wait expiry only
+                    # detach the task. The window/session stay open for
+                    # the next task or manual use. Only the user (tray
+                    # menu / closing the window) or agent shutdown closes.
+                    if driver is not None:
+                        try:
+                            driver.set_domains([])
+                            driver.reset_task_state()
+                        except Exception:
+                            pass
+                        state = BROWSER_SESSION.refresh_status()
                         if current_tid:
                             try:
-                                report_close(client, current_tid,
-                                             close_reason)
+                                _control(client, current_tid, "released",
+                                         reason=close_reason,
+                                         url=state.get("url") or "",
+                                         browser_session=state)
                             except Exception:
                                 pass
-                        driver.close(reason=close_reason)
-                        driver = None
+                        log.info("Tarefa encerrada (%s); navegador continua "
+                                 "aberto.", close_reason)
                     if not STOP_EVENT.is_set():
                         set_tray_title("Conectado — aguardando tarefa")
     finally:
-        if driver:
-            driver.close(reason="agent_stopped")
+        BROWSER_SESSION.close_explicit(reason="agent_stopped")
         if TRAY_ICON:
             TRAY_ICON.stop()
         log.info("Agente MI encerrado.")

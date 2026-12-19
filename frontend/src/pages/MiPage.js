@@ -673,9 +673,43 @@ const ConversationList = ({ convs, activeId, onSelect, onNew, onDelete, mobileOp
       </button>
       <button onClick={onRefreshAgent} className="w-full text-[10px] text-gray-500 hover:text-gray-800">Atualizar conexão</button>
       {(agentStatus?.devices || []).map(device => (
-        <div key={device.id} className="border-t border-gray-100 pt-2 text-[10px] text-gray-500">
+        <div key={device.id} className="border-t border-gray-100 pt-2 text-[10px] text-gray-500" data-testid={`mi-agent-device-${device.id}`}>
           {device.name} · {device.active ? "Ativo" : "Revogado"}
+          {device.agent_version ? ` · v${device.agent_version}` : ""}
           {device.active && <button onClick={() => onRevokeDevice(device.id)} className="ml-2 text-red-600 underline">Revogar</button>}
+          {device.browser_session?.open ? (
+            <p className="text-green-700 break-all" data-testid="mi-browser-session-open">
+              Navegador da MI aberto e mantido aberto
+              {device.browser_session.url ? `: ${device.browser_session.url}` : ""}
+            </p>
+          ) : (
+            <p data-testid="mi-browser-session-closed">
+              Navegador da MI fechado
+              {device.browser_session?.last_close_reason
+                ? ` (${device.browser_session.last_close_reason})` : ""}
+              ; ele reabre na próxima tarefa, já no perfil logado.
+            </p>
+          )}
+          {device.agent_outdated && (
+            <p className="text-amber-700 font-medium" data-testid="mi-agent-outdated">
+              Agente desatualizado: esta versão fecha o navegador ao fim
+              da tarefa. Atualize para a v{device.min_agent_version || agentStatus?.min_agent_version || '2.3.0'} ou mais nova.
+            </p>
+          )}
+        </div>
+      ))}
+      {(agentStatus?.resumable_tasks || []).map(task => (
+        <div key={task.id} className="border-t border-blue-200 pt-2 space-y-1" data-testid={`mi-agent-resumable-${task.id}`}>
+          <p className="text-[10px] font-semibold text-blue-800">Tarefa pausada com progresso salvo</p>
+          <p className="text-[10px] text-gray-600 line-clamp-2">{task.summary || task.task}</p>
+          {task.checkpoint?.progress && (
+            <p className="text-[10px] text-gray-500" data-testid="mi-task-progress">{task.checkpoint.progress}</p>
+          )}
+          <button onClick={() => onContinueTask(task.id)}
+            className="w-full rounded px-2 py-1 text-[10px] text-white" style={{ background: NAVY }}
+            data-testid={`mi-agent-resume-${task.id}`}>
+            Continuar de onde parou
+          </button>
         </div>
       ))}
       {(agentStatus?.pending_approvals || []).map(task => (
@@ -715,15 +749,24 @@ const ConversationList = ({ convs, activeId, onSelect, onNew, onDelete, mobileOp
         .filter(task => !(agentStatus?.pending_approvals || []).some(p => p.id === task.id))
         .map(task => (
           <div key={task.id} className="border-t border-amber-200 pt-2 space-y-1" data-testid={`mi-agent-waiting-${task.id}`}>
-            <p className="text-[10px] font-semibold text-amber-800">Aguardando você entrar no navegador</p>
+            <p className="text-[10px] font-semibold text-amber-800">
+              {task.pause_reason === 'login' || task.kind === 'login_session'
+                ? 'Aguardando você entrar no navegador'
+                : 'Tarefa pausada — navegador continua aberto'}
+            </p>
             <p className="text-[10px] text-gray-600 line-clamp-2">
               {task.summary || task.task || 'Faça o login (e MFA/CAPTCHA, se pedir) na janela do agente local e confirme para a MI continuar.'}
             </p>
+            {task.checkpoint?.progress && (
+              <p className="text-[10px] text-gray-500" data-testid="mi-task-progress">{task.checkpoint.progress}</p>
+            )}
             {task.url && <p className="text-[10px] text-gray-500 break-all">{task.url}</p>}
             <button onClick={() => onContinueTask(task.id)} disabled={!!task.resume_requested}
               className="w-full rounded px-2 py-1 text-[10px] text-white disabled:opacity-50" style={{ background: NAVY }}
               data-testid={`mi-agent-continue-${task.id}`}>
-              {task.resume_requested ? 'Continuando…' : 'Já entrei, continuar'}
+              {task.resume_requested ? 'Continuando…'
+                : (task.pause_reason === 'login' || task.kind === 'login_session')
+                  ? 'Já entrei, continuar' : 'Continuar de onde parou'}
             </button>
           </div>
         ))}

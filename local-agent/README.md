@@ -63,8 +63,8 @@ Com o setup instalado, o agente verifica periodicamente (padrão: a cada
 
 ```json
 {
-  "version": "2.2.0",
-  "url": "https://mastermaq-system.online/downloads/mi-agent/mi-agent-2.2.0.exe",
+  "version": "2.3.0",
+  "url": "https://mastermaq-system.online/downloads/mi-agent/mi-agent-2.3.0.exe",
   "sha256": "<sha256 do executável>",
   "notes": "opcional"
 }
@@ -187,3 +187,19 @@ Clique com o botão direito no ícone **Mastermaq MI** perto do relógio:
   continuam exigindo aprovação no painel, também sem fechar a janela.
 - Diálogos do navegador não são confirmados automaticamente; eles são
   registrados e mostrados à MI na próxima observação.
+
+## Navegador persistente e tarefas em etapas (agente 2.3.0)
+
+- O navegador da MI é uma sessão residente: abre uma vez e **nunca é
+  fechado pela MI** — concluir, errar, cancelar ou expirar a espera só
+  desanexa a tarefa. Só fecha se você fechar a janela, usar o menu da
+  bandeja **Fechar navegador da MI** ou encerrar o agente.
+- Tarefas seguintes reusam a mesma janela, abas e sessão logada
+  (ex.: Telecontrol HQ/Hisense). Se a página já estiver no site certo,
+  a MI continua nela sem navegar nem relogar.
+- A MI divide tarefas grandes em etapas sozinha, salva o progresso de
+  cada etapa e mostra "Etapa X de Y" no painel. Resposta incompleta do
+  modelo é continuada automaticamente; se pausar, o botão
+  **Continuar de onde parou** retoma sem repetir etapas concluídas.
+- Agentes anteriores à 2.3.0 fecham o navegador ao fim da tarefa; o
+  painel avisa para atualizar.

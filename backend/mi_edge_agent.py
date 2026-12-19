@@ -287,10 +287,13 @@ def setup_mi_edge_routes(api_router: APIRouter, db, mongo_db, require_admin):
             SESSIONS.pop(t["id"], None)
             final_text = text or "O Muse encerrou sem apresentar uma confirmação verificável."
             completed = s.get("response_status") == "completed" and bool(text)
-            final_status = "done" if completed else "error"
+            final_status = "done" if completed else "paused"
             if not completed:
-                final_text = text or "A resposta do Muse ficou incompleta ou sem confirmação. A tarefa não foi marcada como concluída."
+                final_text = (text or "A MI pausou com o progresso salvo. "
+                              "Clique em 'Continuar de onde parou' para "
+                              "seguir sem repetir etapas.")
             await col.update_one({"id": t["id"]}, {"$set": {"status": final_status, "summary": final_text,
+                                                            "resumable": final_status == "paused",
                                                             "next_action": None, "finished_at": _now(), "updated_at": _now()}})
             full = await col.find_one({"id": t["id"]}, {"_id": 0, "id": 1, "conversation_id": 1})
             await _report_to_chat(mongo_db, full or t, final_text)
@@ -381,7 +384,8 @@ def setup_mi_edge_routes(api_router: APIRouter, db, mongo_db, require_admin):
         s = await _session(t, payload, page)
         if t.get("steps", 0) + 1 >= MAX_STEPS:
             SESSIONS.pop(tid, None)
-            message = "Limite de passos atingido. A tarefa foi pausada; retome em etapas menores."
+            message = ("A tarefa pausou com o progresso salvo. Clique em "
+                       "'Continuar de onde parou' para seguir sem repetir etapas.")
             await col.update_one({"id": tid}, {"$set": {"status": "paused", "pause_reason": "max_steps",
                                                         "summary": message, "updated_at": _now()}})
             return {"task_id": tid, "done": False, "message": message}

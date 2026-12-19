@@ -28,6 +28,8 @@ AGENT_CAPABILITIES = {
     "tabs": True,
     "screenshot": True,
     "structured_snapshot": True,
+    "persistent_browser": True,
+    "task_checkpoint": True,
 }
 
 MAX_OBSERVATION_CHARS = 24000
@@ -196,6 +198,14 @@ Regras:
   browser_screenshot para enxergar a tela.
 - Não repita a mesma ação no mesmo estado; se algo não mudou, mude de
   estratégia ou peça ajuda com browser_ask_user.
+- A tarefa já foi dividida em etapas pela MI. Trabalhe só na etapa atual
+  indicada no contexto; ao concluí-la, chame browser_stage_done com o
+  resumo e os dados/evidências coletados (ex.: linhas de cada página de
+  um relatório) e siga para a próxima etapa na mesma janela. Nunca peça
+  ao usuário para dividir a tarefa e nunca recomece etapas concluídas.
+- A janela do navegador é uma sessão persistente: ela continua aberta e
+  logada entre etapas e tarefas. Não tente fechá-la nem relogar se a
+  sessão já estiver válida.
 """.strip()
 
 
@@ -250,6 +260,13 @@ def browser_tools() -> List[Dict[str, Any]]:
         _tool("browser_screenshot", "Capturar screenshot quando a estrutura não basta.", {}),
         _tool("browser_ask_user", "Pausar e pedir intervenção humana (login, MFA, CAPTCHA, dúvida).",
               {"question": {"type": "string"}}, ["question"]),
+        _tool("browser_stage_done",
+              "Marcar a etapa atual do plano como concluída, com resumo e "
+              "evidências/dados coletados, e avançar para a próxima etapa "
+              "sem encerrar a tarefa nem fechar o navegador.",
+              {"summary": {"type": "string"},
+               "evidence": {"type": "array", "items": {"type": "string"}}},
+              ["summary"]),
         _tool("browser_finish", "Concluir a tarefa com resumo e evidências verificadas.",
               {"summary": {"type": "string"},
                "evidence": {"type": "array", "items": {"type": "string"}}},
@@ -272,6 +289,7 @@ TOOL_TO_ACTION = {
     "browser_tabs": "tabs",
     "browser_screenshot": "screenshot",
     "browser_ask_user": "ask_user",
+    "browser_stage_done": "stage_done",
     "browser_finish": "finish",
 }
 
@@ -319,14 +337,27 @@ def compact_observation(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
                  for t in (raw.get("tabs") or [])[:20] if isinstance(t, dict)],
         "dialogs": [str(d)[:300] for d in (raw.get("dialogs") or [])[:5]],
     }
-    encoded = json.dumps(observation, ensure_ascii=False)
-    if len(encoded) > MAX_OBSERVATION_CHARS:
-        # Shed text first, then elements from the tail.
-        overflow = len(encoded) - MAX_OBSERVATION_CHARS
-        observation["text"] = observation["text"][:max(0, len(observation["text"]) - overflow)]
-        while len(json.dumps(observation, ensure_ascii=False)) > MAX_OBSERVATION_CHARS \
-                and observation["elements"]:
+    # Hard cap: tables/tabs/dialogs are shed too, not only text/elements
+    # (a dense Telecontrol grid could otherwise reach ~200k chars and
+    # blow the model output budget, causing "incomplete" responses).
+    while len(json.dumps(observation, ensure_ascii=False)) > MAX_OBSERVATION_CHARS:
+        if observation["text"]:
+            observation["text"] = observation["text"][:len(observation["text"]) // 2]
+        elif any(t.get("rows") for t in observation["tables"]):
+            for table in observation["tables"]:
+                if table.get("rows"):
+                    table["rows"] = table["rows"][:max(1, len(table["rows"]) // 2)] \
+                        if len(table["rows"]) > 1 else []
+        elif len(observation["elements"]) > 10:
+            observation["elements"] = observation["elements"][:len(observation["elements"]) // 2]
+        elif observation["tabs"]:
+            observation["tabs"] = observation["tabs"][:2]
+        elif observation["dialogs"]:
+            observation["dialogs"] = []
+        elif observation["elements"]:
             observation["elements"].pop()
+        else:
+            break
     return observation
 
 

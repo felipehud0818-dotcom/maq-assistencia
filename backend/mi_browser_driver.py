@@ -75,6 +75,7 @@ class CloudBrowserDriver:
             launch_args.pop("channel", None)
             self.context = self.play.chromium.launch_persistent_context(**launch_args)
         self.page = self.context.pages[0] if self.context.pages else self.context.new_page()
+        self._closed = False
         self._elements = {}
         self._dialogs = []
 
@@ -460,8 +461,32 @@ class CloudBrowserDriver:
         return {"ok": True, "action": "vault_fill", "submitted": submitted,
                 "url": self.current_url}
 
+    def is_closed(self) -> bool:
+        if getattr(self, "_closed", False):
+            return True
+        try:
+            return not self.context.pages
+        except Exception:
+            return True
+
+    def state(self) -> dict:
+        alive = not self.is_closed()
+        return {"open": alive,
+                "url": (self.page.url if alive else "")[:300],
+                "persistent": True}
+
     def close(self, reason: str = "completed"):
+        # Cloud session is kept alive across the stages of a run; the
+        # worker only closes at run end (headless, profile persists).
+        if getattr(self, "_closed", False):
+            return
+        self._closed = True
         try:
             self.context.close()
+        except Exception:
+            pass
         finally:
-            self.play.stop()
+            try:
+                self.play.stop()
+            except Exception:
+                pass

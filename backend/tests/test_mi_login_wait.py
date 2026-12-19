@@ -210,7 +210,7 @@ def test_login_session_contract_and_expiry(monkeypatch):
         f"/api/mi-local-agent/tasks/{task_id}/continue").json() == {"ok": True}
     assert control(client, headers, task_id).json()["action"] == "continue"
     assert mongo["mi_edge_tasks"].docs[0]["status"] == "done"
-    # Expiry closes with a recorded reason.
+    # Expiry pauses resumable; the browser window stays open.
     created2 = client.post("/api/mi-local-agent/login-session",
                            json={"url": "https://telecontrol.example/login"})
     task2 = claim(client, headers)
@@ -218,7 +218,9 @@ def test_login_session_contract_and_expiry(monkeypatch):
     assert expired["action"] == "expired"
     doc = [d for d in mongo["mi_edge_tasks"].docs
            if d["id"] == created2.json()["task_id"]][0]
-    assert doc["status"] == "paused" and doc["close_reason"] == "expired"
+    assert doc["status"] == "paused" and doc["resumable"] is True
+    assert not doc.get("browser_closed_at")
+    assert "continua aberta" in doc["summary"]
     assert any("esgotado" in e["text"] for e in doc["log"])
 
 
