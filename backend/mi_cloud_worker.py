@@ -30,6 +30,7 @@ import mi_cloud
 import mi_muse_provider as muse
 import mi_orchestrator as orch
 import mi_schedules
+import mi_vault as vault
 
 logger = logging.getLogger("mi_cloud_worker")
 WORKER_ID = f"cloud-{uuid.uuid4().hex[:8]}"
@@ -38,6 +39,19 @@ HEALTH_FILE = Path(os.getenv("MI_CLOUD_HEALTH_FILE", "/tmp/mi-cloud-worker.healt
 
 def _iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def login_wait_seconds() -> int:
+    try:
+        return max(5, min(7200, int(os.getenv("MI_LOGIN_WAIT_SECONDS",
+                                               "600"))))
+    except ValueError:
+        return 600
+
+
+LOGIN_WAIT_MESSAGE = (
+    "Faça login na janela aberta do navegador e clique em "
+    "'Já entrei, continuar' (ou aguarde a retomada automática)")
 
 
 class CloudWorker:
@@ -138,6 +152,9 @@ class CloudWorker:
             elif status == "cancelled":
                 await self.orchestrator.cancel(run["id"])
             elif status == "paused":
+                if current["status"] == "waiting_approval":
+                    await self.orchestrator.transition(run["id"], "running")
+                    current = await self.orchestrator.get_run(run["id"])
                 if current["status"] == "running":
                     await self.orchestrator.wait_user(run["id"], summary)
             else:
@@ -147,19 +164,28 @@ class CloudWorker:
         await self._report_chat(task, summary)
 
     async def _wait_approval(self, run: dict, task: dict, action: dict,
-                             reason: str) -> bool:
-        """Pause for human approval; True when approved in time."""
-        checks = [{"code": "hybrid_sensitive_action", "message": reason,
-                   "action": action}]
-        await self._log(task["id"], "Ação sensível aguardando aprovação: " + reason,
+                             reason: str, checks: list = None,
+                             extra_fields: dict = None) -> bool:
+        """Pause for human approval; True when approved in time.
+
+        The headless browser stays alive (same page) while waiting, so an
+        approved sensitive action or vault fill resumes exactly where it
+        stopped. Denial/expiry/cancel return False and the caller pauses
+        with a clear message.
+        """
+        checks = checks or [{"code": "hybrid_sensitive_action",
+                             "message": reason, "action": action}]
+        await self._log(task["id"], "Aguardando aprovação: " + reason,
                         kind="approval",
                         fields={"status": "awaiting_safety_approval",
                                 "pending_safety_checks": checks,
-                                "pending_call_id": action.get("call_id"),
+                                "pending_call_id": (action or {}).get("call_id"),
                                 "pending_hybrid_action": action,
-                                "safety_approved": False})
+                                "safety_approved": False,
+                                "safety_denied": False,
+                                **(extra_fields or {})})
         approval = await self.orchestrator.request_approval(
-            run["id"], summary=reason, payload={"action": action})
+            run["id"], summary=reason, payload={"checks": checks})
         await self.tasks.update_one({"id": task["id"]},
                                     {"$set": {"run_approval_id": approval["id"]}})
         deadline = time.monotonic() + self.approval_timeout_seconds
@@ -175,11 +201,15 @@ class CloudWorker:
                 try:
                     await self.orchestrator.decide_approval(
                         run["id"], approval["id"], approved=True,
-                        decided_by="admin")
+                        decided_by=fresh.get("vault_approved_by") or "admin")
                 except Exception:
                     pass
                 return True
-            if fresh.get("status") == "paused" and fresh.get("safety_denied"):
+            if fresh.get("safety_denied") or fresh.get("vault_denied") or \
+                    (fresh.get("status") == "paused"
+                     and fresh.get("denied_safety_checks")) or \
+                    (fresh.get("status") == "waiting_user"
+                     and fresh.get("vault_denied_domains")):
                 try:
                     await self.orchestrator.decide_approval(
                         run["id"], approval["id"], approved=False,
@@ -187,7 +217,286 @@ class CloudWorker:
                 except Exception:
                     pass
                 return False
+        await self._log(task["id"],
+                        "Tempo de espera da aprovação esgotado; tarefa "
+                        "pausada sem executar essa etapa.",
+                        kind="approval",
+                        fields={"pending_safety_checks": []})
         return False
+
+    async def _wait_user(self, run: dict, task: dict, message: str,
+                         deadline: float) -> bool:
+        """Wait for 'já entrei, continuar' with the cloud page alive."""
+        wait = min(login_wait_seconds(), self.approval_timeout_seconds
+                   if self.approval_timeout_seconds else login_wait_seconds())
+        await self._log(task["id"], message, kind="approval",
+                        fields={"status": "waiting_user",
+                                "pause_reason": "ask_user",
+                                "summary": message,
+                                "resume_requested": False})
+        current = await self.orchestrator.get_run(run["id"])
+        if current["status"] == "running":
+            await self.orchestrator.wait_user(run["id"], message)
+        end = min(deadline, time.monotonic() + wait)
+        while time.monotonic() < end:
+            await asyncio.sleep(self.approval_poll_seconds)
+            fresh = await self._task(task["id"]) or {}
+            if fresh.get("cancel_requested"):
+                return False
+            if fresh.get("resume_requested"):
+                await self.tasks.update_one({"id": task["id"]}, {"$set": {
+                    "status": "running", "resume_requested": False}})
+                current = await self.orchestrator.get_run(run["id"])
+                if current["status"] == "waiting_user":
+                    await self.orchestrator.transition(run["id"], "running")
+                return True
+        return False
+
+    async def _vault_login(self, run: dict, task: dict, driver,
+                           observation: dict, fields: dict,
+                           attempted: set) -> str:
+        """Offer the vault on a cloud login screen.
+
+        Returns "filled" (continue loop), "manual" (pause for the user:
+        no credential, vault off, denied or already attempted) or
+        "cancelled". Several credentials may share the domain
+        (Telecontrol HQ/Hisense): selection by name vs task text, and
+        ambiguity asks which account -- never a guess. One attempt per
+        task/credential; only the selected credential_id is decrypted,
+        directly into the driver, never into logs/model/chat.
+        """
+        page_url = observation.get("url") or ""
+        host = browser_tools.domain_of(page_url)
+        if not host or not vault.vault_enabled():
+            return "manual"
+        payload = {"email": task.get("user_email"),
+                   "company_id": task.get("company_id")}
+        try:
+            rows = await vault.list_credentials(self.mongo_db, payload)
+        except Exception:
+            return "manual"
+        candidates = [r for r in rows if r.get("status") == "active"
+                      and browser_tools.domain_matches(
+                          host, r.get("domain") or "")]
+        if not candidates:
+            return "manual"
+        attempted_ids = set(task.get("vault_attempted_credential_ids") or [])
+        while True:
+            if not task.get("vault_selected_credential_id") and \
+                    not task.get("vault_selected_label") and \
+                    hasattr(vault, "select_credential"):
+                shared = vault.select_credential(
+                    candidates,
+                    task.get("task") or run.get("objective") or "")
+                chosen_id = (shared.get("credential") or {}).get("id")
+                selection = {
+                    "selected": next(
+                        (c for c in candidates
+                         if str(c.get("id")) == str(chosen_id)), None),
+                    "options": candidates,
+                    "ambiguous": shared.get("status") == "ambiguous"}
+            else:
+                selection = browser_tools.select_credential(
+                    candidates, task.get("task") or run.get("objective") or "",
+                    selected_id=task.get("vault_selected_credential_id"),
+                    selected_label=task.get("vault_selected_label"))
+            if not selection["ambiguous"]:
+                break
+            options = [{"credential_id": c.get("id"),
+                        "label": c.get("label") or c.get("name")
+                        or c.get("domain"),
+                        "domain": c.get("domain"),
+                        "username_masked": browser_tools.mask_username(
+                            c.get("username") or "")}
+                       for c in selection["options"]]
+            names = ", ".join(f"“{o['label']}”" for o in options)
+            await self.tasks.update_one({"id": task["id"]}, {"$set": {
+                "vault_options": options}})
+            resumed = await self._wait_user(
+                run, task,
+                f"Há mais de uma credencial do cofre para {host}: {names}. "
+                "Qual conta devo usar? Escolha no painel (ou responda o "
+                "nome, ex.: Hisense ou HQ) e clique em continuar. Nada "
+                "foi preenchido.",
+                time.monotonic() + login_wait_seconds())
+            if not resumed:
+                fresh = await self._task(task["id"]) or {}
+                return "cancelled" if fresh.get("cancel_requested") \
+                    else "manual"
+            task = await self._task(task["id"]) or task
+        credential = selection["selected"]
+        if not credential or credential.get("id") in attempted_ids:
+            return "manual"
+        stored = credential["domain"]
+        label = credential.get("label") or credential.get("name") or stored
+        masked = browser_tools.mask_username(credential.get("username") or "")
+        check = {"code": "vault_fill",
+                 "message": (f"Usar a credencial “{label}” (usuário "
+                             f"{masked}) do cofre para entrar em {host}? "
+                             "A MI preenche usuário/senha e envia o login; "
+                             "a senha nunca aparece no painel, no modelo "
+                             "ou nos logs."),
+                 "label": label, "username_masked": masked,
+                 "credential_id": credential.get("id"),
+                 "domain": stored, "host": host}
+        pending = {"credential_id": credential.get("id"), "domain": stored,
+                   "host": host, "label": label, "username_masked": masked,
+                   "username_ref": fields.get("username_ref"),
+                   "password_ref": fields.get("password_ref"),
+                   "submit_ref": fields.get("submit_ref")}
+        approved = await self._wait_approval(
+            run, task, {"action": "vault_fill"}, check["message"],
+            checks=[check],
+            extra_fields={"vault_pending": pending,
+                          "vault_fill_approved": False,
+                          "vault_selected_credential_id": credential.get("id"),
+                          "vault_selected_label": label})
+        fresh = await self._task(task["id"]) or {}
+        if fresh.get("cancel_requested"):
+            return "cancelled"
+        if not approved:
+            denied = sorted(set((fresh.get("vault_denied_domains") or [])
+                                + [stored, host]))
+            denied_ids = sorted(set(
+                (fresh.get("vault_denied_credential_ids") or [])
+                + [credential.get("id")]) - {None})
+            await self.tasks.update_one({"id": task["id"]}, {"$set": {
+                "vault_denied_domains": denied,
+                "vault_denied_credential_ids": denied_ids,
+                "vault_pending": None}})
+            return "manual"
+        attempted.add(stored)
+        attempted.add(host)
+        attempted_ids.add(credential.get("id"))
+        await self.tasks.update_one({"id": task["id"]}, {"$set": {
+            "vault_attempted_domains": sorted(attempted),
+            "vault_attempted_credential_ids": sorted(attempted_ids),
+            "vault_fill_approved": False}})
+        approval_id = fresh.get("run_approval_id")
+        if approval_id:
+            approval = await self.mongo_db[
+                vault.APPROVALS_COLLECTION].find_one(
+                    {"id": approval_id}, {"_id": 0})
+            if not approval or approval.get("status") != "approved":
+                approval_id = None
+        filled = False
+        secret = None
+        try:
+            # Domain re-checked in the worker and again inside the driver.
+            if not browser_tools.domain_matches(
+                    browser_tools.domain_of(
+                        getattr(driver, "current_url", "") or page_url),
+                    stored):
+                return "manual"
+            import mi_local_agent as local_agent
+            secret = await local_agent.get_selected_credential_for_executor(
+                self.mongo_db, payload,
+                credential_id=credential.get("id"), host=host,
+                approval_id=approval_id,
+                approved_by=None if approval_id
+                else fresh.get("vault_approved_by") or task.get("user_email"),
+                run_id=run["id"])
+            if str(secret.get("credential_id")) != str(credential.get("id")):
+                return "manual"
+            result = await asyncio.to_thread(
+                driver.fill_credential, secret["username"],
+                secret["password"],
+                username_ref=fields.get("username_ref"),
+                password_ref=fields.get("password_ref"),
+                expected_domain=stored,
+                submit_ref=fields.get("submit_ref"))
+            filled = bool(result.get("ok", True)) \
+                if isinstance(result, dict) else True
+            if filled:
+                info = await local_agent.record_active_credential(
+                    self.mongo_db, {**task, "device_id": None},
+                    {"credential_id": credential.get("id"), "label": label,
+                     "domain": stored, "username_masked": masked}, "cloud")
+                await self.tasks.update_one({"id": task["id"]}, {"$set": {
+                    "active_credential": info,
+                    "active_credential_recorded": True}})
+        except Exception:
+            filled = False
+        finally:
+            secret = None
+        await self._log(
+            task["id"],
+            f"Credencial “{label}” do cofre "
+            f"{'preenchida' if filled else 'não preenchida'} em {stored}."
+            + ("" if filled else " Login manual necessário."),
+            kind="step" if filled else "approval",
+            fields={"vault_pending": None})
+        return "filled" if filled else "manual"
+
+    async def _account_switch(self, run: dict, task: dict, driver,
+                              observation: dict, attempts: dict) -> str:
+        """Wrong logistics account logged in (cloud): logout first.
+
+        Returns "proceed", "logged_out" (re-observe), "manual" (pause)
+        or "cancelled". Never fills over another account's session.
+        """
+        page_url = observation.get("url") or ""
+        host = browser_tools.domain_of(page_url)
+        if not host or browser_tools.login_fields(observation) \
+                or not vault.vault_enabled():
+            return "proceed"
+        payload = {"email": task.get("user_email"),
+                   "company_id": task.get("company_id")}
+        try:
+            rows = await vault.list_credentials(self.mongo_db, payload)
+        except Exception:
+            return "proceed"
+        candidates = [r for r in rows if r.get("status") == "active"
+                      and browser_tools.domain_matches(
+                          host, r.get("domain") or "")]
+        selection = browser_tools.select_credential(
+            candidates, task.get("task") or run.get("objective") or "",
+            selected_id=task.get("vault_selected_credential_id"),
+            selected_label=task.get("vault_selected_label"))
+        selected = selection["selected"]
+        if not selected:
+            return "proceed"
+        try:
+            import mi_local_agent as local_agent
+            active = await local_agent.active_credential(
+                self.mongo_db, {**task, "device_id": None},
+                selected.get("domain") or host, "cloud")
+        except Exception:
+            active = task.get("active_credential")
+        active_id = (active or {}).get("credential_id")
+        if active_id and str(active_id) == str(selected.get("id")):
+            return "proceed"
+        if str(task.get("vault_account_confirmed_credential_id") or "") \
+                == str(selected.get("id")):
+            return "proceed"
+        if not active_id and len(candidates) < 2:
+            return "proceed"
+        label = selected.get("label") or selected.get("name") \
+            or selected.get("domain")
+        active_label = (active or {}).get("label") or "outra conta"
+        ref = browser_tools.logout_ref(observation)
+        if ref and attempts.get(host, 0) < 2:
+            attempts[host] = attempts.get(host, 0) + 1
+            await self._log(
+                task["id"],
+                f"Sessão ativa é de “{active_label}” e a tarefa pede "
+                f"“{label}”: saindo da conta atual antes de entrar com a "
+                "outra.", kind="approval",
+                fields={"vault_selected_credential_id": selected.get("id"),
+                        "vault_selected_label": label,
+                        "account_switch_to_credential_id": selected.get("id")})
+            await asyncio.to_thread(driver.execute_hybrid,
+                                    {"action": "click", "ref": ref})
+            return "logged_out"
+        await self._log(
+            task["id"],
+            f"A sessão aberta é de “{active_label}” e a tarefa pede "
+            f"“{label}”, mas não achei Sair/Logout na tela. Faça logout "
+            "ou confirme a conta e retome; nada foi preenchido por cima "
+            "da sessão atual.", kind="approval",
+            fields={"vault_selected_credential_id": selected.get("id"),
+                    "vault_selected_label": label})
+        return "manual"
 
     # -- main execution -------------------------------------------------------
     async def run_once(self) -> bool:
@@ -270,6 +579,8 @@ class CloudWorker:
             await asyncio.to_thread(driver.execute_hybrid,
                                     {"action": "open", "url": checkpoint["url"]})
         action_result: Optional[dict] = None
+        vault_attempted = set(task.get("vault_attempted_domains") or [])
+        switch_attempts: Dict[str, int] = {}
         signatures: List[str] = list(task.get("action_signatures") or [])
         previous_observation = None
         for step in range(max_steps):
@@ -296,7 +607,47 @@ class CloudWorker:
                     await self._finish(run, task, "paused",
                                        "Tela de manual técnico confidencial bloqueada; observação não enviada à Meta.")
                     return
-                gate = detect_human_gate(observation)
+                fields = browser_tools.login_fields(observation)
+                if fields:
+                    outcome = await self._vault_login(
+                        run, fresh_task, driver, observation, fields,
+                        vault_attempted)
+                    if outcome == "filled":
+                        action_result = {"ok": True, "action": "vault_fill",
+                                         "message": "Login preenchido com o cofre; verifique a página."}
+                        continue
+                    if outcome == "cancelled":
+                        await self._finish(run, task, "cancelled",
+                                           "Tarefa cancelada pelo usuário.")
+                        return
+                    # No usable credential / denied / already attempted:
+                    # the cloud browser is headless, so manual login must
+                    # happen on the local PC or a persistent profile.
+                    await self._finish(
+                        run, task, "paused",
+                        "A página pede login/senha e não foi possível usar "
+                        "o cofre (sem credencial, cofre desligado, negado "
+                        "ou já tentado). Faça login pelo computador local "
+                        "(janela aberta) ou cadastre a credencial no cofre "
+                        "e retome a tarefa.")
+                    return
+                switch = await self._account_switch(
+                    run, fresh_task, driver, observation, switch_attempts)
+                if switch == "logged_out":
+                    action_result = {"ok": True, "action": "logout",
+                                     "message": "Saiu da conta anterior; verifique a tela de login."}
+                    continue
+                if switch == "manual":
+                    await self._finish(
+                        run, task, "paused",
+                        "Sessão de outra conta aberta e sem logout "
+                        "detectável; tarefa pausada sem preencher por "
+                        "cima da sessão atual.")
+                    return
+                gate = browser_tools.human_gate_reason(observation) \
+                    or (detect_human_gate(observation)
+                        if browser_tools.has_password_field(observation)
+                        else None)
                 if gate:
                     await self._finish(run, task, "paused", gate)
                     return
@@ -322,9 +673,31 @@ class CloudWorker:
                 await self._finish(run, task, status, summary)
                 return
             if kind == "ask_user":
-                await self._finish(run, task, "paused",
-                                   str(action.get("question") or
-                                       "Intervenção humana necessária."))
+                question = str(action.get("question") or
+                               "Intervenção humana necessária.")
+                # Keep the cloud page alive waiting for continue; on
+                # resume the model answers this same ask_user call with a
+                # fresh observation. Timeout pauses with a clear message.
+                resumed = await self._wait_user(
+                    run, task,
+                    question[:500] + " Clique em 'Já entrei, continuar' "
+                    "para retomar na mesma sessão em nuvem.",
+                    deadline)
+                if resumed:
+                    action_result = {
+                        "ok": True, "action": "user_intervention",
+                        "message": "Usuário confirmou a intervenção; "
+                                   "verifique a página atual."}
+                    continue
+                fresh = await self._task(task["id"]) or {}
+                if fresh.get("cancel_requested"):
+                    await self._finish(run, task, "cancelled",
+                                       "Tarefa cancelada pelo usuário.")
+                else:
+                    await self._finish(
+                        run, task, "paused",
+                        question + " (tempo de espera esgotado; retome a "
+                        "tarefa para continuar)")
                 return
             invalid = browser_tools.validate_action(action, domains, observation)
             if invalid is not None:

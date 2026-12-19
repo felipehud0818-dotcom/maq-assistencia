@@ -186,3 +186,149 @@ Limites honestos: nada disto foi validado contra a Meta API real, Windows/
 Chrome reais ou Telecontrol; o `.exe` precisa ser gerado e assinado no
 Windows/CI; integrações externas do produto Muse (outros aplicativos
 conectados do usuário) não existem na MI até serem construídas uma a uma.
+
+## Cofre de credenciais (tela, ativação e uso)
+
+O cofre guarda **URL de login, nome, usuário e senha** para a MI preencher
+logins (ex.: Telecontrol) sem a senha passar pelo modelo, por log ou pela
+tela depois de salva. A senha é cifrada com AES-256-GCM (envelope v1 em
+`backend/mi_vault.py`); o banco guarda só o envelope, o domínio derivado
+da URL e metadados. A listagem nunca devolve senha nem envelope, e o
+usuário é mascarado na tela.
+
+### Ativar (administrador)
+
+Sem a chave o cofre fica **desligado** — a tela mostra esse estado e o que
+configurar, sem quebrar o restante da MI. Para ativar, defina no ambiente
+do **backend** (nunca no frontend, nunca no banco, nunca no repositório):
+
+```dotenv
+MI_VAULT_KEY=<chave de 32 bytes em base64 ou 64 caracteres hex>
+```
+
+Gere uma chave nova no servidor (o comando imprime o valor; copie direto
+para a variável de ambiente, sem colar em chat, issue ou commit):
+
+```bash
+python -c "import os,base64;print(base64.b64encode(os.urandom(32)).decode())"
+```
+
+Depois reinicie o backend e confira `GET /api/mi-vault/status`
+(`enabled: true`; o endpoint sempre responde, inclusive desligado).
+
+**Backup da chave:** guarde uma cópia fora do servidor (gerenciador de
+senhas do administrador). Sem `MI_VAULT_KEY` as senhas guardadas ficam
+ilegíveis e precisam ser cadastradas de novo; trocar a chave tem o mesmo
+efeito sobre as credenciais existentes. Nunca reutilize a chave da API
+Meta como chave do cofre.
+
+### Cadastrar e gerenciar (tela da MI)
+
+Na tela da MI, botão **Cofre de credenciais** (topo da conversa e painel
+lateral) abre o painel do cofre:
+
+1. Preencha **Nome** (ex.: Telecontrol HQ), **URL de login** completa
+   (obrigatoriamente `https`; o domínio é derivado dela), **Usuário** e
+   **Senha** (com mostrar/ocultar enquanto digita) e clique em
+   **Guardar no cofre**. A senha nunca é exibida depois de salva.
+2. Na lista (agrupada por domínio e ordenada pelo nome) você vê nome,
+   URL/domínio, usuário mascarado, última utilização e status
+   (ativa/revogada).
+3. **Editar** altera nome, URL e usuário; **Trocar senha** é um campo
+   separado e opcional (vazio = manter a atual). Trocar senha, usuário ou
+   domínio re-cifra o envelope no servidor.
+4. **Revogar** pede confirmação e apaga a senha guardada (envelope);
+   a credencial revogada não pode ser editada nem usada — cadastre outra
+   se precisar.
+
+Rotas (admin/dono, escopo usuário ou empresa, escrita com limite de
+30 operações/minuto por usuário): `GET /api/mi-vault/status`,
+`GET|POST /api/mi-vault/credentials`,
+`PATCH /api/mi-vault/credentials/{id}` (nome/URL/usuário e senha
+opcional), `POST /api/mi-vault/credentials/{id}/revoke` e
+`DELETE /api/mi-vault/credentials/{id}`.
+
+### Várias contas no mesmo site (ex.: Telecontrol HQ e Hisense)
+
+O mesmo endereço pode ter **várias credenciais** no cofre — não há
+unicidade por domínio/URL. Exemplo: os dois logins de logística do
+Telecontrol são cadastrados com a **mesma URL de login** e nomes
+diferentes, **Telecontrol HQ** e **Telecontrol Hisense**. Editar ou
+revogar uma não afeta a outra.
+
+A MI escolhe a conta pelo **nome/contexto do pedido**: "relatório das
+OSs da Hisense no Telecontrol" usa o login Hisense; "OSs da HQ" usa o
+login HQ (acentos e caixa não importam). Se só há uma credencial para o
+domínio, ela é a usada. Se há várias e o pedido não distingue (ex.:
+"relatório das OSs no Telecontrol"), a MI **pergunta qual usar**,
+mostrando nome e usuário mascarado de cada opção — ela nunca chuta
+pela ordem de cadastro, e nada é decifrado enquanto a dúvida não é
+resolvida.
+
+### Como a MI usa (com aprovação)
+
+- Quando uma tarefa precisa entrar num site com credencial no cofre, a MI
+  pede aprovação no painel do agente local ("A MI quer usar uma
+  credencial do cofre", aprovação `vault_fill`). O cartão mostra a
+  **credencial escolhida** (nome e usuário mascarado, ex.:
+  "Telecontrol Hisense · usuário lo***e@…") para você conferir a conta
+  antes de autorizar. Só depois de **Autorizar uso do cofre** o executor
+  decifra e preenche o login dentro do navegador; cada uso gera
+  auditoria sem segredo e atualiza a "última utilização". Negar mantém a
+  tarefa pausada sem preencher nada.
+- Para entrar **manualmente** (senha digitada por você, MFA, CAPTCHA), use
+  **Abrir navegador para login** no painel do cofre informando a URL: a MI
+  abre a página no navegador do agente local e espera; depois de entrar,
+  clique em **Já entrei, continuar** (no painel ou na tarefa pausada no
+  painel lateral) para a MI retomar. A MI nunca digita a sua senha nesse
+  fluxo.
+
+## Login com a janela aberta, sessão de login e contas HQ/Hisense
+
+- **A janela não fecha durante login/aprovação.** Login/MFA/CAPTCHA
+  (`ask_user` ou campo de senha detectado na observação) e aprovação de
+  segurança mantêm o navegador do agente local aberto e visível: a tarefa
+  fica em `waiting_user`/`awaiting_safety_approval` (sem encerrar), com
+  lease que cobre a espera e é renovado pelo heartbeat de controle do
+  agente (`POST /api/mi-local-agent/tasks/{id}/control`), sem duplicar a
+  tarefa. A retomada é automática ao sair da tela de login ou pelo botão
+  **Já entrei, continuar** (`POST /api/mi-local-agent/tasks/{id}/continue`,
+  corpo opcional `{"credential_id"|"credential_label": ...}` para escolher
+  a conta). Tempo de espera: `MI_LOGIN_WAIT_SECONDS` (padrão 600) e
+  `MI_APPROVAL_WAIT_SECONDS` (padrão: o mesmo). Expiração, negação e
+  cancelamento fecham a janela com aviso e motivo registrado no log local
+  e no progresso da tarefa (`close_reason`).
+- **Sessão de login manual**: `POST /api/mi-local-agent/login-session`
+  com `{"url": "https://..."}` (admin) enfileira uma tarefa
+  `kind=login_session` no agente do usuário e retorna
+  `{"ok": true, "task_id": ...}`. Sem modelo envolvido: o agente abre o
+  perfil persistente na URL (https e domínio validados), mantém a janela
+  aberta até fechar a janela, clicar em continuar ou
+  `MI_LOGIN_SESSION_SECONDS` (padrão 1800). Também há o item
+  **Abrir navegador para login** na bandeja do agente.
+  `GET /api/mi-local-agent/status` continua trazendo
+  `pending_approvals` (incluindo `vault_fill`) e agora também
+  `waiting_user`.
+- **Cofre nos executores**: ao detectar tela de login em domínio com
+  credencial ativa, o backend pede aprovação (`pending_safety_checks`
+  com `code: "vault_fill"`, nome da credencial e `username_masked`, sem
+  segredo). Aprovando, o agente busca o segredo no endpoint device-auth
+  `POST /api/mi-local-agent/tasks/{id}/vault-fill` e preenche pelos refs
+  da observação direto no driver; domínio conferido no servidor e no
+  agente, uma tentativa por tarefa/credencial, senha nunca em
+  log/modelo/frontend. Negou, sem credencial ou cofre desligado: login
+  manual com a janela aberta. O worker em nuvem faz o mesmo com
+  preenchimento direto no driver e aprovação pelo estado da run; sem
+  janela manual no headless, pausa com instrução clara.
+- **Várias contas no mesmo endereço (Telecontrol HQ e Hisense)**: o cofre
+  pode ter várias credenciais para o mesmo domínio, diferenciadas pelo
+  nome. A seleção é pelo nome citado no texto da tarefa ("Hisense" →
+  credencial com Hisense no nome; "HQ" idem); ambíguo, a MI pausa em
+  `waiting_user` perguntando qual conta usar (opções por nome) e não
+  preenche nada. Só a credencial selecionada é descriptografada
+  (`credential_id` específico no `vault-fill`). A conta ativa do perfil
+  fica registrada como metadado (`mi_browser_profiles`: id/nome/usuário
+  mascarado, sem segredo); se a tarefa pede a outra logística e o perfil
+  está logado na anterior, a MI faz logout detectável (Sair/Logout) antes
+  de preencher, ou espera o logout manual — nunca mistura sessões nem
+  preenche por cima de sessão de outra conta.

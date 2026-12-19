@@ -49,6 +49,92 @@ SENSITIVE_NAME_RE = re.compile(
     re.IGNORECASE,
 )
 MANUAL_RE = re.compile(r"manua(l|is)", re.IGNORECASE)
+HUMAN_GATE_RE = re.compile(
+    r"(captcha|recaptcha|hcaptcha|verifica[cç][aã]o em duas etapas|"
+    r"c[oó]digo de verifica[cç][aã]o|autentica[cç][aã]o de dois fatores|"
+    r"two[- ]factor|\bmfa\b|n[aã]o sou um rob[oô])", re.IGNORECASE)
+LOGIN_WORD_RE = re.compile(
+    r"(login|logar|entrar|acessar|autentica|sign[ -]?in|usu[aá]rio|"
+    r"e-?mail|senha|password)", re.IGNORECASE)
+USERNAME_WORD_RE = re.compile(
+    r"(usu[aá]rio|user|login|e-?mail|cpf|cnpj|matr[ií]cula|conta|account)",
+    re.IGNORECASE)
+LOGIN_SUBMIT_RE = re.compile(
+    r"(entrar|login|logar|acessar|sign[ -]?in|continuar)", re.IGNORECASE)
+
+
+def domain_matches(host: str, stored_domain: str) -> bool:
+    """True when host is the stored domain or a subdomain of it."""
+    host = (host or "").lower().removeprefix("www.").strip(".")
+    stored = (stored_domain or "").lower().removeprefix("www.").strip(".")
+    return bool(host and stored and (host == stored
+                                     or host.endswith("." + stored)))
+
+
+def login_fields(observation: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Detect a login screen and return its field references, or None.
+
+    A lone password field is not enough (change-password forms, incidental
+    fields on a listing page): a login screen needs a password field plus a
+    username-like field, a login submit button, or login wording in the
+    URL/title/visible text. References let the executor fill a vault
+    credential directly; the model never sees any secret.
+    """
+    observation = observation or {}
+    elements = [e for e in (observation.get("elements") or [])
+                if isinstance(e, dict) and e.get("enabled", True)]
+    password = next((e for e in elements
+                     if (e.get("type") or "").lower() == "password"), None)
+    if not password:
+        return None
+    username = None
+    for element in elements:
+        if element is password:
+            break
+        kind = (element.get("type") or "").lower()
+        if kind in ("text", "email", "tel", "number", "textbox", "") \
+                and element.get("role") in ("textbox", "combobox", None, ""):
+            if USERNAME_WORD_RE.search(element.get("name") or ""):
+                username = element
+                break
+            if username is None and kind in ("text", "email", "tel"):
+                username = element  # first text field before the password
+    submit = next((e for e in elements
+                   if LOGIN_SUBMIT_RE.search(e.get("name") or "")), None)
+    if submit is None and username is not None:
+        submit = next((e for e in elements
+                       if (e.get("type") or "").lower() == "submit"), None)
+    identity = " ".join([str(observation.get("url") or ""),
+                         str(observation.get("title") or ""),
+                         str(observation.get("text") or "")[:1000]])
+    if not username and not submit and not LOGIN_WORD_RE.search(identity):
+        return None
+    return {
+        "username_ref": (username or {}).get("ref"),
+        "password_ref": password.get("ref"),
+        "submit_ref": (submit or {}).get("ref"),
+    }
+
+
+def has_password_field(observation: Optional[Dict[str, Any]]) -> bool:
+    return any((e.get("type") or "").lower() == "password"
+               for e in ((observation or {}).get("elements") or [])
+               if isinstance(e, dict))
+
+
+def human_gate_reason(observation: Optional[Dict[str, Any]]) -> Optional[str]:
+    """MFA/CAPTCHA wording that needs the human, or None.
+
+    Login screens are reported by :func:`login_fields` instead, so the
+    executor can first offer the vault (with approval) before asking for
+    manual login.
+    """
+    observation = observation or {}
+    text = f"{observation.get('title') or ''} {observation.get('text') or ''}"
+    if HUMAN_GATE_RE.search(text):
+        return ("A página pede verificação humana (MFA/CAPTCHA). "
+                "Conclua essa etapa na janela aberta do navegador.")
+    return None
 
 
 def negotiate_mode(capabilities: Optional[Dict[str, Any]]) -> str:
@@ -366,3 +452,105 @@ def model_call_to_action(call: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         action["wait_text"] = args["text"]
         action.pop("text", None)
     return action
+
+# --- Multiple credentials per domain (e.g. Telecontrol HQ / Hisense) -------
+_GENERIC_CREDENTIAL_WORDS = {
+    "telecontrol", "login", "conta", "credencial", "credenciais",
+    "logistica", "portal", "sistema", "mastermaq", "acesso", "usuario",
+    "user", "account", "site", "web", "online", "de", "da", "do", "e",
+    "the", "minha", "meu",
+}
+LOGOUT_RE = re.compile(
+    r"(sair|logout|log[ -]?out|encerrar\s+sess[aã]o|desconectar|"
+    r"sign[ -]?out)", re.IGNORECASE)
+
+
+def _normalize_words(text: str) -> List[str]:
+    import unicodedata
+    folded = unicodedata.normalize("NFKD", str(text or "").lower())
+    folded = "".join(c for c in folded if not unicodedata.combining(c))
+    return re.findall(r"[a-z0-9]+", folded)
+
+
+def credential_name_tokens(credential: Dict[str, Any]) -> set:
+    """Distinctive name tokens: 'Telecontrol Hisense' -> {'hisense'}."""
+    name = (credential or {}).get("label") or (credential or {}).get("name") \
+        or ""
+    return {w for w in _normalize_words(name)
+            if len(w) >= 2 and w not in _GENERIC_CREDENTIAL_WORDS}
+
+
+def mask_username(username: str) -> str:
+    """Masked username for approval cards: never the full login."""
+    value = str(username or "").strip()
+    if not value:
+        return ""
+    if "@" in value:
+        local, _, domain = value.partition("@")
+        return f"{local[:2]}***@{domain}"
+    if len(value) <= 4:
+        return value[:1] + "***"
+    return f"{value[:2]}***{value[-1]}"
+
+
+def select_credential(candidates: List[Dict[str, Any]], task_text: str,
+                      selected_id: str = None,
+                      selected_label: str = None) -> Dict[str, Any]:
+    """Pick the credential for a login screen, or report ambiguity.
+
+    Same domain may hold several accounts (Telecontrol HQ and Hisense).
+    The task text decides by credential name ('...da Hisense' picks the
+    credential whose name contains Hisense; 'HQ' likewise). With several
+    candidates and no clear context we NEVER guess: the caller pauses
+    asking which account to use, listing options by name.
+    Returns {"selected": cred|None, "options": [...], "ambiguous": bool}.
+    """
+    candidates = [c for c in (candidates or [])
+                  if c.get("status", "active") == "active"]
+    if not candidates:
+        return {"selected": None, "options": [], "ambiguous": False}
+    if selected_id:
+        chosen = next((c for c in candidates
+                       if str(c.get("id")) == str(selected_id)), None)
+        if chosen:
+            return {"selected": chosen, "options": candidates,
+                    "ambiguous": False}
+    if selected_label:
+        wanted = set(_normalize_words(selected_label))
+        chosen = next((c for c in candidates
+                       if set(_normalize_words(c.get("label")
+                                               or c.get("name") or ""))
+                       == wanted), None)
+        if chosen:
+            return {"selected": chosen, "options": candidates,
+                    "ambiguous": False}
+    if len(candidates) == 1:
+        return {"selected": candidates[0], "options": candidates,
+                "ambiguous": False}
+    task_words = set(_normalize_words(task_text))
+    scored = []
+    for credential in candidates:
+        tokens = credential_name_tokens(credential)
+        score = len(tokens & task_words)
+        # Exact full-name mention beats a single shared token.
+        name_words = _normalize_words(credential.get("label")
+                                      or credential.get("name") or "")
+        if name_words and all(w in task_words for w in name_words):
+            score += 10
+        scored.append((score, credential))
+    best = max(score for score, _ in scored)
+    winners = [c for score, c in scored if score == best and best > 0]
+    if len(winners) == 1:
+        return {"selected": winners[0], "options": candidates,
+                "ambiguous": False}
+    return {"selected": None, "options": candidates, "ambiguous": True}
+
+
+def logout_ref(observation: Optional[Dict[str, Any]]) -> Optional[str]:
+    """Reference of a visible sair/logout control, or None."""
+    for element in (observation or {}).get("elements") or []:
+        if not isinstance(element, dict) or not element.get("enabled", True):
+            continue
+        if LOGOUT_RE.search(element.get("name") or ""):
+            return element.get("ref")
+    return None

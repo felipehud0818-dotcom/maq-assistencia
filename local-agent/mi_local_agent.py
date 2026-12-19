@@ -30,12 +30,16 @@ try:
 except ImportError:  # pacote .zip antigo sem o módulo: segue sem auto-update
     agent_update = None
 
-AGENT_VERSION = "2.1.0"
+AGENT_VERSION = "2.2.0"
 CAPABILITIES = {
     "hybrid": True, "structured_snapshot": True, "downloads": True,
     "uploads": True, "tabs": True, "screenshot": True,
     "auto_update": agent_update is not None, "tray_diagnostics": True,
+    "login_wait": True, "login_session": True, "vault_fill": True,
 }
+LOGIN_WAIT_MESSAGE = (
+    "Faça login na janela aberta do navegador e clique em "
+    "'Já entrei, continuar' (ou aguarde a retomada automática)")
 if os.name == "nt":
     LOG_DIR = Path(os.path.expandvars(os.path.join("%LOCALAPPDATA%", "Mastermaq", "MI")))
 else:  # development/tests off Windows
@@ -49,6 +53,11 @@ logging.basicConfig(
 log = logging.getLogger("mi-local-agent")
 STOP_EVENT = threading.Event()
 TASK_ACTIVE = threading.Event()
+# Tray "Abrir navegador para login": the tray thread only records the
+# request; the main loop opens the browser when idle (Playwright and the
+# persistent profile are single-owner).
+TRAY_LOGIN_REQUEST = threading.Event()
+TRAY_LOGIN_URL = {"url": ""}
 TRAY_ICON = None
 AGENT_STATE = "Iniciando"
 UPDATE_STATE = {"last_check": None, "available": None, "staged": None,
@@ -270,12 +279,48 @@ def _tray_exit(icon, _item):
     icon.stop()
 
 
+def _tray_open_login(icon, _item):
+    """Ask for a login URL and queue it for the main loop (idle only)."""
+    if TASK_ACTIVE.is_set():
+        icon.notify("A MI está executando uma tarefa; aguarde ela terminar "
+                    "para abrir o navegador de login.", "Mastermaq MI")
+        return
+    url = (os.getenv("MI_LOGIN_URL") or
+           str(_load_config().get("login_url") or "")).strip()
+    if not url:
+        try:
+            import tkinter as tk
+            from tkinter import simpledialog
+            root = tk.Tk()
+            root.withdraw()
+            url = simpledialog.askstring(
+                "Abrir navegador para login",
+                "URL https do site (ex.: Telecontrol):\n"
+                "A janela ficará aberta para você fazer login.",
+                parent=root) or ""
+            root.destroy()
+        except Exception:
+            url = ""
+    url = url.strip()
+    parsed = urlparse(url)
+    if parsed.scheme != "https" or not parsed.hostname \
+            or parsed.username or parsed.password:
+        icon.notify("Informe uma URL https válida, ou abra o login pelo "
+                    "painel da MI.", "Mastermaq MI")
+        return
+    TRAY_LOGIN_URL["url"] = url
+    TRAY_LOGIN_REQUEST.set()
+    icon.notify("Abrindo o navegador para login; a janela ficará aberta.",
+                "Mastermaq MI")
+
+
 def start_tray():
     global TRAY_ICON
     menu = pystray.Menu(
         pystray.MenuItem(lambda _item: f"Status: {AGENT_STATE} (v{AGENT_VERSION})",
                          _tray_status, enabled=False),
         pystray.MenuItem("Sobre consumo de IA", _tray_status),
+        pystray.MenuItem("Abrir navegador para login", _tray_open_login),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("Abrir pasta de logs", _tray_open_logs),
         pystray.MenuItem("Abrir arquivo de log", _tray_open_log_file),
@@ -402,6 +447,29 @@ def _hybrid_error(code: str, message: str, retryable: bool = False) -> dict:
     return {"ok": False,
             "error": {"code": code, "message": str(message)[:1000],
                       "retryable": bool(retryable)}}
+
+
+import re as _re
+_LOGIN_SUBMIT_RE = _re.compile(r"(entrar|login|logar|acessar|sign[ -]?in)",
+                               _re.IGNORECASE)
+
+
+def host_of(url: str) -> str:
+    return (urlparse(str(url or "")).hostname or "").lower() \
+        .removeprefix("www.")
+
+
+def domain_matches(host: str, stored_domain: str) -> bool:
+    host = (host or "").lower().removeprefix("www.").strip(".")
+    stored = (stored_domain or "").lower().removeprefix("www.").strip(".")
+    return bool(host and stored and (host == stored
+                                     or host.endswith("." + stored)))
+
+
+def observation_has_password(observation) -> bool:
+    return any((e.get("type") or "").lower() == "password"
+               for e in ((observation or {}).get("elements") or [])
+               if isinstance(e, dict))
 
 
 class BrowserDriver:
@@ -751,17 +819,385 @@ class BrowserDriver:
             return _hybrid_error("action_failed",
                                  f"{name}: {str(exc)[:500]}", retryable=retryable)
 
-    def close(self):
-        self.context.close()
-        self.play.stop()
+    # -- login waiting / vault fill -----------------------------------------
+    def bring_to_front(self):
+        try:
+            self.page.bring_to_front()
+        except Exception:
+            pass
+
+    def is_closed(self) -> bool:
+        try:
+            if hasattr(self.page, "is_closed") and self.page.is_closed():
+                return True
+        except Exception:
+            return True
+        try:
+            return not self.context.pages
+        except Exception:
+            return True
+
+    @property
+    def current_url(self) -> str:
+        try:
+            return self.page.url or ""
+        except Exception:
+            return ""
+
+    def login_state(self) -> dict:
+        """Lightweight local login check (never sent to the model).
+
+        Deliberately skips domain/manual validation: during manual login
+        the user may pass through an SSO domain; only the resumed
+        observation is validated before anything reaches the model.
+        """
+        url = self.current_url
+        has_password = None
+        try:
+            has_password = bool(self.page.evaluate(
+                """() => Array.from(
+                     document.querySelectorAll('input[type="password"]'))
+                   .some((el) => {
+                     const r = el.getBoundingClientRect();
+                     const s = window.getComputedStyle(el);
+                     return r.width > 0 && r.height > 0
+                       && s.visibility !== 'hidden'
+                       && s.display !== 'none' && !el.disabled;
+                   })"""))
+        except Exception:
+            has_password = None
+        if has_password is None:
+            elements = (getattr(self, "_elements", {}) or {}).values()
+            has_password = any((e.get("type") or "").lower() == "password"
+                               for e in elements)
+        return {"url": url, "has_password": has_password,
+                "closed": self.is_closed()}
+
+    def fill_credential(self, username, password, username_ref=None,
+                        password_ref=None, expected_domain=None,
+                        submit_ref=None) -> dict:
+        """Fill a vault credential directly in the driver.
+
+        The secret arrives from the device-auth vault-fill endpoint after
+        human approval, is typed into the approved refs only when the
+        current host matches the stored domain, and is never logged or
+        returned. Errors are generic (Playwright messages can echo the
+        typed value).
+        """
+        host = (urlparse(self.current_url).hostname or "").lower() \
+            .removeprefix("www.")
+        if expected_domain and not domain_matches(host, expected_domain):
+            raise PermissionError(
+                "Domínio atual não confere com o domínio da credencial.")
+        if self.allowed_domains and not any(
+                domain_matches(host, d) for d in self.allowed_domains):
+            raise PermissionError("Navegação fora dos domínios autorizados.")
+        elements = getattr(self, "_elements", {}) or {}
+        if not password_ref:
+            password_ref = next(
+                (ref for ref, e in elements.items()
+                 if (e.get("type") or "").lower() == "password"), None)
+        if not username_ref:
+            for ref, element in elements.items():
+                if ref == password_ref:
+                    break
+                if (element.get("type") or "").lower() in (
+                        "text", "email", "tel", "number"):
+                    username_ref = ref
+                    break
+        if not password_ref:
+            raise LookupError("Campo de senha não encontrado na tela.")
+        try:
+            if username_ref:
+                user_locator = self._locator(str(username_ref))
+                user_locator.click(timeout=10000)
+                user_locator.fill(str(username or ""), timeout=5000)
+            pass_locator = self._locator(str(password_ref))
+            pass_locator.click(timeout=10000)
+            pass_locator.fill(str(password or ""), timeout=5000)
+            if not submit_ref:
+                submit_ref = next(
+                    (ref for ref, e in elements.items()
+                     if (e.get("type") or "").lower() == "submit"
+                     or _LOGIN_SUBMIT_RE.search(e.get("name") or "")), None)
+            submitted = False
+            if submit_ref:
+                self._locator(str(submit_ref)).click(timeout=10000)
+                submitted = True
+                try:
+                    self.page.wait_for_load_state("domcontentloaded",
+                                                  timeout=10000)
+                except Exception:
+                    pass
+        except (PermissionError, LookupError):
+            raise
+        except Exception:
+            raise RuntimeError(
+                "Falha ao preencher a credencial no navegador.") from None
+        finally:
+            username = password = None
+        log.info("Credencial do cofre preenchida em %s (submit=%s).",
+                 host, submitted)
+        return {"ok": True, "action": "vault_fill", "submitted": submitted,
+                "url": self.current_url}
+
+    def close(self, reason: str = "completed"):
+        if getattr(self, "_closed", False):
+            return
+        self._closed = True
+        log.info("Fechando navegador: %s.", reason)
+        try:
+            self.context.close()
+        except Exception:
+            pass
+        try:
+            self.play.stop()
+        except Exception:
+            pass
+
+
+# --- Waiting with the browser window open ----------------------------------
+# Root cause of the production bug: needs_user/needs_approval used to end
+# the task loop, and the finally in run() closed the driver seconds after
+# opening it, leaving no time to log in. Now the agent keeps the window
+# open and visible, polls the backend control endpoint (renewing the task
+# lease) and the page itself, and only closes on completion, cancellation,
+# denial, expiry or error -- always recording the reason.
+
+def _control(client, task_id, event="heartbeat", **fields):
+    if not task_id:
+        return {}
+    try:
+        return api(client, "POST",
+                   f"/api/mi-local-agent/tasks/{task_id}/control",
+                   timeout=30, json={"event": event, **fields})
+    except Exception:
+        log.warning("Controle da tarefa %s falhou (%s); tentando de novo.",
+                    task_id, event)
+        return {}
+
+
+def report_close(client, task_id, reason):
+    """Record why the browser is closing, locally and in task progress."""
+    log.info("Encerrando navegador da tarefa %s: %s.", task_id, reason)
+    if task_id:
+        _control(client, task_id, "closed", reason=reason)
+
+
+def wait_for_user(client, driver, task_id, *, wait_seconds=600,
+                  reason="login", initial_url="",
+                  initial_has_password=None, auto_resume=True,
+                  poll_seconds=2.0, sleep=None, clock=None,
+                  stop_event=None):
+    """Keep the window open until login/approval resolves or expires.
+
+    Returns {"outcome": resumed_auto|continue|approved|vault_fill|denied|
+    cancelled|expired|closed_by_user|stopped, "control": {...}}.
+    Activity (URL change) renews the deadline, capped at 4x the wait so a
+    forgotten window still closes eventually with a recorded reason.
+    """
+    sleep = sleep or (lambda seconds: STOP_EVENT.wait(seconds))
+    clock = clock or time.monotonic
+    stop_event = stop_event or STOP_EVENT
+    wait_seconds = max(1, int(wait_seconds or 600))
+    started = clock()
+    deadline = started + wait_seconds
+    hard_deadline = started + wait_seconds * 4
+    driver.bring_to_front()
+    set_tray_title("Aguardando login/aprovação — janela aberta")
+    _notify(LOGIN_WAIT_MESSAGE if reason in ("login", "mfa_captcha",
+                                             "login_session")
+            else "A MI precisa de uma aprovação no painel do Mastermaq; "
+                 "a janela do navegador continua aberta.")
+    log.info("Aguardando %s com a janela aberta por até %ss (tarefa %s).",
+             reason, wait_seconds, task_id)
+    last_url = initial_url or driver.current_url
+    had_password = initial_has_password
+    clear_polls = 0
+    while not stop_event.is_set():
+        if driver.is_closed():
+            log.info("Janela fechada pelo usuário durante a espera (%s).",
+                     reason)
+            if task_id and reason != "login_session":
+                _control(client, task_id, "closed",
+                         reason="closed_by_user")
+            return {"outcome": "closed_by_user", "control": {}}
+        state = {}
+        try:
+            state = driver.login_state()
+        except Exception:
+            state = {}
+        url = state.get("url") or driver.current_url
+        has_password = state.get("has_password")
+        if had_password is None and has_password:
+            had_password = True
+        if url and last_url and url != last_url:
+            # Activity: the human is progressing (SSO steps, MFA...).
+            deadline = min(hard_deadline, clock() + wait_seconds)
+            log.info("Atividade na janela (URL mudou); espera renovada.")
+            clear_polls = 0
+        last_url = url or last_url
+        control = _control(client, task_id, "waiting", url=url,
+                           reason=reason) if task_id else {}
+        action = control.get("action")
+        if control.get("cancelled") or action == "cancel":
+            _notify("Tarefa cancelada; fechando a janela da MI.")
+            return {"outcome": "cancelled", "control": control}
+        if action == "denied":
+            _notify("Aprovação negada; fechando a janela da MI sem "
+                    "executar essa etapa.")
+            return {"outcome": "denied", "control": control}
+        if action == "vault_fill":
+            return {"outcome": "vault_fill", "control": control}
+        if action == "resume_approved":
+            return {"outcome": "approved", "control": control}
+        if action == "continue":
+            return {"outcome": "continue", "control": control}
+        if action == "wait_user" and reason == "approval":
+            # Vault use was denied: fall back to manual login in the same
+            # window with a fresh wait instead of closing.
+            reason = "login"
+            auto_resume = True
+            deadline = min(hard_deadline, clock() + wait_seconds)
+            _notify(LOGIN_WAIT_MESSAGE)
+            log.info("Cofre negado; aguardando login manual na mesma janela.")
+        if auto_resume and reason == "account_switch" \
+                and has_password is True:
+            clear_polls += 1
+            if clear_polls >= 2:
+                log.info("Tela de login após logout detectada; retomando "
+                         "para entrar com a conta pedida.")
+                if task_id:
+                    _control(client, task_id, "login_done", url=url)
+                return {"outcome": "resumed_auto", "control": control}
+        elif reason == "account_switch":
+            clear_polls = 0
+        elif auto_resume and reason in ("login", "mfa_captcha", "ask_user",
+                                        "loop_detected",
+                                        "credential_choice"):
+            left_login = bool(had_password) and has_password is False \
+                and url and url != "about:blank"
+            moved_on = reason in ("login", "mfa_captcha", "ask_user") \
+                and has_password is False and initial_url \
+                and url and url != initial_url
+            if left_login or moved_on:
+                clear_polls += 1
+                if clear_polls >= 2:
+                    log.info("Saída da tela de login detectada; retomando.")
+                    if task_id:
+                        _control(client, task_id, "login_done", url=url)
+                    return {"outcome": "resumed_auto", "control": control}
+            else:
+                clear_polls = 0
+        if clock() >= deadline:
+            log.warning("Espera de %s expirou após %ss; avisando o backend "
+                        "e fechando a janela.", reason,
+                        int(clock() - started))
+            if task_id:
+                _control(client, task_id, "expired", reason=reason, url=url)
+            _notify("Tempo de espera esgotado; a janela da MI foi fechada. "
+                    "Retome a tarefa para tentar de novo.")
+            return {"outcome": "expired", "control": control}
+        sleep(poll_seconds)
+    return {"outcome": "stopped", "control": {}}
+
+
+def do_vault_fill(client, driver, task_id, vault_info):
+    """Fetch the approved secret (device-auth) and fill it in the driver.
+
+    Returns a structured action_result without any secret. Domain is
+    re-checked here and in the driver before anything is typed.
+    """
+    vault_info = vault_info or {}
+    stored = vault_info.get("domain") or ""
+    host = host_of(driver.current_url)
+    if not domain_matches(host, stored):
+        log.warning("Preenchimento do cofre recusado: host %s fora do "
+                    "domínio salvo %s.", host, stored)
+        _control(client, task_id, "vault_fill_failed", reason="domain")
+        return _hybrid_error(
+            "vault_domain_mismatch",
+            "Domínio atual não confere com o domínio da credencial; "
+            "login manual na janela aberta.")
+    # Make sure refs from the approved observation are the live ones.
+    try:
+        driver.snapshot()
+    except Exception:
+        pass
+    try:
+        secret = api(client, "POST",
+                     f"/api/mi-local-agent/tasks/{task_id}/vault-fill",
+                     timeout=30,
+                     json={"url": driver.current_url,
+                           "credential_id": vault_info.get("credential_id"),
+                           "username_ref": vault_info.get("username_ref"),
+                           "password_ref": vault_info.get("password_ref")})
+        if vault_info.get("credential_id") and secret.get("credential_id") \
+                and str(secret["credential_id"]) != \
+                str(vault_info["credential_id"]):
+            log.warning("Backend liberou credencial diferente da aprovada; "
+                        "não preenchendo.")
+            _control(client, task_id, "vault_fill_failed",
+                     reason="credential_mismatch")
+            return _hybrid_error(
+                "vault_credential_mismatch",
+                "Credencial diferente da aprovada; login manual na janela "
+                "aberta.")
+    except Exception:
+        log.warning("Backend não liberou a credencial do cofre; login "
+                    "manual na janela aberta.")
+        return _hybrid_error(
+            "vault_unavailable",
+            "Credencial indisponível; login manual na janela aberta.")
+    try:
+        if not domain_matches(host_of(driver.current_url),
+                              secret.get("domain") or stored):
+            _control(client, task_id, "vault_fill_failed", reason="domain")
+            return _hybrid_error(
+                "vault_domain_mismatch",
+                "Domínio mudou antes do preenchimento; login manual.")
+        result = driver.fill_credential(
+            secret.get("username"), secret.get("password"),
+            username_ref=secret.get("username_ref")
+            or vault_info.get("username_ref"),
+            password_ref=secret.get("password_ref")
+            or vault_info.get("password_ref"),
+            expected_domain=secret.get("domain") or stored,
+            submit_ref=secret.get("submit_ref")
+            or vault_info.get("submit_ref"))
+        _control(client, task_id, "vault_filled",
+                 credential_id=vault_info.get("credential_id")
+                 or secret.get("credential_id"),
+                 label=vault_info.get("label") or secret.get("label"),
+                 url=driver.current_url)
+        return result
+    except Exception as exc:
+        log.warning("Falha ao preencher credencial do cofre (%s); login "
+                    "manual na janela aberta.", type(exc).__name__)
+        _control(client, task_id, "vault_fill_failed", reason="fill")
+        return _hybrid_error(
+            "vault_fill_failed",
+            "Falha ao preencher com o cofre; login manual na janela aberta.")
+    finally:
+        secret = None
 
 
 def run_hybrid_task(client, driver: BrowserDriver, task: dict, call_id):
-    """Structured loop: snapshot -> backend/model -> action -> snapshot."""
+    """Structured loop: snapshot -> backend/model -> action -> snapshot.
+
+    Returns the browser close reason. Login/MFA (waiting_user) and safety
+    approval keep the SAME window open and resume in it; the driver is
+    only closed by the caller after this returns.
+    """
     tid = task["id"]
     action_result = None
     screenshot_b64 = None
-    if task.get("resume_approved") and task.get("pending_hybrid_action"):
+    if task.get("vault_fill_approved") and task.get("vault_pending"):
+        # Approved while this agent was reconnecting: fill once, then let
+        # the normal observation loop judge the result.
+        action_result = do_vault_fill(client, driver, tid,
+                                      task["vault_pending"])
+    elif task.get("resume_approved") and task.get("pending_hybrid_action"):
         # The administrator approved this exact action; execute it once,
         # then report through the normal observation channel.
         action_result = driver.execute_hybrid(task["pending_hybrid_action"])
@@ -770,10 +1206,31 @@ def run_hybrid_task(client, driver: BrowserDriver, task: dict, call_id):
         try:
             observation = driver.snapshot()
         except Exception as exc:
+            if driver.is_closed():
+                report_close(client, tid, "closed_by_user")
+                return "closed_by_user"
+            if isinstance(exc, PermissionError) \
+                    and "manual" not in str(exc).lower():
+                # Login/SSO redirect outside the authorized domains: keep
+                # the window open for manual login; the resumed snapshot
+                # is validated again before anything reaches the model.
+                log.warning("Página fora dos domínios durante login; "
+                            "aguardando com a janela aberta.")
+                _control(client, tid, "waiting_user", reason="login",
+                         url=driver.current_url)
+                wait = wait_for_user(
+                    client, driver, tid, wait_seconds=600, reason="login",
+                    initial_url=driver.current_url)
+                if wait["outcome"] in ("continue", "resumed_auto"):
+                    continue
+                return {"expired": "expired", "cancelled": "cancelled",
+                        "closed_by_user": "closed_by_user"}.get(
+                            wait["outcome"], "policy_blocked")
             api(client, "POST", f"/api/mi-local-agent/tasks/{tid}/result",
                 json={"error": str(exc)[:1000], "call_id": call_id})
             log.exception("Snapshot bloqueado pela política local")
-            return
+            return "policy_blocked" if isinstance(exc, PermissionError) \
+                else "error"
         step = api(client, "POST", f"/api/mi-local-agent/tasks/{tid}/observe-hybrid",
                    timeout=OBSERVE_TIMEOUT,
                    json={"observation": observation,
@@ -782,24 +1239,240 @@ def run_hybrid_task(client, driver: BrowserDriver, task: dict, call_id):
                          "screenshot_b64": screenshot_b64})
         action_result = None
         screenshot_b64 = None
+        if step.get("cancelled"):
+            return "cancelled"
+        if step.get("needs_approval") or step.get("waiting_approval"):
+            wait = wait_for_user(
+                client, driver, tid,
+                wait_seconds=step.get("wait_seconds") or 600,
+                reason="approval", initial_url=observation.get("url"),
+                initial_has_password=observation_has_password(observation),
+                auto_resume=False)
+            outcome, control = wait["outcome"], wait["control"]
+            if outcome == "vault_fill":
+                call_id = control.get("call_id") or step.get("call_id") \
+                    or call_id
+                action_result = do_vault_fill(client, driver, tid,
+                                              control.get("vault") or {})
+                continue
+            if outcome == "approved":
+                hybrid_action = control.get("hybrid_action")
+                call_id = control.get("call_id") or step.get("call_id") \
+                    or call_id
+                if hybrid_action:
+                    action_result = driver.execute_hybrid(hybrid_action)
+                    screenshot_b64 = action_result.pop("screenshot_b64", None)
+                continue
+            if outcome in ("continue", "resumed_auto"):
+                call_id = step.get("call_id") or call_id
+                continue
+            return {"denied": "denied", "expired": "expired",
+                    "cancelled": "cancelled",
+                    "closed_by_user": "closed_by_user"}.get(outcome, "error")
+        if step.get("waiting_user") or step.get("needs_user"):
+            # Legacy backends answered done+needs_user; still keep the
+            # window open and resume instead of closing it.
+            if step.get("message"):
+                _notify(str(step["message"])[:220])
+            wait = wait_for_user(
+                client, driver, tid,
+                wait_seconds=step.get("wait_seconds") or 600,
+                reason=step.get("reason") or "login",
+                initial_url=observation.get("url"),
+                initial_has_password=observation_has_password(observation))
+            outcome, control = wait["outcome"], wait["control"]
+            if outcome == "vault_fill":
+                call_id = control.get("call_id") or step.get("call_id") \
+                    or call_id
+                action_result = do_vault_fill(client, driver, tid,
+                                              control.get("vault") or {})
+                continue
+            if outcome == "approved":
+                hybrid_action = control.get("hybrid_action")
+                if hybrid_action:
+                    action_result = driver.execute_hybrid(hybrid_action)
+                    screenshot_b64 = action_result.pop("screenshot_b64", None)
+                call_id = control.get("call_id") or step.get("call_id") \
+                    or call_id
+                continue
+            if outcome in ("continue", "resumed_auto"):
+                call_id = step.get("call_id") or call_id
+                action_result = {
+                    "ok": True, "action": "user_intervention",
+                    "resumed": outcome,
+                    "message": "Usuário concluiu login/intervenção na "
+                               "janela aberta; verifique a página atual."}
+                continue
+            return {"denied": "denied", "expired": "expired",
+                    "cancelled": "cancelled",
+                    "closed_by_user": "closed_by_user"}.get(outcome, "error")
         if step.get("done"):
             log.info("Tarefa híbrida encerrada: %s", step.get("message", ""))
-            return
-        if step.get("needs_approval"):
-            log.warning("Tarefa híbrida aguardando aprovação.")
-            if TRAY_ICON:
-                TRAY_ICON.notify(
-                    "A MI precisa de uma aprovação no painel do Mastermaq.",
-                    "Mastermaq MI")
-            STOP_EVENT.wait(5)
-            return
+            return "error" if step.get("status") == "error" else "completed"
         action = step.get("action")
         if not action:
+            if step.get("duplicate"):
+                STOP_EVENT.wait(2)
+                continue
             log.warning("Backend não retornou ação híbrida; encerrando tarefa.")
-            return
+            return "error"
         call_id = step.get("call_id") or action.get("call_id")
         action_result = driver.execute_hybrid(action)
         screenshot_b64 = action_result.pop("screenshot_b64", None)
+    return "agent_stopped"
+
+
+def run_visual_task(client, driver: BrowserDriver, task: dict, call_id,
+                    safety_acks):
+    """Visual Computer Use loop; approval/login keep the window open."""
+    tid = task["id"]
+    if task.get("resume_approved"):
+        approved_actions = task.get("pending_actions") or []
+        try:
+            driver.execute(approved_actions)
+            api(client, "POST", f"/api/mi-local-agent/tasks/{tid}/result",
+                json={"ok": True, "call_id": call_id,
+                      "executed": len(approved_actions)})
+            safety_acks = task.get("approved_safety_checks") or safety_acks
+        except Exception as exc:
+            api(client, "POST", f"/api/mi-local-agent/tasks/{tid}/result",
+                json={"error": str(exc)[:1000], "call_id": call_id})
+            log.exception("Falha executando ação aprovada")
+            return "error"
+    while not STOP_EVENT.is_set():
+        try:
+            shot = base64.b64encode(driver.screenshot()).decode("ascii")
+        except Exception as exc:
+            if driver.is_closed():
+                report_close(client, tid, "closed_by_user")
+                return "closed_by_user"
+            if isinstance(exc, PermissionError) \
+                    and "manual" not in str(exc).lower():
+                log.warning("Página fora dos domínios durante login; "
+                            "aguardando com a janela aberta.")
+                _control(client, tid, "waiting_user", reason="login",
+                         url=driver.current_url)
+                wait = wait_for_user(
+                    client, driver, tid, wait_seconds=600, reason="login",
+                    initial_url=driver.current_url)
+                if wait["outcome"] in ("continue", "resumed_auto"):
+                    call_id = None
+                    continue
+                return {"expired": "expired", "cancelled": "cancelled",
+                        "closed_by_user": "closed_by_user"}.get(
+                            wait["outcome"], "policy_blocked")
+            api(client, "POST", f"/api/mi-local-agent/tasks/{tid}/result",
+                json={"error": str(exc)[:1000], "call_id": call_id})
+            log.exception("Captura bloqueada pela política local")
+            return "policy_blocked" if isinstance(exc, PermissionError) \
+                else "error"
+        step = api(client, "POST", f"/api/mi-local-agent/tasks/{tid}/observe",
+                   timeout=OBSERVE_TIMEOUT,
+                   json={"screenshot_b64": shot, "mime_type": "image/png",
+                         "page_url": driver.page.url,
+                         "page_title": driver.page.title(),
+                         "call_id": call_id,
+                         "acknowledged_safety_checks": safety_acks})
+        if step.get("cancelled"):
+            return "cancelled"
+        if step.get("needs_approval") or step.get("waiting_approval"):
+            wait = wait_for_user(
+                client, driver, tid,
+                wait_seconds=step.get("wait_seconds") or 600,
+                reason="approval", initial_url=driver.current_url,
+                auto_resume=False)
+            outcome, control = wait["outcome"], wait["control"]
+            if outcome == "approved":
+                actions = control.get("actions") or []
+                call_id = control.get("call_id") or step.get("call_id") \
+                    or call_id
+                safety_acks = control.get("approved_safety_checks") or []
+                try:
+                    driver.execute(actions)
+                    api(client, "POST",
+                        f"/api/mi-local-agent/tasks/{tid}/result",
+                        json={"ok": True, "call_id": call_id,
+                              "executed": len(actions)})
+                except Exception as exc:
+                    api(client, "POST",
+                        f"/api/mi-local-agent/tasks/{tid}/result",
+                        json={"error": str(exc)[:1000], "call_id": call_id})
+                    log.exception("Falha executando ação aprovada")
+                    return "error"
+                continue
+            return {"denied": "denied", "expired": "expired",
+                    "cancelled": "cancelled",
+                    "closed_by_user": "closed_by_user"}.get(outcome, "error")
+        if step.get("waiting_user") or step.get("needs_user"):
+            wait = wait_for_user(
+                client, driver, tid,
+                wait_seconds=step.get("wait_seconds") or 600,
+                reason="login", initial_url=driver.current_url)
+            outcome = wait["outcome"]
+            if outcome in ("continue", "resumed_auto"):
+                # Backend restarted the visual conversation; fresh shot.
+                call_id = None
+                safety_acks = []
+                continue
+            return {"denied": "denied", "expired": "expired",
+                    "cancelled": "cancelled",
+                    "closed_by_user": "closed_by_user"}.get(outcome, "error")
+        if step.get("done"):
+            log.info("Tarefa concluída: %s", step.get("message", ""))
+            return "error" if step.get("status") == "error" else "completed"
+        actions = step.get("computer_calls") or []
+        if not actions:
+            log.warning("Muse não retornou ações; encerrando tarefa.")
+            return "error"
+        call_id = step.get("call_id")
+        try:
+            driver.execute(actions)
+            safety_acks = []
+            api(client, "POST", f"/api/mi-local-agent/tasks/{tid}/result",
+                json={"ok": True, "call_id": call_id,
+                      "executed": len(actions)})
+        except Exception as exc:
+            api(client, "POST", f"/api/mi-local-agent/tasks/{tid}/result",
+                json={"error": str(exc)[:1000], "call_id": call_id})
+            log.exception("Falha executando ação do Muse")
+            return "error"
+    return "agent_stopped"
+
+
+def run_login_session(client, driver: BrowserDriver, task: dict):
+    """Manual login window: no model, stays open until done/closed/timeout."""
+    tid = task.get("id")
+    url = task.get("url") or ""
+    parsed = urlparse(url)
+    if parsed.scheme != "https" or not parsed.hostname \
+            or parsed.username or parsed.password:
+        log.warning("Sessão de login com URL inválida recusada.")
+        if tid:
+            _control(client, tid, "expired", reason="invalid_url")
+        return "error"
+    driver.page.goto(url, wait_until="domcontentloaded", timeout=30000)
+    driver.bring_to_front()
+    set_tray_title("Login manual — janela aberta")
+    _notify("Faça login na janela aberta do navegador. Ela ficará aberta "
+            "até você concluir e clicar em 'Já entrei, continuar' no "
+            "painel, fechar a janela ou o tempo esgotar.")
+    if tid:
+        _control(client, tid, "waiting", url=driver.current_url,
+                 reason="login_session")
+    wait = wait_for_user(
+        client, driver, tid,
+        wait_seconds=task.get("wait_seconds") or 1800,
+        reason="login_session", initial_url=driver.current_url,
+        auto_resume=False)
+    outcome = wait["outcome"]
+    if outcome == "continue":
+        return "completed"
+    if outcome == "closed_by_user":
+        if tid:
+            _control(client, tid, "closed", reason="closed_by_user")
+        return "closed_by_user"
+    return {"expired": "expired", "cancelled": "cancelled"}.get(
+        outcome, "error")
 
 
 def run():
@@ -825,88 +1498,85 @@ def run():
     try:
         with httpx.Client(headers=headers) as client:
             while not STOP_EVENT.is_set():
+                close_reason = "completed"
+                current_tid = None
                 try:
+                    if TRAY_LOGIN_REQUEST.is_set():
+                        TRAY_LOGIN_REQUEST.clear()
+                        url = TRAY_LOGIN_URL.get("url") or ""
+                        TASK_ACTIVE.set()
+                        driver = BrowserDriver([host_of(url)])
+                        close_reason = run_login_session(client, driver, {
+                            "id": None, "url": url,
+                            "wait_seconds": max(60, int(os.getenv(
+                                "MI_LOGIN_SESSION_SECONDS", "1800")))})
+                        continue
                     payload = api(client, "GET", "/api/mi-local-agent/next")
                     set_tray_title("Conectado — aguardando tarefa")
                     task = payload.get("task")
                     if not task:
-                        set_tray_title("Conectado — aguardando tarefa")
                         STOP_EVENT.wait(POLL_SECONDS)
                         continue
 
-                    tid = task["id"]
+                    tid = current_tid = task["id"]
                     TASK_ACTIVE.set()
                     set_tray_title("Executando tarefa")
-                    log.info("Tarefa recebida: %s", tid)
-                    # Approved resume executes pending actions; orphan resume
-                    # only re-observes first (call_id continues the model
-                    # conversation without re-executing anything).
-                    call_id = (task.get("pending_call_id") if task.get("resume_approved")
-                               else task.get("resume_call_id") if task.get("resume_orphan")
+                    log.info("Tarefa recebida: %s (kind=%s)", tid,
+                             task.get("kind") or "browser")
+                    # Approved resume executes pending actions; orphan /
+                    # waiting resume only re-observes first (call_id
+                    # continues the model conversation without
+                    # re-executing anything).
+                    call_id = (task.get("pending_call_id")
+                               if task.get("resume_approved")
+                               else task.get("resume_call_id")
+                               if task.get("resume_orphan")
+                               or task.get("resume_waiting")
                                else None)
                     safety_acks = task.get("approved_safety_checks") or []
                     try:
                         driver = BrowserDriver(task.get("domains") or [])
-                        if task.get("domains"):
-                            driver.page.goto("https://" + task["domains"][0], wait_until="domcontentloaded", timeout=30000)
-                            driver.validate_page()
+                        if task.get("kind") != "login_session":
+                            start_url = ""
+                            pending = task.get("vault_pending") or {}
+                            last = task.get("last_observation") or {}
+                            for candidate in (pending.get("url"),
+                                              last.get("url")):
+                                if candidate and any(
+                                        domain_matches(host_of(candidate), d)
+                                        for d in task.get("domains") or []):
+                                    start_url = candidate
+                                    break
+                            if not start_url and task.get("domains"):
+                                start_url = "https://" + task["domains"][0]
+                            if start_url:
+                                driver.page.goto(
+                                    start_url,
+                                    wait_until="domcontentloaded",
+                                    timeout=30000)
+                                # No validate_page here: a login/SSO
+                                # redirect is handled by the waiting
+                                # logic in the task loop, keeping the
+                                # window open instead of closing it.
                     except Exception as exc:
-                        api(client, "POST", f"/api/mi-local-agent/tasks/{tid}/result",
-                            json={"error": "Não foi possível abrir o Chrome: " + str(exc)[:900], "call_id": call_id})
+                        close_reason = "error"
+                        api(client, "POST",
+                            f"/api/mi-local-agent/tasks/{tid}/result",
+                            json={"error": "Não foi possível abrir o Chrome: "
+                                           + str(exc)[:900],
+                                  "call_id": call_id})
                         raise
 
-                    if task.get("mode") == "hybrid":
-                        run_hybrid_task(client, driver, task, call_id)
-                        continue
-
-                    if task.get("resume_approved"):
-                        approved_actions = task.get("pending_actions") or []
-                        try:
-                            driver.execute(approved_actions)
-                            api(client, "POST", f"/api/mi-local-agent/tasks/{tid}/result",
-                                json={"ok": True, "call_id": call_id, "executed": len(approved_actions)})
-                        except Exception as exc:
-                            api(client, "POST", f"/api/mi-local-agent/tasks/{tid}/result",
-                                json={"error": str(exc)[:1000], "call_id": call_id})
-                            raise
-
-                    while not STOP_EVENT.is_set():
-                        try:
-                            shot = base64.b64encode(driver.screenshot()).decode("ascii")
-                        except Exception as exc:
-                            api(client, "POST", f"/api/mi-local-agent/tasks/{tid}/result",
-                                json={"error": str(exc)[:1000], "call_id": call_id})
-                            log.exception("Captura bloqueada pela política local")
-                            break
-                        step = api(client, "POST", f"/api/mi-local-agent/tasks/{tid}/observe",
-                                   timeout=OBSERVE_TIMEOUT,
-                                   json={"screenshot_b64": shot, "mime_type": "image/png", "page_url": driver.page.url, "page_title": driver.page.title(),
-                                         "call_id": call_id, "acknowledged_safety_checks": safety_acks})
-                        if step.get("done"):
-                            log.info("Tarefa concluída: %s", step.get("message", ""))
-                            break
-                        if step.get("needs_approval"):
-                            log.warning("Tarefa aguardando aprovação de segurança.")
-                            if TRAY_ICON:
-                                TRAY_ICON.notify("A MI precisa de uma aprovação no painel do Mastermaq.", "Mastermaq MI")
-                            STOP_EVENT.wait(5)
-                            break
-                        actions = step.get("computer_calls") or []
-                        if not actions:
-                            log.warning("Muse não retornou ações; encerrando tarefa.")
-                            break
-                        call_id = step.get("call_id")
-                        try:
-                            driver.execute(actions)
-                            safety_acks = []
-                            api(client, "POST", f"/api/mi-local-agent/tasks/{tid}/result",
-                                json={"ok": True, "call_id": call_id, "executed": len(actions)})
-                        except Exception as exc:
-                            api(client, "POST", f"/api/mi-local-agent/tasks/{tid}/result",
-                                json={"error": str(exc)[:1000], "call_id": call_id})
-                            log.exception("Falha executando ação do Muse")
-                            break
+                    if task.get("kind") == "login_session":
+                        close_reason = run_login_session(client, driver, task)
+                    elif task.get("mode") == "hybrid":
+                        close_reason = run_hybrid_task(
+                            client, driver, task, call_id)
+                    else:
+                        close_reason = run_visual_task(
+                            client, driver, task, call_id, safety_acks)
                 except httpx.HTTPStatusError as exc:
+                    close_reason = "error"
                     if exc.response.status_code == 401:
                         log.error("Token do agente recusado ou revogado. É necessário novo pareamento.")
                         if TRAY_ICON:
@@ -916,19 +1586,29 @@ def run():
                     set_tray_title("Reconectando")
                     STOP_EVENT.wait(5)
                 except Exception:
+                    close_reason = "error"
                     log.exception("Falha na tarefa/comunicação")
                     set_tray_title("Reconectando")
                     STOP_EVENT.wait(5)
                 finally:
                     TASK_ACTIVE.clear()
                     if driver:
-                        driver.close()
+                        # The ONLY close point for a task window, reached
+                        # after completion/cancel/deny/expiry/error --
+                        # never while waiting for login or approval.
+                        if current_tid:
+                            try:
+                                report_close(client, current_tid,
+                                             close_reason)
+                            except Exception:
+                                pass
+                        driver.close(reason=close_reason)
                         driver = None
                     if not STOP_EVENT.is_set():
                         set_tray_title("Conectado — aguardando tarefa")
     finally:
         if driver:
-            driver.close()
+            driver.close(reason="agent_stopped")
         if TRAY_ICON:
             TRAY_ICON.stop()
         log.info("Agente MI encerrado.")

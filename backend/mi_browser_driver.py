@@ -368,7 +368,99 @@ class CloudBrowserDriver:
             return _error("action_failed", f"{name}: {str(exc)[:500]}",
                           retryable=name in ("TimeoutError", "Timeout"))
 
-    def close(self):
+    # -- login waiting / vault fill -----------------------------------------
+    def bring_to_front(self):
+        try:
+            self.page.bring_to_front()
+        except Exception:
+            pass
+
+    def is_closed(self) -> bool:
+        try:
+            if hasattr(self.page, "is_closed") and self.page.is_closed():
+                return True
+        except Exception:
+            return True
+        try:
+            return not self.context.pages
+        except Exception:
+            return True
+
+    @property
+    def current_url(self) -> str:
+        try:
+            return self.page.url or ""
+        except Exception:
+            return ""
+
+    def fill_credential(self, username, password, username_ref=None,
+                        password_ref=None, expected_domain=None,
+                        submit_ref=None) -> dict:
+        """Fill an approved vault credential directly in this driver.
+
+        Called by mi_vault.fill_credential (secret never leaves the
+        executor, never logged/returned) or by the cloud worker's adapter
+        with the approved refs. The current host must match the stored
+        domain (exact or subdomain) and the authorized domains.
+        """
+        host = browser_tools.domain_of(self.current_url)
+        if expected_domain and not browser_tools.domain_matches(
+                host, expected_domain):
+            raise PermissionError(
+                "Domínio atual não confere com o domínio da credencial.")
+        if self.allowed_domains and not browser_tools.domain_allowed(
+                self.current_url, self.allowed_domains):
+            raise PermissionError("Navegação fora dos domínios autorizados.")
+        elements = getattr(self, "_elements", {}) or {}
+        if not password_ref:
+            password_ref = next(
+                (ref for ref, e in elements.items()
+                 if (e.get("type") or "").lower() == "password"), None)
+        if not username_ref:
+            for ref, element in elements.items():
+                if ref == password_ref:
+                    break
+                if (element.get("type") or "").lower() in (
+                        "text", "email", "tel", "number"):
+                    username_ref = ref
+                    break
+        if not password_ref:
+            raise LookupError("Campo de senha não encontrado na tela.")
+        try:
+            if username_ref:
+                locator = self._locator(str(username_ref))
+                locator.click(timeout=10000)
+                locator.fill(str(username or ""), timeout=5000)
+            locator = self._locator(str(password_ref))
+            locator.click(timeout=10000)
+            locator.fill(str(password or ""), timeout=5000)
+            if not submit_ref:
+                submit_ref = next(
+                    (ref for ref, e in elements.items()
+                     if (e.get("type") or "").lower() == "submit"
+                     or browser_tools.LOGIN_SUBMIT_RE.search(
+                         e.get("name") or "")), None)
+            submitted = False
+            if submit_ref:
+                self._locator(str(submit_ref)).click(timeout=10000)
+                submitted = True
+                try:
+                    self.page.wait_for_load_state("domcontentloaded",
+                                                  timeout=10000)
+                except Exception:
+                    pass
+        except (PermissionError, LookupError):
+            raise
+        except Exception:
+            # Playwright messages can echo the typed value: generic only.
+            raise RuntimeError(
+                "Falha ao preencher a credencial no navegador.") from None
+        finally:
+            username = password = None
+        return {"ok": True, "action": "vault_fill", "submitted": submitted,
+                "url": self.current_url}
+
+    def close(self, reason: str = "completed"):
         try:
             self.context.close()
         finally:

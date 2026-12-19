@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
 import axios from 'axios';
 import { toast } from 'sonner';
-import { Plus, Send, Trash2, MessageSquare, Loader2, Sparkles, Paperclip, X, FileText, Check, Brain, Camera, Download, AlertCircle, Mic, Volume2 } from 'lucide-react';
+import { Plus, Send, Trash2, MessageSquare, Loader2, Sparkles, Paperclip, X, FileText, Check, Brain, Camera, Download, AlertCircle, Mic, Volume2, KeyRound, Eye, EyeOff, Pencil, LogIn } from 'lucide-react';
 import DashboardLayout from '../components/DashboardLayout';
 import { useAuth } from '../context/AuthContext';
 import {
@@ -154,7 +154,486 @@ const Bubble = ({ m, onDecide }) => {
   );
 };
 
-const ConversationList = ({ convs, activeId, onSelect, onNew, onDelete, mobileOpen, agentStatus, pairCode, onPair, onDownloadAgent, onRefreshAgent, onSafetyDecision, onRevokeDevice }) => (
+// --- Cofre de credenciais -------------------------------------------------
+// A senha só é digitada aqui e enviada ao backend; nunca volta do servidor
+// nem é exibida depois de salva. O usuário vem do backend e é mascarado
+// na tela. O uso pela MI exige aprovação (cartão vault_fill) decidida nas
+// aprovações do agente local.
+const maskUsername = (username) => {
+  const value = String(username || '');
+  if (!value) return '—';
+  const [local, domain] = value.split('@');
+  const masked = local.length <= 2 ? `${local[0] || ''}***` : `${local.slice(0, 2)}***${local.slice(-1)}`;
+  return domain ? `${masked}@${domain}` : masked;
+};
+
+const formatVaultDate = (iso) => {
+  if (!iso) return 'Nunca';
+  const date = new Date(iso);
+  return Number.isNaN(date.getTime()) ? '—' : date.toLocaleString('pt-BR');
+};
+
+const approvalCodes = (task) => [
+  task?.code, task?.kind, task?.type, task?.status,
+  ...((task?.pending_safety_checks || []).flatMap(check =>
+    typeof check === 'string' ? [check] : [check?.code, check?.kind, check?.type, check?.name])),
+].filter(Boolean).map(code => String(code).toLowerCase());
+
+const isVaultFillApproval = (task) => approvalCodes(task).some(code => code.includes('vault_fill'));
+
+// O mesmo site pode ter várias contas no cofre (ex.: Telecontrol HQ e
+// Telecontrol Hisense, mesmo endereço): o nome diferencia, a MI escolhe
+// pelo contexto do pedido e pergunta se ficar ambíguo. O cartão de
+// aprovação mostra a credencial escolhida (nome + usuário mascarado)
+// vindos do check vault_fill, quando o executor os envia.
+const vaultApprovalCheck = (task) => (task?.pending_safety_checks || [])
+  .find(check => check && typeof check === 'object'
+    && String(check.code || check.kind || check.type || '').toLowerCase().includes('vault_fill'));
+
+const vaultCheckCredential = (check) => {
+  if (!check) return null;
+  const label = check.label || check.credential_label || check.name || check.credential_name || '';
+  const masked = check.username_masked || check.masked_username
+    || (check.username ? maskUsername(check.username) : '');
+  const options = Array.isArray(check.options) ? check.options : [];
+  if (!label && !masked && !options.length) return null;
+  return { label, masked, options };
+};
+
+const vaultOptionText = (option) => {
+  const label = option?.label || option?.name || option?.domain || 'Credencial';
+  const masked = option?.username_masked || option?.masked_username
+    || (option?.username ? maskUsername(option.username) : '');
+  return masked ? `${label} · usuário ${masked}` : label;
+};
+
+// Lista ordenada/agrupada por domínio + nome: contas do mesmo site
+// (HQ/Hisense) aparecem juntas, diferenciadas pelo nome.
+const groupVaultCredentials = (credentials) => {
+  const sorted = [...(credentials || [])].sort((a, b) =>
+    String(a.domain || '').localeCompare(String(b.domain || ''), 'pt-BR')
+    || String(a.label || a.name || '').localeCompare(String(b.label || b.name || ''), 'pt-BR'));
+  const groups = [];
+  sorted.forEach(cred => {
+    const domain = cred.domain || 'Sem domínio';
+    const last = groups[groups.length - 1];
+    if (last && last.domain === domain) last.credentials.push(cred);
+    else groups.push({ domain, credentials: [cred] });
+  });
+  return groups;
+};
+
+// Cartão de aprovação vault_fill: qual conta será usada (nome + usuário
+// mascarado do check), ou as opções quando a MI pergunta qual usar.
+const VaultApprovalCredential = ({ task }) => {
+  const cred = vaultCheckCredential(vaultApprovalCheck(task));
+  if (!cred) return null;
+  return (
+    <div className="text-[10px] text-gray-700" data-testid={`mi-vault-approval-credential-${task.id}`}>
+      {cred.options.length > 1 ? (
+        <>
+          <p className="font-medium">Qual credencial devo usar?</p>
+          <ul className="list-disc pl-4" data-testid={`mi-vault-approval-options-${task.id}`}>
+            {cred.options.map((option, index) => (
+              <li key={option.id || option.credential_id || index}>{vaultOptionText(option)}</li>
+            ))}
+          </ul>
+        </>
+      ) : (
+        <p>
+          Credencial escolhida: <span className="font-medium">{cred.label || 'do cofre'}</span>
+          {cred.masked ? <> · usuário <span data-testid={`mi-vault-approval-username-masked-${task.id}`}>{cred.masked}</span></> : null}
+        </p>
+      )}
+    </div>
+  );
+};
+
+const domainOfLoginUrl = (value) => {
+  try {
+    const text = String(value || '').trim();
+    if (!text) return '';
+    const host = new URL(text.includes('://') ? text : `https://${text}`).hostname.toLowerCase();
+    return host.startsWith('www.') ? host.slice(4) : host;
+  } catch { return ''; }
+};
+
+// Tarefa esperando o usuário entrar manualmente (login/MFA/CAPTCHA) ou
+// pausada: aí o botão certo é "Já entrei, continuar", não aprovar etapa.
+const isLoginWait = (task) => {
+  const codes = approvalCodes(task);
+  if (codes.some(code => /manual_login|login_required|waiting_user|user_login|browser_login|login_session/.test(code))) return true;
+  return ['paused', 'waiting_user'].includes(String(task?.status || '').toLowerCase());
+};
+
+const vaultInputClass = 'w-full rounded-md border border-gray-300 px-2.5 py-2 text-sm outline-none focus:border-gray-500 bg-white';
+const vaultLabelClass = 'block text-xs font-medium text-gray-700 mb-1';
+
+const PasswordField = ({ value, onChange, show, onToggle, testId, placeholder, autoComplete = 'new-password' }) => (
+  <div className="relative">
+    <input type={show ? 'text' : 'password'} value={value} onChange={onChange}
+      className={`${vaultInputClass} pr-9`} placeholder={placeholder}
+      autoComplete={autoComplete} data-testid={testId} />
+    <button type="button" onClick={onToggle} tabIndex={-1}
+      aria-label={show ? 'Ocultar senha' : 'Mostrar senha'}
+      className="absolute right-2 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-700"
+      data-testid={`${testId}-toggle`}>
+      {show ? <EyeOff size={16} /> : <Eye size={16} />}
+    </button>
+  </div>
+);
+
+const VaultPanel = ({ auth, onClose, onContinueTask, onRefreshAgent }) => {
+  const [status, setStatus] = useState(null); // null = consultando
+  const [credentials, setCredentials] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [form, setForm] = useState({ label: '', url: '', username: '', password: '' });
+  const [showPassword, setShowPassword] = useState(false);
+  const [editingId, setEditingId] = useState(null);
+  const [editForm, setEditForm] = useState({ label: '', url: '', username: '', password: '' });
+  const [showEditPassword, setShowEditPassword] = useState(false);
+  const [confirmRevokeId, setConfirmRevokeId] = useState(null);
+  const [loginUrl, setLoginUrl] = useState('');
+  const [loginBusy, setLoginBusy] = useState(false);
+  const [loginTask, setLoginTask] = useState(null); // { id, url } da sessão aberta
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const res = await axios.get(`${API}/mi-vault/status`, auth());
+      setStatus(res.data);
+      if (res.data?.enabled) {
+        const list = await axios.get(`${API}/mi-vault/credentials`, auth());
+        setCredentials(list.data.credentials || []);
+      } else {
+        setCredentials([]);
+      }
+    } catch (e) {
+      // Cofre indisponível não quebra a tela da MI: mostra o estado e segue.
+      setStatus({ enabled: false, message: e?.response?.data?.detail || 'Não foi possível consultar o cofre de credenciais agora.' });
+      setCredentials([]);
+    } finally {
+      setLoading(false);
+    }
+  }, [auth]);
+
+  useEffect(() => { load(); }, [load]);
+
+  const createCredential = async (e) => {
+    e.preventDefault();
+    if (!form.url.trim() || !form.username.trim() || !form.password) {
+      toast.error('Informe URL de login, usuário e senha.');
+      return;
+    }
+    setSaving(true);
+    try {
+      await axios.post(`${API}/mi-vault/credentials`, {
+        label: form.label.trim(), url: form.url.trim(),
+        username: form.username.trim(), password: form.password,
+      }, auth());
+      setForm({ label: '', url: '', username: '', password: '' });
+      setShowPassword(false);
+      toast.success('Credencial guardada no cofre. A senha não será exibida de novo.');
+      load();
+    } catch (err) {
+      toast.error(err?.response?.data?.detail || 'Não foi possível guardar a credencial.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const startEdit = (cred) => {
+    setEditingId(cred.id);
+    setConfirmRevokeId(null);
+    setShowEditPassword(false);
+    // Senha nunca vem do servidor: o campo de troca começa vazio.
+    setEditForm({ label: cred.label || cred.name || '', url: cred.url || '', username: cred.username || '', password: '' });
+  };
+
+  const saveEdit = async (e) => {
+    e.preventDefault();
+    setSaving(true);
+    try {
+      const body = { label: editForm.label.trim(), url: editForm.url.trim(), username: editForm.username.trim() };
+      if (editForm.password) body.password = editForm.password;
+      await axios.patch(`${API}/mi-vault/credentials/${editingId}`, body, auth());
+      setEditingId(null);
+      setEditForm({ label: '', url: '', username: '', password: '' });
+      toast.success(editForm.password ? 'Credencial atualizada e senha trocada.' : 'Credencial atualizada.');
+      load();
+    } catch (err) {
+      toast.error(err?.response?.data?.detail || 'Não foi possível atualizar a credencial.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const revokeCredential = async (cred) => {
+    setSaving(true);
+    try {
+      await axios.post(`${API}/mi-vault/credentials/${cred.id}/revoke`, {}, auth());
+      setConfirmRevokeId(null);
+      if (editingId === cred.id) setEditingId(null);
+      toast.success('Credencial revogada: a senha guardada foi apagada do cofre.');
+      load();
+    } catch (err) {
+      toast.error(err?.response?.data?.detail || 'Não foi possível revogar a credencial.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const openLoginBrowser = async (e) => {
+    e.preventDefault();
+    const url = loginUrl.trim();
+    if (!url) { toast.error('Informe a URL da página de login.'); return; }
+    setLoginBusy(true);
+    try {
+      const res = await axios.post(`${API}/mi-local-agent/login-session`, { url }, auth());
+      const taskId = res.data?.task_id || res.data?.id || res.data?.task?.id || null;
+      setLoginTask(taskId ? { id: taskId, url } : null);
+      toast.success('Navegador aberto para login. Entre na sua conta; a MI não digita sua senha.');
+      onRefreshAgent?.();
+    } catch (err) {
+      toast.error(err?.response?.data?.detail || 'Não foi possível abrir o navegador para login. Confira se o agente local está conectado.');
+    } finally {
+      setLoginBusy(false);
+    }
+  };
+
+  const continueLogin = async () => {
+    if (!loginTask?.id) return;
+    setLoginBusy(true);
+    try {
+      if (await onContinueTask(loginTask.id)) setLoginTask(null);
+    } finally {
+      setLoginBusy(false);
+    }
+  };
+
+  const credentialGroups = groupVaultCredentials(credentials);
+  const formDomain = domainOfLoginUrl(form.url);
+  const sameDomainCount = formDomain
+    ? credentials.filter(cred => cred.domain === formDomain && cred.status !== 'revoked').length
+    : 0;
+
+  return (
+    <div className="fixed inset-0 z-40 flex items-start sm:items-center justify-center bg-black/40 p-3 overflow-y-auto" data-testid="mi-vault-overlay">
+      <div className="w-full max-w-2xl rounded-xl bg-white shadow-xl my-auto" data-testid="mi-vault-panel" role="dialog" aria-label="Cofre de credenciais">
+        <div className="flex items-center gap-2 px-4 py-3 border-b border-gray-200">
+          <KeyRound size={18} style={{ color: NAVY }} />
+          <h2 className="text-base font-semibold text-gray-900 flex-1">Cofre de credenciais</h2>
+          <span className={status?.enabled ? 'text-[11px] font-medium text-green-700' : 'text-[11px] font-medium text-amber-700'} data-testid="mi-vault-status">
+            {status === null ? 'Consultando…' : status.enabled ? 'Ativo' : 'Desligado'}
+          </span>
+          <button type="button" onClick={onClose} aria-label="Fechar cofre" className="text-gray-400 hover:text-gray-700" data-testid="mi-vault-close-btn"><X size={18} /></button>
+        </div>
+
+        <div className="px-4 py-4 space-y-5 max-h-[80vh] overflow-y-auto">
+          <p className="text-xs text-gray-500">
+            Guarde URL de login, nome, usuário e senha para a MI preencher o login por você,
+            sempre com a sua aprovação. A senha fica cifrada no servidor, nunca é exibida
+            depois de salva e nunca passa pelo modelo de IA. Pode cadastrar várias contas
+            para o mesmo site (ex.: Telecontrol HQ e Telecontrol Hisense no mesmo endereço),
+            diferenciando pelo nome: a MI escolhe pelo contexto do pedido e pergunta qual
+            usar quando não der para distinguir.
+          </p>
+
+          {loading && <p className="flex items-center gap-2 text-sm text-gray-500"><Loader2 size={15} className="animate-spin" /> Carregando o cofre…</p>}
+
+          {!loading && status && !status.enabled && (
+            <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-3 text-sm text-amber-900 space-y-1" data-testid="mi-vault-disabled">
+              <p className="font-semibold flex items-center gap-1.5"><AlertCircle size={15} /> Cofre desligado no servidor</p>
+              <p className="text-xs leading-relaxed">{status.message}</p>
+              <p className="text-xs leading-relaxed">
+                Depois de configurar <code className="font-mono">MI_VAULT_KEY</code> e reiniciar o backend,
+                reabra esta tela para cadastrar as credenciais.
+              </p>
+            </div>
+          )}
+
+          {!loading && status?.enabled && (
+            <>
+              <form onSubmit={createCredential} className="rounded-lg border border-gray-200 p-3 space-y-3" data-testid="mi-vault-form">
+                <p className="text-sm font-semibold text-gray-800">Nova credencial</p>
+                <div className="grid sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className={vaultLabelClass} htmlFor="mi-vault-name">Nome</label>
+                    <input id="mi-vault-name" value={form.label} onChange={e => setForm({ ...form, label: e.target.value })}
+                      className={vaultInputClass} placeholder="Ex.: Telecontrol HQ ou Telecontrol Hisense" data-testid="mi-vault-name-input" />
+                    <p className="text-[11px] text-gray-500 mt-1" data-testid="mi-vault-name-help">
+                      O nome diferencia contas do mesmo site e é como a MI escolhe a conta
+                      pelo pedido (ex.: “OSs da Hisense” usa Telecontrol Hisense).
+                    </p>
+                  </div>
+                  <div>
+                    <label className={vaultLabelClass} htmlFor="mi-vault-url">URL de login</label>
+                    <input id="mi-vault-url" type="url" inputMode="url" value={form.url}
+                      onChange={e => setForm({ ...form, url: e.target.value })}
+                      className={vaultInputClass} placeholder="https://…/login" data-testid="mi-vault-url-input" />
+                  </div>
+                  <div>
+                    <label className={vaultLabelClass} htmlFor="mi-vault-username">Usuário</label>
+                    <input id="mi-vault-username" value={form.username} autoComplete="username"
+                      onChange={e => setForm({ ...form, username: e.target.value })}
+                      className={vaultInputClass} placeholder="Usuário ou e-mail de acesso" data-testid="mi-vault-username-input" />
+                  </div>
+                  <div>
+                    <label className={vaultLabelClass} htmlFor="mi-vault-password">Senha</label>
+                    <PasswordField value={form.password} show={showPassword}
+                      onChange={e => setForm({ ...form, password: e.target.value })}
+                      onToggle={() => setShowPassword(s => !s)}
+                      testId="mi-vault-password-input" placeholder="Senha (não será exibida depois)" />
+                  </div>
+                </div>
+                {sameDomainCount > 0 && (
+                  <p className="text-[11px] text-gray-600 rounded-md bg-gray-50 border border-gray-200 px-2 py-1.5" data-testid="mi-vault-same-domain-hint">
+                    Já há {sameDomainCount} credencial(is) ativa(s) para {formDomain}. Pode
+                    cadastrar outra para o mesmo site — use um nome diferente para a MI
+                    distinguir as contas (ex.: Telecontrol HQ, Telecontrol Hisense).
+                  </p>
+                )}
+                <button type="submit" disabled={saving}
+                  className="rounded-md px-3 py-2 text-sm font-medium text-white disabled:opacity-50" style={{ background: NAVY }}
+                  data-testid="mi-vault-create-btn">
+                  {saving ? 'Guardando…' : 'Guardar no cofre'}
+                </button>
+              </form>
+
+              <div className="space-y-2" data-testid="mi-vault-list">
+                <p className="text-sm font-semibold text-gray-800">Credenciais guardadas ({credentials.length})</p>
+                {credentials.length === 0 && (
+                  <p className="text-xs text-gray-500" data-testid="mi-vault-empty">
+                    Nenhuma credencial ainda. Cadastre a primeira no formulário acima.
+                  </p>
+                )}
+                {credentialGroups.map(group => (
+                  <div key={group.domain} className="space-y-2" data-testid={`mi-vault-group-${group.domain}`}>
+                    <p className="text-[11px] font-semibold text-gray-500 break-all" data-testid={`mi-vault-group-title-${group.domain}`}>
+                      {group.domain} · {group.credentials.length} credencial(is)
+                      {group.credentials.length > 1 ? ' — diferenciadas pelo nome' : ''}
+                    </p>
+                    {group.credentials.map(cred => (
+                  <div key={cred.id} className="rounded-lg border border-gray-200 px-3 py-3" data-testid={`mi-vault-credential-${cred.id}`}>
+                    <div className="flex items-start gap-2">
+                      <div className="flex-1 min-w-0">
+                        <p className="text-sm font-medium text-gray-900 truncate">{cred.label || cred.name || cred.domain}</p>
+                        <p className="text-xs text-gray-500 break-all">{cred.url || cred.domain}</p>
+                        <p className="text-xs text-gray-500 mt-1">
+                          Usuário: <span data-testid={`mi-vault-username-masked-${cred.id}`}>{cred.username_masked || maskUsername(cred.username)}</span>
+                          {' · '}Última utilização: {formatVaultDate(cred.last_used_at)}
+                          {cred.scope === 'company' ? ' · Empresa' : ''}
+                        </p>
+                      </div>
+                      <span className={`text-[10px] font-medium px-2 py-0.5 rounded-full ${cred.status === 'revoked' ? 'bg-red-50 text-red-700' : 'bg-green-50 text-green-700'}`}>
+                        {cred.status === 'revoked' ? 'Revogada' : 'Ativa'}
+                      </span>
+                    </div>
+                    {cred.status !== 'revoked' && editingId !== cred.id && confirmRevokeId !== cred.id && (
+                      <div className="flex flex-wrap gap-2 mt-2">
+                        <button type="button" onClick={() => startEdit(cred)}
+                          className="flex items-center gap-1 rounded-md border border-gray-200 px-2 py-1 text-xs text-gray-700"
+                          data-testid={`mi-vault-edit-btn-${cred.id}`}><Pencil size={12} /> Editar</button>
+                        <button type="button" onClick={() => setLoginUrl(cred.url || '')}
+                          className="flex items-center gap-1 rounded-md border border-gray-200 px-2 py-1 text-xs text-gray-700"
+                          data-testid={`mi-vault-use-login-url-${cred.id}`}><LogIn size={12} /> Usar URL no login manual</button>
+                        <button type="button" onClick={() => setConfirmRevokeId(cred.id)}
+                          className="flex items-center gap-1 rounded-md border border-red-200 px-2 py-1 text-xs text-red-700"
+                          data-testid={`mi-vault-revoke-btn-${cred.id}`}><Trash2 size={12} /> Revogar</button>
+                      </div>
+                    )}
+                    {confirmRevokeId === cred.id && (
+                      <div className="mt-2 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-900" data-testid={`mi-vault-revoke-confirm-${cred.id}`}>
+                        <p>Revogar esta credencial? A senha guardada é apagada do cofre e a MI não poderá mais usá-la.</p>
+                        <div className="flex gap-2 mt-2">
+                          <button type="button" disabled={saving} onClick={() => revokeCredential(cred)}
+                            className="rounded px-2 py-1 text-white disabled:opacity-50" style={{ background: RED }}
+                            data-testid={`mi-vault-revoke-confirm-btn-${cred.id}`}>Sim, revogar e excluir</button>
+                          <button type="button" onClick={() => setConfirmRevokeId(null)}
+                            className="rounded border border-gray-300 px-2 py-1 text-gray-700">Cancelar</button>
+                        </div>
+                      </div>
+                    )}
+                    {editingId === cred.id && (
+                      <form onSubmit={saveEdit} className="mt-3 space-y-3 border-t border-gray-100 pt-3" data-testid="mi-vault-edit-form">
+                        <div className="grid sm:grid-cols-2 gap-3">
+                          <div>
+                            <label className={vaultLabelClass}>Nome</label>
+                            <input value={editForm.label} onChange={e => setEditForm({ ...editForm, label: e.target.value })}
+                              className={vaultInputClass} placeholder="Ex.: Telecontrol HQ ou Telecontrol Hisense" data-testid="mi-vault-edit-name-input" />
+                          </div>
+                          <div>
+                            <label className={vaultLabelClass}>URL de login</label>
+                            <input type="url" inputMode="url" value={editForm.url}
+                              onChange={e => setEditForm({ ...editForm, url: e.target.value })}
+                              className={vaultInputClass} data-testid="mi-vault-edit-url-input" />
+                          </div>
+                          <div>
+                            <label className={vaultLabelClass}>Usuário</label>
+                            <input value={editForm.username} autoComplete="username"
+                              onChange={e => setEditForm({ ...editForm, username: e.target.value })}
+                              className={vaultInputClass} data-testid="mi-vault-edit-username-input" />
+                          </div>
+                          <div>
+                            <label className={vaultLabelClass}>Trocar senha (opcional)</label>
+                            <PasswordField value={editForm.password} show={showEditPassword}
+                              onChange={e => setEditForm({ ...editForm, password: e.target.value })}
+                              onToggle={() => setShowEditPassword(s => !s)}
+                              testId="mi-vault-edit-password-input"
+                              placeholder="Deixe vazio para manter a atual" />
+                          </div>
+                        </div>
+                        <div className="flex gap-2">
+                          <button type="submit" disabled={saving}
+                            className="rounded-md px-3 py-1.5 text-xs font-medium text-white disabled:opacity-50" style={{ background: NAVY }}
+                            data-testid="mi-vault-edit-save-btn">{saving ? 'Salvando…' : 'Salvar alterações'}</button>
+                          <button type="button" onClick={() => setEditingId(null)}
+                            className="rounded-md border border-gray-300 px-3 py-1.5 text-xs text-gray-700">Cancelar</button>
+                        </div>
+                      </form>
+                    )}
+                  </div>
+                    ))}
+                  </div>
+                ))}
+              </div>
+            </>
+          )}
+
+          <form onSubmit={openLoginBrowser} className="rounded-lg border border-gray-200 p-3 space-y-2" data-testid="mi-vault-login-session-form">
+            <p className="text-sm font-semibold text-gray-800">Entrar manualmente no navegador da MI</p>
+            <p className="text-xs text-gray-500">
+              Abre a página de login no navegador do agente local para você entrar com a sua
+              senha (e MFA/CAPTCHA, se pedir). A MI não digita nem vê a sua senha.
+            </p>
+            <div className="flex flex-col sm:flex-row gap-2">
+              <input type="url" inputMode="url" value={loginUrl} onChange={e => setLoginUrl(e.target.value)}
+                className={`${vaultInputClass} flex-1`}
+                placeholder="URL de login (ex.: página de login do Telecontrol)"
+                data-testid="mi-vault-login-url-input" />
+              <button type="submit" disabled={loginBusy}
+                className="flex items-center justify-center gap-1 rounded-md px-3 py-2 text-sm font-medium text-white disabled:opacity-50 shrink-0"
+                style={{ background: NAVY }} data-testid="mi-vault-login-open-btn">
+                <LogIn size={14} /> Abrir navegador para login
+              </button>
+            </div>
+            {loginTask && (
+              <div className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900" data-testid="mi-vault-login-waiting">
+                <p className="break-all">Navegador aberto em {loginTask.url}. Faça o login e depois confirme:</p>
+                <button type="button" disabled={loginBusy} onClick={continueLogin}
+                  className="mt-2 rounded px-3 py-1.5 text-xs font-medium text-white disabled:opacity-50" style={{ background: NAVY }}
+                  data-testid="mi-vault-login-continue-btn">Já entrei, continuar</button>
+              </div>
+            )}
+          </form>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+const ConversationList = ({ convs, activeId, onSelect, onNew, onDelete, mobileOpen, agentStatus, pairCode, onPair, onDownloadAgent, onRefreshAgent, onSafetyDecision, onRevokeDevice, onOpenVault, onContinueTask }) => (
   <aside className={`${mobileOpen ? 'flex absolute inset-y-0 left-0 z-30 shadow-xl' : 'hidden'} md:static md:shadow-none md:flex w-64 shrink-0 flex-col border-r border-gray-200 bg-white`} data-testid="mi-conversation-list">
     <div className="p-3">
       <button onClick={onNew} className="w-full flex items-center gap-2 px-3 py-2.5 rounded-lg text-white text-sm font-medium transition-opacity hover:opacity-90" style={{ background: NAVY }} data-testid="mi-new-conversation-btn">
@@ -201,14 +680,58 @@ const ConversationList = ({ convs, activeId, onSelect, onNew, onDelete, mobileOp
       ))}
       {(agentStatus?.pending_approvals || []).map(task => (
         <div key={task.id} className="border-t border-amber-200 pt-2 space-y-1" data-testid={`mi-agent-safety-${task.id}`}>
-          <p className="text-[10px] font-semibold text-amber-800">Aprovação de segurança necessária</p>
-          <p className="text-[10px] text-gray-600 line-clamp-2">{task.task}</p>
-          <div className="flex gap-1">
-            <button onClick={() => onSafetyDecision(task.id, "approve")} className="flex-1 rounded px-2 py-1 text-[10px] text-white" style={{ background: NAVY }}>Aprovar etapa</button>
-            <button onClick={() => onSafetyDecision(task.id, "deny")} className="flex-1 rounded border border-gray-200 px-2 py-1 text-[10px] text-gray-600">Negar</button>
-          </div>
+          <p className="text-[10px] font-semibold text-amber-800">
+            {isVaultFillApproval(task)
+              ? 'A MI quer usar uma credencial do cofre'
+              : isLoginWait(task)
+                ? 'Aguardando você entrar no navegador'
+                : 'Aprovação de segurança necessária'}
+          </p>
+          <p className="text-[10px] text-gray-600 line-clamp-3">
+            {(task.pending_safety_checks || []).find(check => check?.message)?.message
+              || task.task || task.title || task.summary || task.message
+              || (isVaultFillApproval(task)
+                ? 'Preencher o login com a credencial guardada no cofre, sem mostrar a senha.'
+                : 'Conclua o login no navegador do agente local e confirme para a MI continuar.')}
+          </p>
+          {((task.pending_safety_checks || []).find(check => check?.domain || check?.host)?.domain
+            || task.domain || task.url) && (
+            <p className="text-[10px] text-gray-500 break-all">
+              {(task.pending_safety_checks || []).find(check => check?.domain || check?.host)?.domain || task.domain || task.url}
+            </p>
+          )}
+          {isVaultFillApproval(task) && <VaultApprovalCredential task={task} />}
+          {isLoginWait(task) ? (
+            <button onClick={() => onContinueTask(task.id)} className="w-full rounded px-2 py-1 text-[10px] text-white" style={{ background: NAVY }} data-testid={`mi-agent-continue-${task.id}`}>Já entrei, continuar</button>
+          ) : (
+            <div className="flex gap-1">
+              <button onClick={() => onSafetyDecision(task.id, "approve")} className="flex-1 rounded px-2 py-1 text-[10px] text-white" style={{ background: NAVY }} data-testid={`mi-agent-approve-${task.id}`}>{isVaultFillApproval(task) ? 'Autorizar uso do cofre' : 'Aprovar etapa'}</button>
+              <button onClick={() => onSafetyDecision(task.id, "deny")} className="flex-1 rounded border border-gray-200 px-2 py-1 text-[10px] text-gray-600" data-testid={`mi-agent-deny-${task.id}`}>Negar</button>
+            </div>
+          )}
         </div>
       ))}
+      {(agentStatus?.waiting_user || [])
+        .filter(task => !(agentStatus?.pending_approvals || []).some(p => p.id === task.id))
+        .map(task => (
+          <div key={task.id} className="border-t border-amber-200 pt-2 space-y-1" data-testid={`mi-agent-waiting-${task.id}`}>
+            <p className="text-[10px] font-semibold text-amber-800">Aguardando você entrar no navegador</p>
+            <p className="text-[10px] text-gray-600 line-clamp-2">
+              {task.summary || task.task || 'Faça o login (e MFA/CAPTCHA, se pedir) na janela do agente local e confirme para a MI continuar.'}
+            </p>
+            {task.url && <p className="text-[10px] text-gray-500 break-all">{task.url}</p>}
+            <button onClick={() => onContinueTask(task.id)} disabled={!!task.resume_requested}
+              className="w-full rounded px-2 py-1 text-[10px] text-white disabled:opacity-50" style={{ background: NAVY }}
+              data-testid={`mi-agent-continue-${task.id}`}>
+              {task.resume_requested ? 'Continuando…' : 'Já entrei, continuar'}
+            </button>
+          </div>
+        ))}
+    </div>
+    <div className="m-3 mt-0">
+      <button onClick={onOpenVault} className="w-full flex items-center justify-center gap-1.5 rounded-md border border-gray-200 px-2 py-2 text-xs font-medium text-gray-700 hover:border-gray-400" data-testid="mi-vault-open-btn">
+        <KeyRound size={13} style={{ color: NAVY }} /> Cofre de credenciais
+      </button>
     </div>
   </aside>
 );
@@ -245,6 +768,7 @@ export default function MiPage() {
   const [histOpen, setHistOpen] = useState(false);
   const [agentStatus, setAgentStatus] = useState({ connected: false, devices: [] });
   const [pairCode, setPairCode] = useState("");
+  const [vaultOpen, setVaultOpen] = useState(false);
   const fileRef = useRef(null);
   const endRef = useRef(null);
 
@@ -493,6 +1017,20 @@ export default function MiPage() {
     }
   };
 
+  // Retoma tarefa pausada esperando login manual ("Já entrei, continuar").
+  const continueAgentTask = async (taskId) => {
+    try {
+      await axios.post(`${API}/mi-local-agent/tasks/${taskId}/continue`, {}, auth());
+      toast.success('Login confirmado. A MI vai continuar a tarefa.');
+      refreshAgent();
+      return true;
+    } catch (e) {
+      toast.error(e?.response?.data?.detail || 'Não foi possível continuar a tarefa.');
+      refreshAgent();
+      return false;
+    }
+  };
+
   const downloadLocalAgent = async () => {
     try {
       const res = await axios.get(`${API}/mi-local-agent/package.zip`, { ...auth(), responseType: "blob" });
@@ -681,11 +1219,16 @@ export default function MiPage() {
       <div className="relative flex h-[calc(100vh-8rem)] lg:h-[calc(100vh-10rem)] rounded-xl border border-gray-200 overflow-hidden bg-gray-50" data-testid="mi-page">
         {histOpen && <div className="md:hidden absolute inset-0 z-20 bg-black/30" onClick={() => setHistOpen(false)} data-testid="mi-history-backdrop" />}
         <ConversationList convs={convs} activeId={activeId} mobileOpen={histOpen} agentStatus={agentStatus} pairCode={pairCode} onPair={createPairingCode} onDownloadAgent={downloadLocalAgent} onRefreshAgent={refreshAgent} onSafetyDecision={decideAgentSafety} onRevokeDevice={revokeAgentDevice}
+          onOpenVault={() => { setHistOpen(false); setVaultOpen(true); }} onContinueTask={continueAgentTask}
           onSelect={(id) => { setHistOpen(false); selectConv(id); }} onNew={() => { setHistOpen(false); newConv(); }} onDelete={deleteConv} />
         <section className="flex-1 flex flex-col min-w-0">
-          <div className="md:hidden p-2 border-b border-gray-200 bg-white flex items-center justify-between">
-            <button onClick={() => setHistOpen(o => !o)} className="flex items-center gap-1.5 text-xs font-medium px-2 py-1.5 rounded-md border border-gray-200" style={{ color: NAVY }} data-testid="mi-history-toggle-btn"><MessageSquare size={14} /> Histórico ({convs.length})</button>
-            <button onClick={newConv} className="flex items-center gap-1 text-xs font-medium" style={{ color: NAVY }} data-testid="mi-new-conversation-mobile-btn"><Plus size={14} /> Nova conversa</button>
+          <div className="p-2 border-b border-gray-200 bg-white flex items-center justify-between gap-2">
+            <button onClick={() => setHistOpen(o => !o)} className="md:hidden flex items-center gap-1.5 text-xs font-medium px-2 py-1.5 rounded-md border border-gray-200" style={{ color: NAVY }} data-testid="mi-history-toggle-btn"><MessageSquare size={14} /> Histórico ({convs.length})</button>
+            <span className="hidden md:block text-xs text-gray-500">Credenciais de login ficam no cofre, com aprovação a cada uso.</span>
+            <div className="flex items-center gap-3">
+              <button onClick={() => setVaultOpen(true)} className="flex items-center gap-1.5 text-xs font-medium px-2 py-1.5 rounded-md border border-gray-200 hover:border-gray-400" style={{ color: NAVY }} data-testid="mi-vault-open-top-btn"><KeyRound size={14} /> Cofre de credenciais</button>
+              <button onClick={newConv} className="md:hidden flex items-center gap-1 text-xs font-medium" style={{ color: NAVY }} data-testid="mi-new-conversation-mobile-btn"><Plus size={14} /> Nova conversa</button>
+            </div>
           </div>
           <div className="flex-1 overflow-y-auto px-4 py-6" data-testid="mi-messages">
             {messages.length === 0 ? <EmptyState onPick={send} /> : (
@@ -787,6 +1330,10 @@ export default function MiPage() {
           </form>
         </section>
       </div>
+      {vaultOpen && (
+        <VaultPanel auth={auth} onClose={() => setVaultOpen(false)}
+          onContinueTask={continueAgentTask} onRefreshAgent={refreshAgent} />
+      )}
     </DashboardLayout>
   );
 }

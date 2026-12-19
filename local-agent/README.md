@@ -89,9 +89,39 @@ Com o setup instalado, o agente verifica periodicamente (padrão: a cada
 - O auto-update não toca no token (Gerenciador de Credenciais), no
   pareamento, no perfil Chrome nem nos logs.
 
-## Login nos sites
+## Login nos sites (janela fica aberta)
 
-O agente usa um perfil Chrome separado em `%LOCALAPPDATA%\Mastermaq\MI\ChromeProfile`. Para autenticar em um site pela primeira vez, feche temporariamente o agente e execute `login.bat`; faça login nesse perfil e feche o Chrome. Não use seu perfil pessoal.
+O agente usa um perfil Chrome separado em `%LOCALAPPDATA%\Mastermaq\MI\ChromeProfile`. Não use seu perfil pessoal.
+
+- **Durante uma tarefa**: se o site pedir login, MFA ou CAPTCHA, a janela
+  do navegador **continua aberta e visível** por até 10 minutos
+  (`MI_LOGIN_WAIT_SECONDS` no servidor). Faça login nela e clique em
+  **Já entrei, continuar** no painel da MI — ou só conclua o login: a MI
+  detecta a saída da tela de login e retoma sozinha, na mesma janela.
+  Atividade na janela (mudança de URL nas etapas de SSO/MFA) renova a
+  espera. O mesmo vale para aprovação de segurança: a janela espera a
+  decisão e retoma na mesma página após aprovar; só fecha após negar,
+  cancelar ou o tempo esgotar, sempre registrando o motivo no log e no
+  progresso da tarefa.
+- **Abrir navegador para login**: pelo painel da MI (informando a URL) ou
+  pelo menu da bandeja → **Abrir navegador para login**. A janela fica
+  aberta por até 30 minutos (`MI_LOGIN_SESSION_SECONDS`) até você fechar
+  a janela ou clicar em **Já entrei, continuar**; a autenticação fica
+  guardada no perfil para as próximas tarefas. Não é mais necessário
+  fechar o agente e executar `login.bat` (ele continua existindo como
+  alternativa manual).
+- **Cofre de credenciais**: se houver credencial do cofre para o domínio,
+  a MI pede aprovação mostrando o nome da credencial e o usuário
+  mascarado. Aprovando, o agente preenche usuário/senha direto no
+  navegador (a senha nunca passa pelo modelo, painel ou logs) e envia o
+  login; se aparecer MFA/CAPTCHA, a janela continua aberta para você
+  concluir. Negar o cofre não fecha nada: vira login manual na mesma
+  janela. Com várias contas no mesmo endereço (ex.: **Telecontrol HQ** e
+  **Telecontrol Hisense**), a MI escolhe pelo nome citado no pedido
+  ("OS da Hisense", "relatório HQ"); se o pedido não deixar claro qual
+  conta, ela pergunta antes de preencher qualquer coisa. Se o perfil
+  estiver logado na outra conta, a MI sai dela (Sair/Logout) antes de
+  entrar com a conta pedida — nunca mistura sessões.
 
 ## Segurança e consumo
 
@@ -101,7 +131,8 @@ O agente usa um perfil Chrome separado em `%LOCALAPPDATA%\Mastermaq\MI\ChromePro
 - O Muse só é chamado quando existe uma tarefa visual em execução.
 - Só são aceitos domínios incluídos na tarefa autorizada.
 - Páginas de manuais técnicos são bloqueadas antes do envio de screenshots à Meta.
-- CAPTCHA, MFA e domínios não autorizados interrompem a execução.
+- CAPTCHA/MFA mantêm a janela aberta aguardando você; domínios não
+  autorizados e manuais técnicos continuam bloqueados.
 - Aprovações de segurança continuam sendo feitas no painel MI.
 - O agente não executa shell nem scripts solicitados pelo modelo. Downloads
   só dentro da tarefa autorizada e para a pasta controlada da MI.
@@ -112,6 +143,8 @@ Clique com o botão direito no ícone **Mastermaq MI** perto do relógio:
 
 - **Status**: versão e estado atual (conectado, executando tarefa,
   reconectando…).
+- **Abrir navegador para login**: abre o perfil da MI na URL informada
+  (ou em `MI_LOGIN_URL`) e mantém a janela aberta para login manual.
 - **Abrir pasta de logs** / **Abrir arquivo de log**: logs em
   `%LOCALAPPDATA%\Mastermaq\MI\agent.log`.
 - **Verificar atualização**: checa o manifesto agora e avisa o resultado.
@@ -147,8 +180,10 @@ Clique com o botão direito no ícone **Mastermaq MI** perto do relógio:
 - Uploads só são possíveis com arquivos que você colocar manualmente em
   `%LOCALAPPDATA%\Mastermaq\MI\uploads` (máximo 10 MiB); a MI não acessa
   outras pastas do computador.
-- A MI nunca digita senhas. Login, MFA e CAPTCHA pausam a tarefa e pedem
-  sua intervenção. Ações sensíveis (enviar, pagar, confirmar, excluir)
-  continuam exigindo aprovação no painel.
+- A MI só digita senha vinda do cofre, após sua aprovação, direto no
+  navegador e só no domínio salvo. Sem cofre (ou negando), login, MFA e
+  CAPTCHA mantêm a janela aberta aguardando sua intervenção e retomam
+  na mesma janela. Ações sensíveis (enviar, pagar, confirmar, excluir)
+  continuam exigindo aprovação no painel, também sem fechar a janela.
 - Diálogos do navegador não são confirmados automaticamente; eles são
   registrados e mostrados à MI na próxima observação.

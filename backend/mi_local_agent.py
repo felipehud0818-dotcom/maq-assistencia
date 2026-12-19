@@ -19,6 +19,7 @@ from pymongo import ReturnDocument
 import mi_browser_tools as browser_tools
 import mi_muse_provider as muse
 import mi_orchestrator as orch
+import mi_vault as vault
 
 try:
     MAX_STEPS = max(5, min(200, int(os.getenv("MI_LOCAL_AGENT_MAX_STEPS", "30"))))
@@ -34,8 +35,74 @@ except ValueError:
     LEASE_SECONDS = 360
 
 
-def _lease_until() -> str:
-    return _iso(_now() + timedelta(seconds=LEASE_SECONDS))
+def _lease_until(seconds: int = None) -> str:
+    return _iso(_now() + timedelta(seconds=seconds or LEASE_SECONDS))
+
+
+# --- Login / approval waiting ---------------------------------------------
+# The browser window must stay open while the human logs in (Telecontrol
+# SSO/MFA takes minutes) or decides an approval. The task therefore waits
+# in ``waiting_user`` / ``awaiting_safety_approval`` with a lease that
+# covers the whole wait and is renewed by the agent's control heartbeat,
+# so the orphan-resume path never duplicates a task whose window is open.
+LOGIN_WAIT_MESSAGE = (
+    "Faça login na janela aberta do navegador e clique em "
+    "'Já entrei, continuar' (ou aguarde a retomada automática)")
+
+
+def _env_seconds(name: str, default: int, low: int, high: int) -> int:
+    try:
+        return max(low, min(high, int(os.getenv(name, str(default)))))
+    except ValueError:
+        return default
+
+
+def login_wait_seconds() -> int:
+    """How long the window stays open waiting for login/MFA (default 10 min)."""
+    return _env_seconds("MI_LOGIN_WAIT_SECONDS", 600, 5, 7200)
+
+
+def approval_wait_seconds() -> int:
+    return _env_seconds("MI_APPROVAL_WAIT_SECONDS", login_wait_seconds(),
+                        5, 7200)
+
+
+def login_session_seconds() -> int:
+    """Manual login session window lifetime (default 30 min)."""
+    return _env_seconds("MI_LOGIN_SESSION_SECONDS", 1800, 5, 14400)
+
+
+def validate_login_url(value: str) -> tuple:
+    """Validate a manual-login URL: https, real domain, no credentials."""
+    from urllib.parse import urlparse
+    raw = str(value or "").strip()
+    parsed = urlparse(raw)
+    if parsed.scheme != "https" or not parsed.hostname:
+        raise ValueError("Informe uma URL https válida para o login.")
+    if parsed.username or parsed.password:
+        raise ValueError("A URL de login não pode conter usuário/senha.")
+    try:
+        domain = vault.normalize_domain(parsed.hostname)
+    except ValueError:
+        raise ValueError("Domínio de login inválido.")
+    if browser_tools.is_manual_page(raw):
+        raise ValueError("URL de manual técnico não é permitida para login.")
+    return raw, domain
+
+
+def _wait_lease_until(wait_seconds: int) -> str:
+    # Lease covers the wait plus slack; the agent renews it while waiting.
+    return _lease_until(max(LEASE_SECONDS, int(wait_seconds) + 120))
+
+
+def _public_url(url: str) -> str:
+    """URL without query/fragment (tokens never land in task docs/logs)."""
+    from urllib.parse import urlparse, urlunparse
+    parsed = urlparse(str(url or ""))
+    if not parsed.hostname:
+        return ""
+    return urlunparse((parsed.scheme or "https", parsed.netloc,
+                       parsed.path or "/", "", "", ""))
 
 
 def validate_backend_url(value: str) -> str:
@@ -94,6 +161,146 @@ def _domain(value: str) -> str:
     return (urlparse(raw).hostname or "").lower().removeprefix("www.")
 
 
+async def get_selected_credential_for_executor(
+        mongo_db, payload: dict, *, credential_id: str, host: str,
+        approval_id: str = None, approved_by: str = None,
+        run_id: str = None) -> dict:
+    """Decrypt ONE specific credential (HQ vs Hisense on the same domain).
+
+    mi_vault.get_for_executor picks the first credential matching the
+    domain, which is wrong when several accounts share an address. This
+    executor-side path verifies ownership, active status, domain match
+    and registered approval, then decrypts exactly ``credential_id``
+    through the vault's own decrypt helper. The secret is returned only
+    to the executor that fills the form; audit carries no secret.
+    """
+    # Prefer the vault's own executor path when it supports selecting a
+    # specific credential_id (shared HQ/Hisense logic); fall back to the
+    # equivalent executor-side check below on older vault versions.
+    import inspect
+    if "credential_id" in inspect.signature(
+            vault.get_for_executor).parameters:
+        return await vault.get_for_executor(
+            mongo_db, payload, domain=host, approval_id=approval_id,
+            approved_by=approved_by, run_id=run_id,
+            credential_id=credential_id)
+    email = (payload or {}).get("email") or ""
+    company_id = vault.company_id_of(payload)
+    try:
+        key = vault.load_vault_key()
+        check = getattr(vault, "_check_approval", None)
+        if check is not None:
+            decided_by = await check(mongo_db, approval_id=approval_id,
+                                     approved_by=approved_by, run_id=run_id)
+        elif approval_id:
+            approval = await mongo_db[vault.APPROVALS_COLLECTION].find_one(
+                {"id": str(approval_id)}, {"_id": 0})
+            if not approval or approval.get("status") != "approved":
+                raise vault.VaultAccessDenied(
+                    "Uso de credencial sem aprovação registrada e aprovada.")
+            decided_by = str(approval.get("decided_by") or approved_by or "")
+        elif approved_by:
+            decided_by = str(approved_by)
+        else:
+            raise vault.VaultAccessDenied(
+                "Uso de credencial exige aprovação registrada do usuário.")
+        doc = await mongo_db[vault.CREDENTIALS_COLLECTION].find_one(
+            {"id": str(credential_id)}, {"_id": 0})
+        if not doc or doc.get("status") != "active":
+            raise vault.VaultAccessDenied("Credencial não encontrada ou revogada.")
+        if (doc.get("scope") or "user") == "company":
+            owned = bool(company_id and doc.get("company_id") == company_id)
+        else:
+            owned = bool(email) and doc.get("user_email") == email
+        if not owned:
+            raise vault.VaultAccessDenied("Credencial pertence a outro dono.")
+        if not browser_tools.domain_matches(host, doc.get("domain") or ""):
+            raise vault.VaultAccessDenied(
+                "Domínio atual não confere com o domínio da credencial.")
+        secret = vault.decrypt_secret(key, doc)
+    except (vault.VaultError, ValueError) as exc:
+        audit = getattr(vault, "_audit", None)
+        if audit is not None:
+            await audit(mongo_db, "access_denied",
+                        credential_id=str(credential_id)[:80],
+                        domain=str(host)[:200], user_email=email or None,
+                        company_id=company_id, run_id=run_id,
+                        approval_id=approval_id, approved_by=approved_by,
+                        outcome="denied", reason=str(exc))
+        raise
+    now = _iso()
+    await mongo_db[vault.CREDENTIALS_COLLECTION].update_one(
+        {"id": doc["id"]}, {"$set": {"last_used_at": now, "updated_at": now}})
+    audit = getattr(vault, "_audit", None)
+    if audit is not None:
+        await audit(mongo_db, "access_granted", credential_id=doc["id"],
+                    domain=doc.get("domain"), user_email=email or None,
+                    company_id=doc.get("company_id"), run_id=run_id,
+                    approval_id=approval_id,
+                    approved_by=decided_by or None)
+    return {"credential_id": doc["id"], "domain": doc["domain"],
+            "label": doc.get("label") or "",
+            "username_masked": browser_tools.mask_username(secret["username"]),
+            "username": secret["username"], "password": secret["password"]}
+
+
+# --- Active account per browser profile ------------------------------------
+# Which logistics account (HQ/Hisense) is logged into the persistent
+# profile, so a task for the other account logs out first instead of
+# mixing sessions. Metadata only: id/label/masked username, never secret.
+PROFILE_COLLECTION = "mi_browser_profiles"
+
+
+def _profile_key(task: dict, domain: str, executor: str) -> dict:
+    return {"user_email": task.get("user_email"),
+            "device_id": task.get("device_id") if executor == "local" else None,
+            "executor": executor, "domain": domain}
+
+
+async def record_active_credential(mongo_db, task: dict, info: dict,
+                                   executor: str = "local") -> dict:
+    active = {
+        "credential_id": info.get("credential_id") or info.get("id"),
+        "label": info.get("label") or info.get("name") or "",
+        "domain": info.get("domain") or "",
+        "username_masked": info.get("username_masked")
+        or browser_tools.mask_username(info.get("username") or ""),
+        "executor": executor, "updated_at": _iso(),
+    }
+    try:
+        key = _profile_key(task, active["domain"], executor)
+        existing = await mongo_db[PROFILE_COLLECTION].find_one(key,
+                                                               {"_id": 0})
+        if existing:
+            await mongo_db[PROFILE_COLLECTION].update_one(
+                key, {"$set": active})
+        else:
+            await mongo_db[PROFILE_COLLECTION].insert_one(
+                {**key, **active})
+    except Exception:
+        import logging
+        logging.getLogger(__name__).warning(
+            "Falha ao registrar conta ativa do perfil")
+    return active
+
+
+async def active_credential(mongo_db, task: dict, domain: str,
+                            executor: str = "local"):
+    """Active account metadata for this profile/domain, or None."""
+    if task.get("active_credential"):
+        return task["active_credential"]
+    try:
+        doc = await mongo_db[PROFILE_COLLECTION].find_one(
+            _profile_key(task, domain, executor), {"_id": 0})
+    except Exception:
+        return None
+    if not doc and executor == "local":
+        # Same user, another paired PC: profile is per device, so only a
+        # hint; the caller treats unknown device as unknown account.
+        return None
+    return doc
+
+
 class PairBody(BaseModel):
     code: str = Field(min_length=6, max_length=12)
     device_name: str = Field(default="MI Windows", min_length=1, max_length=80)
@@ -149,8 +356,12 @@ async def _run_sync(mongo_db, task: dict, event: str, **kwargs):
             return await orchestrator.request_approval(
                 run_id, summary=kwargs.get("summary", "Aprovação de segurança"),
                 payload=kwargs.get("payload") or {})
-        elif event == "waiting_user" and status == "running":
+        elif event == "waiting_user" and status in ("running", "waiting_approval"):
+            if status == "waiting_approval":
+                await orchestrator.transition(run_id, "running")
             await orchestrator.wait_user(run_id, kwargs.get("summary", "Intervenção necessária."))
+        elif event == "resumed" and status in ("waiting_user", "waiting_approval"):
+            await orchestrator.transition(run_id, "running")
         elif event == "completed" and status in ("running", "waiting_approval", "waiting_user"):
             if status != "running":
                 await orchestrator.transition(run_id, "running")
@@ -200,6 +411,261 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
             raise HTTPException(status_code=401, detail="Agente não pareado ou token revogado.")
         await devices.update_one({"id": device["id"]}, {"$set": {"last_seen": _iso()}})
         return device
+
+    async def _enter_waiting_user(task: dict, *, reason: str, message: str,
+                                  call_id=None, extra: dict = None) -> dict:
+        """Park the task in waiting_user WITHOUT ending it.
+
+        The agent keeps the browser window open and visible, polls the
+        control endpoint (renewing the lease) and resumes in the same
+        window on login exit or on the user's "já entrei, continuar".
+        """
+        wait = login_wait_seconds()
+        fields = {
+            "status": "waiting_user", "pause_reason": reason,
+            "waiting_user": True, "wait_seconds": wait,
+            "wait_started_at": _iso(),
+            "wait_expires_at": _iso(_now() + timedelta(seconds=wait)),
+            "resume_requested": False, "summary": message,
+            "pending_call_id": call_id, "updated_at": _iso(),
+            "lease_expires_at": _wait_lease_until(wait),
+            **(extra or {}),
+        }
+        await tasks.update_one({"id": task["id"]}, {
+            "$push": {"log": {"text": message, "kind": "approval",
+                              "at": _iso()}},
+            "$set": fields})
+        await _run_sync(mongo_db, task, "waiting_user", summary=message)
+        response = {"done": False, "needs_user": True, "waiting_user": True,
+                    "wait_seconds": wait, "message": message, "reason": reason,
+                    "call_id": call_id, "action": None, "computer_calls": []}
+        if fields.get("vault_options"):
+            response["options"] = fields["vault_options"]
+        return response
+
+    async def _vault_credentials_for(task: dict, host: str) -> list:
+        """Active vault credential metadata matching host (may be several).
+
+        Metadata only (label/domain/username): the secret is decrypted
+        solely by the device-auth vault-fill endpoint after approval, for
+        the specific credential_id that was selected and approved.
+        """
+        if not vault.vault_enabled():
+            return []
+        payload = {"email": task.get("user_email"),
+                   "company_id": task.get("company_id")}
+        try:
+            rows = await vault.list_credentials(mongo_db, payload)
+        except Exception:
+            return []
+        return [r for r in rows if r.get("status") == "active"
+                and browser_tools.domain_matches(host, r.get("domain") or "")]
+
+    def _select_for_task(task: dict, candidates: list) -> dict:
+        selected_id = task.get("vault_selected_credential_id")
+        selected_label = task.get("vault_selected_label")
+        if not selected_id and not selected_label and \
+                hasattr(vault, "select_credential"):
+            # Shared selection logic from the vault (HQ vs Hisense).
+            result = vault.select_credential(candidates,
+                                             task.get("task") or "")
+            chosen_id = (result.get("credential") or {}).get("id")
+            selected = next((c for c in candidates
+                             if str(c.get("id")) == str(chosen_id)), None)
+            return {"selected": selected, "options": candidates,
+                    "ambiguous": result.get("status") == "ambiguous"}
+        return browser_tools.select_credential(
+            candidates, task.get("task") or "",
+            selected_id=selected_id, selected_label=selected_label)
+
+    def _credential_option(credential: dict) -> dict:
+        return {"credential_id": credential.get("id"),
+                "label": credential.get("label") or credential.get("name")
+                or credential.get("domain"),
+                "domain": credential.get("domain"),
+                "username_masked": browser_tools.mask_username(
+                    credential.get("username") or "")}
+
+    async def _enter_vault_approval(task: dict, *, host: str, fields: dict,
+                                    credential: dict, page_url: str,
+                                    call_id=None) -> dict:
+        """Ask approval to use the vault; window stays open meanwhile."""
+        wait = approval_wait_seconds()
+        label = credential.get("label") or credential.get("name") \
+            or credential.get("domain")
+        masked = browser_tools.mask_username(credential.get("username") or "")
+        check = {
+            "code": "vault_fill",
+            "message": (f"Usar a credencial “{label}” (usuário {masked}) do "
+                        f"cofre para entrar em {host}? A MI preenche "
+                        "usuário/senha e envia o login; a senha nunca "
+                        "aparece no painel, no modelo ou nos logs."),
+            "label": label, "username_masked": masked,
+            "credential_id": credential.get("id"),
+            "domain": credential.get("domain"), "host": host,
+        }
+        await tasks.update_one({"id": task["id"]}, {
+            "$push": {"log": {
+                "text": (f"Tela de login em {host}: aguardando aprovação "
+                         f"para usar a credencial “{label}” "
+                         f"(usuário {masked}) do cofre. "
+                         "A janela do navegador continua aberta."),
+                "kind": "approval", "at": _iso()}},
+            "$set": {
+                "status": "awaiting_safety_approval",
+                "pending_safety_checks": [check],
+                "pending_call_id": call_id, "last_call_id": call_id,
+                "vault_pending": {
+                    "credential_id": credential.get("id"),
+                    "domain": credential.get("domain"), "host": host,
+                    "label": label, "username_masked": masked,
+                    "username_ref": fields.get("username_ref"),
+                    "password_ref": fields.get("password_ref"),
+                    "submit_ref": fields.get("submit_ref"),
+                    "url": _public_url(page_url),
+                    "requested_at": _iso(),
+                },
+                "vault_selected_credential_id": credential.get("id"),
+                "vault_selected_label": label,
+                "vault_fill_approved": False, "waiting_user": False,
+                "wait_seconds": wait,
+                "wait_expires_at": _iso(_now() + timedelta(seconds=wait)),
+                "lease_expires_at": _wait_lease_until(wait),
+                "updated_at": _iso(),
+            }})
+        if task.get("status") == "waiting_user":
+            await _run_sync(mongo_db, task, "resumed")
+        approval = await _run_sync(
+            mongo_db, task, "waiting_approval",
+            summary=f"Usar credencial “{label}” do cofre em {host}",
+            payload={"checks": [check]})
+        if approval:
+            await tasks.update_one({"id": task["id"]},
+                                   {"$set": {"run_approval_id": approval["id"]}})
+        return {"done": False, "needs_approval": True,
+                "waiting_approval": True, "wait_seconds": wait,
+                "safety_checks": [check], "call_id": call_id,
+                "action": None, "computer_calls": [],
+                "message": check["message"]}
+
+    async def _login_gate_response(task: dict, observation: dict,
+                                   call_id=None):
+        """Vault approval or manual-login wait for a login/MFA screen.
+
+        Returns a response dict when the task must wait, else None.
+        Several credentials may share the domain (Telecontrol HQ and
+        Hisense): selection is by credential name vs task text, and
+        ambiguity pauses asking which account -- never a guess.
+        """
+        page_url = observation.get("url") or ""
+        host = browser_tools.domain_of(page_url)
+        fields = browser_tools.login_fields(observation)
+        if fields and host:
+            candidates = await _vault_credentials_for(task, host)
+            selection = _select_for_task(task, candidates)
+            if selection["ambiguous"]:
+                options = [_credential_option(c)
+                           for c in selection["options"]]
+                names = ", ".join(f"“{o['label']}”" for o in options)
+                return await _enter_waiting_user(
+                    task, reason="credential_choice",
+                    message=(f"Há mais de uma credencial do cofre para "
+                             f"{host}: {names}. Qual conta devo usar? "
+                             "Escolha no painel (ou responda o nome, ex.: "
+                             "Hisense ou HQ). A janela continua aberta e "
+                             "nada foi preenchido."),
+                    call_id=call_id, extra={"vault_options": options})
+            credential = selection["selected"]
+            attempted_ids = task.get("vault_attempted_credential_ids") or []
+            denied_ids = task.get("vault_denied_credential_ids") or []
+            if credential and credential.get("id") not in attempted_ids \
+                    and credential.get("id") not in denied_ids:
+                return await _enter_vault_approval(
+                    task, host=host, fields=fields, credential=credential,
+                    page_url=page_url, call_id=call_id)
+            return await _enter_waiting_user(
+                task, reason="login", message=LOGIN_WAIT_MESSAGE,
+                call_id=call_id)
+        gate = browser_tools.human_gate_reason(observation)
+        if gate:
+            return await _enter_waiting_user(
+                task, reason="mfa_captcha",
+                message=gate + " " + LOGIN_WAIT_MESSAGE, call_id=call_id)
+        return None
+
+    async def _account_switch_response(task: dict, observation: dict,
+                                       call_id=None):
+        """Logged into the wrong logistics account: log out first.
+
+        Returns a logout action / waiting response, or None to proceed.
+        Never fills over another account's session and never mixes
+        sessions in the persistent profile.
+        """
+        page_url = observation.get("url") or ""
+        host = browser_tools.domain_of(page_url)
+        if not host or page_url == "about:blank":
+            return None
+        if browser_tools.login_fields(observation):
+            return None  # login screen: the login gate handles it
+        candidates = await _vault_credentials_for(task, host)
+        if not candidates:
+            return None
+        selection = _select_for_task(task, candidates)
+        selected = selection["selected"]
+        if not selected:
+            return None  # task does not name an account; current is fine
+        domain = selected.get("domain") or host
+        active = await active_credential(mongo_db, task, domain, "local")
+        active_id = (active or {}).get("credential_id")
+        if active_id and str(active_id) == str(selected.get("id")):
+            return None
+        if str(task.get("vault_account_confirmed_credential_id") or "") \
+                == str(selected.get("id")):
+            info = await record_active_credential(
+                mongo_db, task,
+                {**selected, "credential_id": selected.get("id")}, "local")
+            await tasks.update_one({"id": task["id"]}, {"$set": {
+                "active_credential": info,
+                "vault_account_confirmed_credential_id": None}})
+            return None
+        if not active_id and len(candidates) < 2:
+            return None  # single account: nothing to mix up
+        label = selected.get("label") or selected.get("name") or domain
+        active_label = (active or {}).get("label") or "outra conta"
+        attempts = int(task.get("account_switch_logout_attempts") or 0)
+        ref = browser_tools.logout_ref(observation)
+        if ref and attempts < 2:
+            await tasks.update_one({"id": task["id"]}, {
+                "$push": {"log": {
+                    "text": (f"Sessão ativa é de “{active_label}” e a tarefa "
+                             f"pede “{label}”: saindo da conta atual antes "
+                             "de entrar com a outra."),
+                    "kind": "approval", "at": _iso()}},
+                "$set": {"account_switch_logout_attempts": attempts + 1,
+                         "account_switch_to_credential_id": selected.get("id"),
+                         "vault_selected_credential_id": selected.get("id"),
+                         "vault_selected_label": label,
+                         "pending_call_id": call_id,
+                         "lease_expires_at": _lease_until(),
+                         "updated_at": _iso()}})
+            return {"done": False, "needs_approval": False,
+                    "call_id": call_id,
+                    "action": {"action": "click", "ref": ref,
+                               "call_id": call_id},
+                    "message": f"Saindo de “{active_label}” para entrar "
+                               f"como “{label}”."}
+        return await _enter_waiting_user(
+            task, reason="account_switch",
+            message=(f"A sessão aberta é de “{active_label}” e a tarefa "
+                     f"pede “{label}”. Saia da conta atual na janela "
+                     "aberta (menu Sair/Logout) e clique em 'Já entrei, "
+                     "continuar'; a MI entra com a conta certa em seguida. "
+                     "Se a conta aberta já for a certa, só clique em "
+                     "continuar para confirmar."),
+            call_id=call_id,
+            extra={"account_switch_to_credential_id": selected.get("id"),
+                   "vault_selected_credential_id": selected.get("id"),
+                   "vault_selected_label": label})
 
     @router.post("/pairing-code")
     async def create_pairing_code(payload: dict = Depends(require_admin)):
@@ -286,12 +752,22 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
                                   {"_id": 0, "token_hash": 0}).sort("last_seen", -1).to_list(20)
         pending = await tasks.find(
             {"user_email": payload["email"], "source": "local_agent", "status": "awaiting_safety_approval"},
-            {"_id": 0, "id": 1, "task": 1, "pending_safety_checks": 1, "created_at": 1},
+            {"_id": 0, "id": 1, "task": 1, "pending_safety_checks": 1, "created_at": 1,
+             "kind": 1, "wait_expires_at": 1},
+        ).sort("created_at", 1).to_list(10)
+        waiting = await tasks.find(
+            {"user_email": payload["email"], "source": "local_agent",
+             "status": {"$in": ["waiting_user", "running"]},
+             "$or": [{"status": "waiting_user"}, {"kind": "login_session"}]},
+            {"_id": 0, "id": 1, "task": 1, "kind": 1, "status": 1, "summary": 1,
+             "pause_reason": 1, "url": 1, "wait_expires_at": 1,
+             "resume_requested": 1, "created_at": 1},
         ).sort("created_at", 1).to_list(10)
         return {"connected": any(
             d.get("last_seen") and (_now() - datetime.fromisoformat(d["last_seen"])).total_seconds() < 45
             for d in rows
-        ), "devices": rows, "pending_approvals": pending}
+        ), "devices": rows, "pending_approvals": pending,
+            "waiting_user": waiting}
 
     @router.post("/revoke/{device_id}")
     async def revoke_device(device_id: str, payload: dict = Depends(require_admin)):
@@ -306,7 +782,8 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
         mode = browser_tools.negotiate_mode(device.get("capabilities"))
         approved = await tasks.find_one_and_update(
             {"user_email": device["user_email"], "device_id": device["id"],
-             "source": "local_agent", "status": "running", "safety_approved": True},
+             "source": "local_agent", "status": "running", "safety_approved": True,
+             "cancel_requested": {"$ne": True}},
             {"$set": {"resume_approved": True, "updated_at": _iso(),
                       "lease_expires_at": _lease_until()}, "$unset": {"safety_approved": ""}},
             sort=[("updated_at", 1)], return_document=ReturnDocument.AFTER,
@@ -320,13 +797,40 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
             approved["mode"] = approved.get("mode") or mode
             await _run_sync(mongo_db, approved, "heartbeat", worker_id=device["id"])
             return {"task": approved}
+        # Waiting-for-login task whose agent died (lease expired despite
+        # control heartbeats): reclaim once, atomically, so the window is
+        # reopened instead of the task being duplicated or lost. While the
+        # agent is alive its control polls keep the lease fresh, so this
+        # never fires for a window that is still open.
+        waiting = await tasks.find_one_and_update(
+            {"user_email": device["user_email"], "source": "local_agent",
+             "status": "waiting_user", "lease_expires_at": {"$lt": _iso()},
+             "cancel_requested": {"$ne": True},
+             "$or": [{"wait_expires_at": {"$gt": _iso()}},
+                     {"resume_requested": True}]},
+            {"$set": {"status": "running", "device_id": device["id"],
+                      "resume_waiting": True, "waiting_user": False,
+                      "lease_expires_at": _lease_until(),
+                      "updated_at": _iso()}},
+            sort=[("updated_at", 1)], return_document=ReturnDocument.AFTER,
+            projection={"_id": 0, "page": 0, "log": 0},
+        )
+        if waiting:
+            waiting["resume_call_id"] = waiting.get("pending_call_id")
+            await tasks.update_one({"id": waiting["id"]}, {"$push": {"log": {
+                "text": "Agente Windows reconectado; reabrindo a janela para continuar o login/intervenção.",
+                "kind": "step", "at": _iso(),
+            }}})
+            waiting["mode"] = waiting.get("mode") or mode
+            await _run_sync(mongo_db, waiting, "resumed")
+            return {"task": waiting}
         # Orphaned running task: lease expired (agent died, timed out or the
         # PC restarted). Resume by re-observing the screen first; never
         # blindly re-execute a pending action.
         cutoff = _iso(_now() - timedelta(seconds=LEASE_SECONDS))
         orphan = await tasks.find_one_and_update(
             {"user_email": device["user_email"], "source": "local_agent", "status": "running",
-             "safety_approved": {"$ne": True},
+             "safety_approved": {"$ne": True}, "cancel_requested": {"$ne": True},
              "$or": [{"lease_expires_at": {"$lt": _iso()}},
                      {"lease_expires_at": {"$exists": False}, "updated_at": {"$lt": cutoff}},
                      {"lease_expires_at": None, "updated_at": {"$lt": cutoff}}]},
@@ -355,8 +859,19 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
         )
         if task:
             task["mode"] = mode
+            is_login = task.get("kind") == "login_session"
+            if is_login:
+                wait = int(task.get("wait_seconds") or login_session_seconds())
+                task["wait_seconds"] = wait
+                await tasks.update_one({"id": task["id"]}, {"$set": {
+                    "lease_expires_at": _wait_lease_until(wait),
+                    "wait_expires_at": _iso(_now() + timedelta(seconds=wait)),
+                }})
             await tasks.update_one({"id": task["id"]}, {"$push": {"log": {
-                "text": "Computador Windows conectado: o agente assumiu a tarefa da fila.",
+                "text": ("Abrindo o navegador para login manual; a janela "
+                         "ficará aberta até você concluir."
+                         if is_login else
+                         "Computador Windows conectado: o agente assumiu a tarefa da fila."),
                 "kind": "step", "at": _iso(),
             }}})
             await _run_sync(mongo_db, task, "claimed", worker_id=device["id"])
@@ -365,9 +880,26 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
     @router.post("/tasks/{task_id}/observe")
     async def observe(task_id: str, body: ScreenshotBody, device: dict = Depends(_device)):
         task = await tasks.find_one({"id": task_id, "device_id": device["id"],
-                                     "user_email": device["user_email"], "status": "running"}, {"_id": 0})
+                                     "user_email": device["user_email"],
+                                     "status": {"$in": ["running", "waiting_user"]}}, {"_id": 0})
         if not task:
             raise HTTPException(status_code=404, detail="Tarefa não encontrada ou não pertence a este agente.")
+        if task.get("status") == "waiting_user":
+            # Agent resumed after login/intervention in the same window.
+            await tasks.update_one({"id": task_id}, {"$set": {
+                "status": "running", "waiting_user": False,
+                "resume_requested": False, "lease_expires_at": _lease_until(),
+                "updated_at": _iso()}})
+            await _run_sync(mongo_db, task, "resumed")
+            task = {**task, "status": "running"}
+        if task.get("cancel_requested"):
+            await tasks.update_one({"id": task_id}, {"$set": {
+                "status": "cancelled", "finished_at": _iso(),
+                "updated_at": _iso()}})
+            await _run_sync(mongo_db, task, "cancelled")
+            return {"done": True, "cancelled": True,
+                    "message": "Tarefa cancelada pelo usuário.",
+                    "computer_calls": []}
         page_url = (body.page_url or "").strip()
         if not page_url:
             raise HTTPException(status_code=400, detail="URL atual obrigatória para validar o domínio.")
@@ -448,10 +980,24 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
             }}, "$set": {"status": "error", "summary": final, "finished_at": _iso()}})
             await _run_sync(mongo_db, task, "failed", summary=final)
             await _report_result(mongo_db, task, final)
-            return {"done": True, "message": final, "computer_calls": []}
+            return {"done": True, "status": "error", "message": final, "computer_calls": []}
         calls = result.get("computer_calls") or []
         if not calls:
             final = result.get("message") or "O Muse encerrou sem confirmar visualmente a conclusão."
+            # Visual mode has no structured login detection; when the model
+            # stops because of login/MFA/CAPTCHA, keep the window open and
+            # wait for the human instead of ending (and closing) the task.
+            # The model conversation restarts from a fresh screenshot on
+            # resume, since there is no call_id to answer.
+            import re as _re
+            if result.get("status") != "incomplete" and _re.search(
+                    r"(login|senha|password|mfa|captcha|autentica|"
+                    r"c[oó]digo de verifica|fa[cç]a login|entre com)",
+                    final, _re.IGNORECASE):
+                return await _enter_waiting_user(
+                    task, reason="login",
+                    message=LOGIN_WAIT_MESSAGE, call_id=None,
+                    extra={"muse_response_id": None})
             await tasks.update_one({"id": task_id}, {"$push": {"log": {
                 "text": "Meta Muse encerrou a análise visual. O backend está verificando o resultado final.",
                 "kind": "step", "at": _iso(),
@@ -470,17 +1016,21 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
                             "completed" if status == "done" else "failed",
                             result=final, summary=final)
             await _report_result(mongo_db, task, final)
-            return {"done": True, "message": final, "computer_calls": []}
+            return {"done": True, "status": status, "message": final, "computer_calls": []}
         call = calls[0]
         if call.get("pending_safety_checks"):
             await tasks.update_one({"id": task_id}, {"$push": {"log": {
                 "text": "Meta Muse solicitou uma aprovação de segurança. A execução está aguardando decisão humana.",
                 "kind": "approval", "at": _iso(),
             }}})
+            wait = approval_wait_seconds()
             await tasks.update_one({"id": task_id}, {"$set": {
                 "status": "awaiting_safety_approval", "pending_safety_checks": call["pending_safety_checks"],
                 "pending_call_id": call.get("call_id"), "last_call_id": call.get("call_id"),
-                "pending_actions": call.get("actions"), "lease_expires_at": _lease_until(),
+                "pending_actions": call.get("actions"),
+                "wait_seconds": wait,
+                "wait_expires_at": _iso(_now() + timedelta(seconds=wait)),
+                "lease_expires_at": _wait_lease_until(wait),
             }})
             approval = await _run_sync(mongo_db, task, "waiting_approval",
                                        summary="Aprovação de segurança do Computer Use",
@@ -488,8 +1038,11 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
             if approval:
                 await tasks.update_one({"id": task_id}, {"$set": {
                     "run_approval_id": approval["id"]}})
-            return {"done": False, "needs_approval": True, "safety_checks": call["pending_safety_checks"],
-                    "call_id": call.get("call_id"), "computer_calls": []}
+            return {"done": False, "needs_approval": True,
+                    "waiting_approval": True, "wait_seconds": wait,
+                    "safety_checks": call["pending_safety_checks"],
+                    "call_id": call.get("call_id"), "computer_calls": [],
+                    "message": "Aguardando aprovação no painel; a janela do navegador continua aberta."}
         await tasks.update_one({"id": task_id}, {"$push": {"log": {
             "text": "Meta Muse definiu a próxima etapa visual. O agente Windows está executando e enviará uma nova captura para verificação.",
             "kind": "step", "at": _iso(),
@@ -512,7 +1065,8 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
         import json as _json
         task = await tasks.find_one({"id": task_id, "device_id": device["id"],
                                      "user_email": device["user_email"],
-                                     "status": "running"}, {"_id": 0})
+                                     "status": {"$in": ["running", "waiting_user"]}},
+                                    {"_id": 0})
         if not task:
             raise HTTPException(status_code=404, detail="Tarefa não encontrada ou não pertence a este agente.")
         if task.get("cancel_requested"):
@@ -522,6 +1076,20 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
             return {"done": True, "cancelled": True,
                     "message": "Tarefa cancelada pelo usuário.", "action": None}
         observation = browser_tools.compact_observation(body.observation)
+        if task.get("status") == "waiting_user":
+            # Resumed in the same window (login done / continue clicked).
+            # If it is still a login screen and nobody pressed continue,
+            # keep waiting instead of burning a model turn.
+            if not task.get("resume_requested") and \
+                    browser_tools.login_fields(observation):
+                return await _login_gate_response(
+                    task, observation, call_id=body.call_id)
+            await tasks.update_one({"id": task_id}, {"$set": {
+                "status": "running", "waiting_user": False,
+                "resume_requested": False, "lease_expires_at": _lease_until(),
+                "updated_at": _iso()}})
+            await _run_sync(mongo_db, task, "resumed")
+            task = {**task, "status": "running", "resume_requested": False}
         page_url = observation.get("url") or ""
         if not page_url:
             raise HTTPException(status_code=400, detail="URL atual obrigatória para validar o domínio.")
@@ -548,25 +1116,51 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
         max_steps = int(task.get("max_steps") or MAX_STEPS)
         await tasks.update_one({"id": task_id}, {"$set": {
             "last_observation": observation, "updated_at": _iso(),
+            # An approved sensitive action was already executed by the
+            # agent before this observation; never let the flag bless the
+            # next, different action.
+            "hybrid_action_approved": False,
             "lease_expires_at": _lease_until(), "mode": "hybrid"}})
+        task = {**task, "hybrid_action_approved": False}
         await _run_sync(mongo_db, task, "heartbeat", worker_id=device["id"])
+        # Login/MFA/CAPTCHA screen: offer the vault (with approval) or wait
+        # for manual login with the window open. This happens BEFORE the
+        # model turn, so resuming re-sends this same call_id and no model
+        # call is duplicated or lost.
+        if page_url != "about:blank":
+            gate = await _login_gate_response(task, observation,
+                                              call_id=body.call_id)
+            if gate is not None:
+                return gate
+            # Logged in: if this profile holds the other logistics
+            # account (HQ vs Hisense), log out before proceeding.
+            switch = await _account_switch_response(
+                task, observation, call_id=body.call_id)
+            if switch is not None:
+                return switch
+            if task.get("vault_last_credential") and \
+                    not task.get("active_credential_recorded"):
+                info = await record_active_credential(
+                    mongo_db, task, task["vault_last_credential"], "local")
+                await tasks.update_one({"id": task_id}, {"$set": {
+                    "active_credential": info,
+                    "active_credential_recorded": True}})
+                task = {**task, "active_credential": info}
         if steps >= max_steps:
             final = "Limite de passos atingido. Divida a tarefa em etapas menores."
             await tasks.update_one({"id": task_id}, {"$set": {
                 "status": "error", "summary": final, "finished_at": _iso()}})
             await _run_sync(mongo_db, task, "failed", summary=final)
             await _report_result(mongo_db, task, final)
-            return {"done": True, "message": final, "action": None}
+            return {"done": True, "status": "error", "message": final, "action": None}
         if orch.detect_loop(task.get("action_signatures") or []):
-            final = ("A MI detectou repetição da mesma ação sem progresso e "
-                     "pausou a tarefa para intervenção humana.")
-            await tasks.update_one({"id": task_id}, {"$push": {"log": {
-                "text": final, "kind": "approval", "at": _iso(),
-            }}, "$set": {"status": "paused", "pause_reason": "loop_detected",
-                         "summary": final}})
-            await _run_sync(mongo_db, task, "waiting_user", summary=final)
-            await _report_result(mongo_db, task, final)
-            return {"done": True, "needs_user": True, "message": final, "action": None}
+            final = ("A MI detectou repetição da mesma ação sem progresso. "
+                     "Intervenha na janela aberta do navegador e clique em "
+                     "'Já entrei, continuar' para retomar.")
+            return await _enter_waiting_user(
+                task, reason="loop_detected", message=final,
+                call_id=body.call_id,
+                extra={"action_signatures": []})
 
         tool_output = {
             "observation": observation,
@@ -658,7 +1252,7 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
                             "completed" if status == "done" else "failed",
                             result=final, summary=final)
             await _report_result(mongo_db, task, final)
-            return {"done": True, "message": final, "action": None}
+            return {"done": True, "status": status, "message": final, "action": None}
 
         if action["action"] == "finish":
             final = str(action.get("summary") or "Tarefa concluída.")
@@ -675,17 +1269,29 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
                             checkpoint={"url": page_url, "results": [final]})
             await _run_sync(mongo_db, task, "completed", result=final)
             await _report_result(mongo_db, task, final)
-            return {"done": True, "message": final, "action": None}
+            return {"done": True, "status": "done", "message": final, "action": None}
         if action["action"] == "ask_user":
             question = str(action.get("question") or "Intervenção humana necessária.")
-            await tasks.update_one({"id": task_id}, {"$push": {"log": {
-                "text": "A MI pausou e pediu intervenção: " + question[:300],
-                "kind": "approval", "at": _iso(),
-            }}, "$set": {"status": "paused", "pause_reason": "ask_user",
-                         "summary": question}})
-            await _run_sync(mongo_db, task, "waiting_user", summary=question)
-            await _report_result(mongo_db, task, question)
-            return {"done": True, "needs_user": True, "message": question, "action": None}
+            # A login screen the pre-model gate missed still gets the
+            # vault offer; anything else waits with the window open and
+            # resumes answering this same ask_user call.
+            gate = await _login_gate_response(
+                task, observation, call_id=action.get("call_id"))
+            if gate is not None:
+                return gate
+            import re as _re
+            if _re.search(r"(login|senha|password|mfa|captcha|autentica)",
+                          question, _re.IGNORECASE):
+                message = LOGIN_WAIT_MESSAGE
+                reason = "login"
+            else:
+                message = (question[:500] + " Intervenha na janela aberta "
+                           "do navegador e clique em 'Já entrei, continuar' "
+                           "(ou aguarde a retomada automática).")
+                reason = "ask_user"
+            return await _enter_waiting_user(
+                task, reason=reason, message=message,
+                call_id=action.get("call_id"))
 
         approval_reason = browser_tools.action_requires_approval(action, observation)
         signature = orch.action_signature(
@@ -694,8 +1300,10 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
         if approval_reason and not task.get("hybrid_action_approved"):
             checks = [{"code": "hybrid_sensitive_action",
                        "message": approval_reason, "action": action}]
+            wait = approval_wait_seconds()
             await tasks.update_one({"id": task_id}, {"$push": {"log": {
-                "text": "Ação sensível aguardando aprovação: " + approval_reason,
+                "text": "Ação sensível aguardando aprovação: " + approval_reason
+                        + " A janela do navegador continua aberta.",
                 "kind": "approval", "at": _iso(),
             }}, "$set": {
                 "status": "awaiting_safety_approval",
@@ -704,7 +1312,9 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
                 "last_call_id": action.get("call_id"),
                 "pending_hybrid_action": action,
                 "action_signatures": signatures[-12:],
-                "lease_expires_at": _lease_until(),
+                "wait_seconds": wait,
+                "wait_expires_at": _iso(_now() + timedelta(seconds=wait)),
+                "lease_expires_at": _wait_lease_until(wait),
             }})
             approval = await _run_sync(mongo_db, task, "waiting_approval",
                                        summary=approval_reason,
@@ -713,8 +1323,10 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
                 await tasks.update_one({"id": task_id}, {"$set": {
                     "run_approval_id": approval["id"]}})
             return {"done": False, "needs_approval": True,
+                    "waiting_approval": True, "wait_seconds": wait,
                     "safety_checks": checks, "call_id": action.get("call_id"),
-                    "action": None}
+                    "action": None,
+                    "message": "Aguardando aprovação no painel; a janela do navegador continua aberta."}
         # Idempotency: one execution claim per model call.
         if task.get("run_id") and action.get("call_id"):
             try:
@@ -751,47 +1363,508 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
                                      "status": "awaiting_safety_approval"}, {"_id": 0})
         if not task:
             raise HTTPException(status_code=404, detail="Tarefa sem aprovação pendente.")
-        if decision == "deny":
-            await tasks.update_one({"id": task_id}, {"$push": {"log": {
-                "text": "A aprovação foi negada pelo administrador. A tarefa foi pausada sem executar essa etapa.",
-                "kind": "approval", "at": _iso(),
-            }}, "$set": {"status": "paused", "safety_denied": True}})
-            if task.get("run_id") and task.get("run_approval_id"):
-                try:
-                    await _orchestrator(mongo_db).decide_approval(
-                        task["run_id"], task["run_approval_id"],
-                        approved=False, decided_by=payload["email"])
-                except Exception:
-                    pass
-            await _report_result(mongo_db, task, "A etapa foi negada pelo administrador. A tarefa foi pausada sem executar essa ação.")
-            return {"ok": True, "status": "paused"}
-        if decision != "approve":
+        checks = task.get("pending_safety_checks") or []
+        is_vault = any((c or {}).get("code") == "vault_fill" for c in checks)
+        if decision not in ("approve", "deny"):
             raise HTTPException(status_code=400, detail="Decisão inválida.")
-        await tasks.update_one({"id": task_id}, {"$push": {"log": {
-            "text": "A etapa de segurança foi aprovada pelo administrador. O agente poderá retomá-la.",
-            "kind": "approval", "at": _iso(),
-        }}, "$set": {
-            "status": "running", "approved_safety_checks": task.get("pending_safety_checks") or [],
-            "pending_safety_checks": [], "safety_approved": True, "lease_expires_at": _lease_until(),
-        }})
         if task.get("run_id") and task.get("run_approval_id"):
             try:
                 await _orchestrator(mongo_db).decide_approval(
                     task["run_id"], task["run_approval_id"],
-                    approved=True, decided_by=payload["email"])
+                    approved=decision == "approve",
+                    decided_by=payload["email"])
             except Exception:
                 pass
-        await _run_sync(mongo_db, task, "heartbeat")
+        if decision == "deny" and is_vault:
+            # Refusing the vault never closes the window: manual login in
+            # the same open browser, resuming automatically afterwards.
+            pending = task.get("vault_pending") or {}
+            denied = sorted(set((task.get("vault_denied_domains") or [])
+                                + [pending.get("domain"), pending.get("host")])
+                            - {None})
+            denied_ids = sorted(set(
+                (task.get("vault_denied_credential_ids") or [])
+                + [pending.get("credential_id")]) - {None})
+            wait = login_wait_seconds()
+            await tasks.update_one({"id": task_id}, {"$push": {"log": {
+                "text": ("Uso do cofre negado. Login manual na janela aberta: "
+                         + LOGIN_WAIT_MESSAGE),
+                "kind": "approval", "at": _iso(),
+            }}, "$set": {
+                "status": "waiting_user", "pause_reason": "login",
+                "waiting_user": True, "summary": LOGIN_WAIT_MESSAGE,
+                "pending_safety_checks": [], "vault_pending": None,
+                "vault_fill_approved": False, "vault_denied": True,
+                "vault_denied_domains": denied,
+                "vault_denied_credential_ids": denied_ids,
+                "resume_requested": False,
+                "wait_seconds": wait,
+                "wait_expires_at": _iso(_now() + timedelta(seconds=wait)),
+                "lease_expires_at": _wait_lease_until(wait),
+                "updated_at": _iso(),
+            }})
+            await _run_sync(mongo_db, task, "waiting_user",
+                            summary=LOGIN_WAIT_MESSAGE)
+            return {"ok": True, "status": "waiting_user", "vault_fill": True}
+        if decision == "deny":
+            await tasks.update_one({"id": task_id}, {"$push": {"log": {
+                "text": "A aprovação foi negada pelo administrador. A tarefa foi pausada sem executar essa etapa; o navegador será fechado com aviso.",
+                "kind": "approval", "at": _iso(),
+            }}, "$set": {"status": "paused", "safety_denied": True,
+                         "denied_safety_checks": checks,
+                         "pending_safety_checks": [],
+                         "lease_expires_at": _wait_lease_until(
+                             approval_wait_seconds())}})
+            await _report_result(mongo_db, task, "A etapa foi negada pelo administrador. A tarefa foi pausada sem executar essa ação.")
+            return {"ok": True, "status": "paused"}
+        await tasks.update_one({"id": task_id}, {"$push": {"log": {
+            "text": ("Uso da credencial do cofre aprovado; o executor preencherá o login na janela aberta."
+                     if is_vault else
+                     "A etapa de segurança foi aprovada pelo administrador. O agente retomará na mesma janela aberta."),
+            "kind": "approval", "at": _iso(),
+        }}, "$set": {
+            "status": "running", "approved_safety_checks": checks,
+            "pending_safety_checks": [], "safety_approved": True,
+            "safety_denied": False, "resume_requested": False,
+            "vault_fill_approved": bool(is_vault),
+            "vault_approved_by": payload["email"] if is_vault else None,
+            "hybrid_action_approved": bool(task.get("pending_hybrid_action")),
+            "lease_expires_at": _wait_lease_until(approval_wait_seconds()),
+            "updated_at": _iso(),
+        }})
+        await _run_sync(mongo_db, task, "resumed")
         return {"ok": True, "status": "approved", "call_id": task.get("pending_call_id"),
                 "actions": task.get("pending_actions") or [],
-                "hybrid_action": task.get("pending_hybrid_action")}
+                "hybrid_action": task.get("pending_hybrid_action"),
+                "vault_fill": bool(is_vault)}
+
+    @router.post("/login-session")
+    async def create_login_session(body: dict, payload: dict = Depends(require_admin)):
+        """Queue a manual-login window on the user's agent (no model)."""
+        try:
+            url, _domain_name = validate_login_url((body or {}).get("url") or "")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        task_id = await queue_login_session(mongo_db, payload, url)
+        return {"ok": True, "task_id": task_id}
+
+    @router.post("/tasks/{task_id}/continue")
+    async def continue_task(task_id: str, body: dict = None,
+                            payload: dict = Depends(require_admin)):
+        """'Já entrei, continuar': mark resume requested for the agent.
+
+        Optional body picks the vault account when several credentials
+        share the domain: {"credential_id": ...} or
+        {"credential_label": "Telecontrol Hisense"} (also "choice").
+        """
+        body = body or {}
+        task = await tasks.find_one(
+            {"id": task_id, "user_email": payload["email"],
+             "source": {"$in": ["local_agent", "cloud_agent"]}}, {"_id": 0})
+        if not task:
+            raise HTTPException(status_code=404, detail="Tarefa não encontrada.")
+        if task.get("status") in ("done", "error", "cancelled"):
+            return {"ok": True}
+        fields = {"resume_requested": True,
+                  "resume_requested_at": _iso(), "updated_at": _iso()}
+        choice_id = body.get("credential_id")
+        choice_label = body.get("credential_label") or body.get("choice") \
+            or body.get("label")
+        options = task.get("vault_options") or []
+        if choice_id or choice_label:
+            chosen = None
+            for option in options:
+                if choice_id and str(option.get("credential_id")) == str(choice_id):
+                    chosen = option
+                    break
+                if choice_label and browser_tools._normalize_words(
+                        option.get("label") or "") == \
+                        browser_tools._normalize_words(str(choice_label)):
+                    chosen = option
+                    break
+            if options and not chosen:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Conta escolhida não está entre as opções do cofre para este domínio.")
+            if chosen:
+                fields["vault_selected_credential_id"] = \
+                    chosen.get("credential_id")
+                fields["vault_selected_label"] = chosen.get("label")
+            elif choice_id:
+                fields["vault_selected_credential_id"] = str(choice_id)
+            elif choice_label:
+                fields["vault_selected_label"] = str(choice_label)[:120]
+        if task.get("pause_reason") == "account_switch":
+            # Continue confirms the open account is the requested one
+            # (or that logout was done manually and login will follow).
+            fields["vault_account_confirmed_credential_id"] = \
+                fields.get("vault_selected_credential_id") \
+                or task.get("account_switch_to_credential_id")
+        await tasks.update_one({"id": task_id}, {"$push": {"log": {
+            "text": "Usuário clicou em 'Já entrei, continuar'."
+                    + (f" Conta do cofre escolhida: “{fields['vault_selected_label']}”."
+                       if fields.get("vault_selected_label") else ""),
+            "kind": "user", "at": _iso(),
+        }}, "$set": fields})
+        return {"ok": True}
+
+    @router.post("/tasks/{task_id}/control")
+    async def task_control(task_id: str, body: dict = None,
+                           device: dict = Depends(_device)):
+        """Agent control/heartbeat channel while a window is open waiting.
+
+        The agent polls this (renewing the task lease, so no duplicate
+        claim) and learns about continue/approval/deny/cancel. It also
+        reports login-done, expiry and the reason the browser closed.
+        Never carries secrets.
+        """
+        body = body or {}
+        event = str(body.get("event") or "heartbeat")
+        reason = str(body.get("reason") or "")[:200]
+        task = await tasks.find_one({"id": task_id, "device_id": device["id"],
+                                     "user_email": device["user_email"]},
+                                    {"_id": 0})
+        if not task:
+            raise HTTPException(status_code=404, detail="Tarefa não encontrada ou não pertence a este agente.")
+        wait = int(task.get("wait_seconds") or login_wait_seconds())
+        fields = {"updated_at": _iso(), "last_control_at": _iso(),
+                  "lease_expires_at": _wait_lease_until(wait)}
+        if body.get("url"):
+            fields["last_page_url"] = _public_url(str(body["url"]))
+        log_text = None
+
+        if event in ("expired", "wait_expired", "approval_expired"):
+            if task.get("status") in ("waiting_user",
+                                      "awaiting_safety_approval", "running"):
+                is_login = task.get("kind") == "login_session"
+                summary = ("Tempo da sessão de login esgotado; janela fechada. "
+                           "Abra novamente para concluir o login."
+                           if is_login else
+                           "Tempo de espera esgotado sem conclusão do "
+                           "login/aprovação; janela fechada. Retome a tarefa "
+                           "para tentar de novo.")
+                fields.update({
+                    "status": "paused", "waiting_user": False,
+                    "pause_reason": ("login_session_timeout" if is_login
+                                     else "wait_expired"),
+                    "summary": summary, "close_reason": "expired",
+                    "pending_safety_checks": [],
+                    "vault_fill_approved": False, "safety_approved": False,
+                })
+                log_text = summary
+                await tasks.update_one({"id": task_id}, {
+                    "$push": {"log": {"text": log_text, "kind": "approval",
+                                      "at": _iso()}}, "$set": fields})
+                await _run_sync(mongo_db, task, "waiting_user",
+                                summary=summary)
+                return {"ok": True, "status": "paused", "action": "expired",
+                        "message": summary}
+            return {"ok": True, "status": task.get("status"),
+                    "action": "expired"}
+        if event in ("closed", "browser_closed", "completed"):
+            close_reason = reason or ("completed" if event == "completed"
+                                      else "closed_by_user")
+            labels = {
+                "completed": "tarefa concluída",
+                "cancelled": "tarefa cancelada",
+                "expired": "tempo de espera esgotado",
+                "denied": "aprovação negada",
+                "error": "erro na execução",
+                "closed_by_user": "janela fechada pelo usuário",
+                "agent_stopped": "agente encerrado",
+                "policy_blocked": "bloqueio de política/domínio",
+            }
+            fields.update({"close_reason": close_reason,
+                           "browser_closed_at": _iso()})
+            if task.get("kind") == "login_session" and \
+                    task.get("status") in ("running", "waiting_user") and \
+                    close_reason in ("completed", "closed_by_user",
+                                     "continue"):
+                summary = ("Sessão de login encerrada; o perfil do navegador "
+                           "guardou a autenticação para as próximas tarefas.")
+                fields.update({"status": "done", "summary": summary,
+                               "finished_at": _iso(), "waiting_user": False})
+                log_text = summary
+                await tasks.update_one({"id": task_id}, {
+                    "$push": {"log": {"text": log_text, "kind": "step",
+                                      "at": _iso()}}, "$set": fields})
+                await _run_sync(mongo_db, task, "completed", result=summary)
+                return {"ok": True, "status": "done", "action": "closed"}
+            if task.get("status") == "waiting_user" and \
+                    close_reason == "closed_by_user":
+                summary = ("A janela do navegador foi fechada antes de "
+                           "concluir o login/intervenção; tarefa pausada.")
+                fields.update({"status": "paused", "summary": summary,
+                               "pause_reason": "browser_closed",
+                               "waiting_user": False})
+                log_text = summary
+            elif not task.get("browser_closed_at"):
+                log_text = ("Navegador fechado: "
+                            + labels.get(close_reason, close_reason) + ".")
+            update = {"$set": fields}
+            if log_text:
+                update["$push"] = {"log": {"text": log_text, "kind": "step",
+                                           "at": _iso()}}
+            await tasks.update_one({"id": task_id}, update)
+            if fields.get("status") == "paused":
+                await _run_sync(mongo_db, task, "waiting_user",
+                                summary=fields.get("summary", ""))
+            return {"ok": True,
+                    "status": fields.get("status", task.get("status")),
+                    "action": "closed"}
+        if event in ("login_done", "resumed_auto", "user_done"):
+            if task.get("status") in ("waiting_user", "paused"):
+                fields.update({"status": "running", "waiting_user": False,
+                               "resume_requested": False,
+                               "lease_expires_at": _lease_until()})
+                await tasks.update_one({"id": task_id}, {
+                    "$push": {"log": {
+                        "text": "Login/intervenção concluída detectada; retomando na mesma janela.",
+                        "kind": "step", "at": _iso()}}, "$set": fields})
+                await _run_sync(mongo_db, task, "resumed")
+                return {"ok": True, "status": "running",
+                        "action": "continue"}
+            return {"ok": True, "status": task.get("status"),
+                    "action": "continue"}
+        if event == "vault_filled":
+            info = await record_active_credential(mongo_db, task, {
+                "credential_id": body.get("credential_id")
+                or (task.get("vault_pending") or {}).get("credential_id"),
+                "label": body.get("label")
+                or (task.get("vault_pending") or {}).get("label"),
+                "domain": (task.get("vault_pending") or {}).get("domain")
+                or browser_tools.domain_of(str(body.get("url") or "")),
+                "username_masked": (task.get("vault_pending") or {}).get(
+                    "username_masked"),
+            }, "local")
+            await tasks.update_one({"id": task_id}, {"$set": {
+                **fields, "active_credential": info,
+                "active_credential_recorded": True,
+                "account_switch_logout_attempts": 0}})
+            return {"ok": True, "status": task.get("status"),
+                    "action": "wait", "active_credential": info}
+        if event == "vault_fill_failed":
+            # Generic failure only; the secret/error detail never travels.
+            fields.update({
+                "status": "waiting_user", "pause_reason": "login",
+                "waiting_user": True, "summary": LOGIN_WAIT_MESSAGE,
+                "vault_fill_approved": False, "resume_requested": False,
+                "wait_expires_at": _iso(_now() + timedelta(
+                    seconds=login_wait_seconds())),
+            })
+            await tasks.update_one({"id": task_id}, {
+                "$push": {"log": {
+                    "text": ("Não foi possível preencher com o cofre; login "
+                             "manual na janela aberta: "
+                             + LOGIN_WAIT_MESSAGE),
+                    "kind": "approval", "at": _iso()}}, "$set": fields})
+            await _run_sync(mongo_db, task, "waiting_user",
+                            summary=LOGIN_WAIT_MESSAGE)
+            return {"ok": True, "status": "waiting_user",
+                    "action": "wait_user", "wait_seconds": login_wait_seconds(),
+                    "message": LOGIN_WAIT_MESSAGE}
+        if event == "waiting_user" and task.get("status") in ("running",
+                                                              "paused"):
+            fields.update({"status": "waiting_user", "waiting_user": True,
+                           "pause_reason": reason or "ask_user",
+                           "summary": LOGIN_WAIT_MESSAGE})
+            await tasks.update_one({"id": task_id}, {"$set": fields})
+            await _run_sync(mongo_db, task, "waiting_user",
+                            summary=LOGIN_WAIT_MESSAGE)
+            task = {**task, "status": "waiting_user"}
+
+        # Heartbeat / waiting poll: renew lease, then report decisions.
+        await tasks.update_one({"id": task_id}, {"$set": fields})
+        if task.get("cancel_requested"):
+            await tasks.update_one({"id": task_id}, {"$set": {
+                "status": "cancelled", "finished_at": _iso(),
+                "waiting_user": False, "updated_at": _iso()}})
+            return {"ok": True, "status": "cancelled", "action": "cancel",
+                    "cancelled": True}
+        if task.get("safety_denied") and task.get("status") == "paused":
+            return {"ok": True, "status": "paused", "action": "denied",
+                    "message": "Aprovação negada; fechando o navegador."}
+        if task.get("status") == "awaiting_safety_approval":
+            return {"ok": True, "status": "awaiting_safety_approval",
+                    "action": "wait_approval", "wait_seconds": wait,
+                    "pending_safety_checks":
+                        task.get("pending_safety_checks") or []}
+        if task.get("safety_approved") and task.get("status") == "running":
+            # Consume once: the waiting agent (same window) resumes; /next
+            # must not hand the same approved step to a second window.
+            await tasks.update_one({"id": task_id}, {
+                "$set": {"updated_at": _iso()},
+                "$unset": {"safety_approved": ""}})
+            pending = task.get("vault_pending") or {}
+            if task.get("vault_fill_approved"):
+                return {"ok": True, "status": "running",
+                        "action": "vault_fill", "approved": True,
+                        "call_id": task.get("pending_call_id"),
+                        "vault": {"domain": pending.get("domain"),
+                                  "host": pending.get("host"),
+                                  "label": pending.get("label"),
+                                  "credential_id": pending.get("credential_id"),
+                                  "username_masked": pending.get("username_masked"),
+                                  "username_ref": pending.get("username_ref"),
+                                  "password_ref": pending.get("password_ref"),
+                                  "submit_ref": pending.get("submit_ref")}}
+            return {"ok": True, "status": "running",
+                    "action": "resume_approved", "approved": True,
+                    "call_id": task.get("pending_call_id"),
+                    "hybrid_action": task.get("pending_hybrid_action"),
+                    "actions": task.get("pending_actions") or [],
+                    "approved_safety_checks":
+                        task.get("approved_safety_checks") or []}
+        if task.get("status") == "waiting_user":
+            if task.get("vault_denied"):
+                await tasks.update_one({"id": task_id},
+                                       {"$set": {"vault_denied": False}})
+                return {"ok": True, "status": "waiting_user",
+                        "action": "wait_user", "vault_denied": True,
+                        "wait_seconds": login_wait_seconds(),
+                        "message": LOGIN_WAIT_MESSAGE}
+            if task.get("resume_requested"):
+                await tasks.update_one({"id": task_id}, {"$set": {
+                    "status": "running", "waiting_user": False,
+                    "resume_requested": False,
+                    "lease_expires_at": _lease_until(),
+                    "updated_at": _iso()}})
+                await _run_sync(mongo_db, task, "resumed")
+                return {"ok": True, "status": "running",
+                        "action": "continue", "resume_requested": True}
+            return {"ok": True, "status": "waiting_user",
+                    "action": "wait_user", "wait_seconds": wait,
+                    "message": LOGIN_WAIT_MESSAGE}
+        if task.get("kind") == "login_session" and \
+                task.get("status") == "running" and \
+                task.get("resume_requested"):
+            summary = ("Sessão de login concluída pelo usuário; o perfil do "
+                       "navegador guardou a autenticação.")
+            await tasks.update_one({"id": task_id}, {
+                "$push": {"log": {"text": summary, "kind": "user",
+                                  "at": _iso()}},
+                "$set": {"status": "done", "summary": summary,
+                         "finished_at": _iso(), "resume_requested": False,
+                         "updated_at": _iso()}})
+            await _run_sync(mongo_db, task, "completed", result=summary)
+            return {"ok": True, "status": "done", "action": "continue",
+                    "resume_requested": True}
+        if task.get("resume_requested") and task.get("status") == "paused":
+            await tasks.update_one({"id": task_id}, {"$set": {
+                "status": "running", "resume_requested": False,
+                "lease_expires_at": _lease_until(), "updated_at": _iso()}})
+            await _run_sync(mongo_db, task, "resumed")
+            return {"ok": True, "status": "running", "action": "continue",
+                    "resume_requested": True}
+        return {"ok": True, "status": task.get("status"), "action": "wait",
+                "wait_seconds": wait}
+
+    @router.post("/tasks/{task_id}/vault-fill")
+    async def vault_fill(task_id: str, body: dict = None,
+                         device: dict = Depends(_device)):
+        """Release the approved vault secret ONLY to the paired executor.
+
+        Device-auth, one attempt per task/credential, domain re-checked here
+        (and again in the agent driver). The secret goes straight to the
+        agent process that fills the form; it is never logged, never sent
+        to the model and never returned to the frontend.
+        """
+        body = body or {}
+        task = await tasks.find_one({"id": task_id, "device_id": device["id"],
+                                     "user_email": device["user_email"]},
+                                    {"_id": 0})
+        if not task:
+            raise HTTPException(status_code=404, detail="Tarefa não encontrada ou não pertence a este agente.")
+        pending = task.get("vault_pending") or {}
+        if task.get("status") != "running" or \
+                not task.get("vault_fill_approved") or not pending:
+            raise HTTPException(status_code=403, detail="Preenchimento do cofre sem aprovação vigente.")
+        host = browser_tools.domain_of(str(body.get("url") or ""))
+        stored = pending.get("domain") or ""
+        if not host or not browser_tools.domain_matches(host, stored) or \
+                not browser_tools.domain_allowed(
+                    str(body.get("url") or ""), task.get("domains") or []):
+            await tasks.update_one({"id": task_id}, {"$push": {"log": {
+                "text": "Preenchimento do cofre recusado: domínio atual não confere com o domínio salvo.",
+                "kind": "approval", "at": _iso()}}})
+            raise HTTPException(status_code=403, detail="Domínio atual não confere com o domínio da credencial.")
+        for key in ("username_ref", "password_ref"):
+            if body.get(key) and pending.get(key) and \
+                    body[key] != pending[key]:
+                raise HTTPException(status_code=400, detail="Referência de campo não confere com a tela aprovada.")
+        credential_id = pending.get("credential_id")
+        if body.get("credential_id") and \
+                str(body["credential_id"]) != str(credential_id):
+            raise HTTPException(status_code=403, detail="Credencial não confere com a aprovada para esta tarefa.")
+        attempted = task.get("vault_attempted_domains") or []
+        attempted_ids = task.get("vault_attempted_credential_ids") or []
+        if credential_id in attempted_ids:
+            raise HTTPException(status_code=409, detail="Credencial já tentada nesta tarefa.")
+        # Burn the single attempt (per credential, so an account switch
+        # can still fill the other logistics account) before decrypting.
+        await tasks.update_one({"id": task_id}, {"$set": {
+            "vault_attempted_domains": sorted(set(attempted + [stored, host])),
+            "vault_attempted_credential_ids": sorted(
+                set(attempted_ids + [credential_id]) - {None}),
+            "vault_fill_approved": False, "updated_at": _iso(),
+            "lease_expires_at": _lease_until()}})
+        approval_id = task.get("run_approval_id")
+        if approval_id:
+            approval = await mongo_db[vault.APPROVALS_COLLECTION].find_one(
+                {"id": approval_id}, {"_id": 0})
+            if not approval or approval.get("status") != "approved":
+                approval_id = None
+        payload = {"email": task.get("user_email"),
+                   "company_id": task.get("company_id")}
+        try:
+            secret = await get_selected_credential_for_executor(
+                mongo_db, payload, credential_id=credential_id, host=host, approval_id=approval_id,
+                approved_by=None if approval_id
+                else task.get("vault_approved_by"),
+                run_id=task.get("run_id"))
+        except Exception:
+            wait = login_wait_seconds()
+            await tasks.update_one({"id": task_id}, {"$push": {"log": {
+                "text": ("Cofre indisponível para este login; login manual "
+                         "na janela aberta: " + LOGIN_WAIT_MESSAGE),
+                "kind": "approval", "at": _iso(),
+            }}, "$set": {"status": "waiting_user", "pause_reason": "login",
+                         "waiting_user": True, "summary": LOGIN_WAIT_MESSAGE,
+                         "wait_expires_at": _iso(_now() + timedelta(
+                             seconds=wait)),
+                         "lease_expires_at": _wait_lease_until(wait)}})
+            raise HTTPException(status_code=403, detail="Credencial indisponível; faça login manual na janela aberta.")
+        if str(secret.get("credential_id")) != str(credential_id):
+            raise HTTPException(status_code=403, detail="Credencial selecionada indisponível; faça login manual na janela aberta.")
+        await tasks.update_one({"id": task_id}, {"$push": {"log": {
+            "text": (f"Credencial “{pending.get('label')}” do cofre liberada "
+                     f"ao executor para preenchimento em {stored}."),
+            "kind": "step", "at": _iso()}}, "$set": {
+            "vault_last_credential": {
+                "credential_id": credential_id,
+                "label": pending.get("label"), "domain": stored,
+                "username_masked": pending.get("username_masked")},
+            "active_credential_recorded": False}})
+        from fastapi.responses import JSONResponse
+        return JSONResponse(
+            {"ok": True, "domain": stored, "host": host,
+             "credential_id": credential_id,
+             "label": pending.get("label"),
+             "username_masked": pending.get("username_masked"),
+             "username": secret["username"], "password": secret["password"],
+             "username_ref": pending.get("username_ref"),
+             "password_ref": pending.get("password_ref"),
+             "submit_ref": pending.get("submit_ref")},
+            headers={"Cache-Control": "no-store"})
 
     @router.get("/tasks/{task_id}")
     async def get_task_progress(task_id: str, payload: dict = Depends(require_admin)):
         task = await tasks.find_one(
             {"id": task_id, "user_email": payload["email"], "source": "local_agent"},
             {"_id": 0, "id": 1, "status": 1, "summary": 1, "steps": 1, "log": 1,
-             "updated_at": 1, "pending_safety_checks": 1},
+             "updated_at": 1, "pending_safety_checks": 1, "kind": 1, "url": 1,
+             "pause_reason": 1, "wait_expires_at": 1, "resume_requested": 1,
+             "close_reason": 1, "results_count": 1},
         )
         if not task:
             raise HTTPException(status_code=404, detail="Tarefa local não encontrada.")
@@ -801,6 +1874,12 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
             "steps": task.get("steps") or 0, "events": log[-40:],
             "results_count": task.get("results_count") or 0,
             "pending_safety_checks": task.get("pending_safety_checks") or [],
+            "kind": task.get("kind") or "browser", "url": task.get("url"),
+            "waiting_user": task.get("status") == "waiting_user",
+            "pause_reason": task.get("pause_reason"),
+            "wait_expires_at": task.get("wait_expires_at"),
+            "resume_requested": bool(task.get("resume_requested")),
+            "close_reason": task.get("close_reason"),
             "updated_at": task.get("updated_at"),
         }
 
@@ -928,6 +2007,55 @@ async def queue_task(mongo_db, payload: dict, task: str, domains: list,
         "run_id": run_id, "max_steps": budget_steps,
         "action_signatures": [], "cancel_requested": False,
         "target": target, "executor": executor,
+        "kind": "browser", "url": None,
+        "company_id": vault.company_id_of(payload),
+        "vault_attempted_domains": [], "vault_denied_domains": [],
+        "vault_attempted_credential_ids": [],
+        "vault_denied_credential_ids": [],
+    })
+    return tid
+
+
+async def queue_login_session(mongo_db, payload: dict, url: str) -> str:
+    """Queue a manual-login window (kind=login_session, no model involved).
+
+    The agent opens its persistent profile at ``url`` and keeps the window
+    open until the user closes it, clicks "já entrei, continuar" or the
+    generous timeout expires, so the login survives for later tasks.
+    """
+    url, domain = validate_login_url(url)
+    user_email = (payload or {}).get("email")
+    tid = str(uuid.uuid4())
+    wait = login_session_seconds()
+    run_id = None
+    try:
+        run = await _orchestrator(mongo_db).create_run(
+            objective=f"Login manual em {domain}", user_email=user_email,
+            route="browser", budget={"max_steps": 1, "max_seconds": wait},
+            metadata={"task_id": tid, "domains": [domain],
+                      "source": "local_agent", "kind": "login_session"})
+        run_id = run["id"]
+    except Exception:
+        import logging
+        logging.getLogger(__name__).exception("Falha ao criar run de login")
+    await mongo_db["mi_edge_tasks"].insert_one({
+        "id": tid, "user_email": user_email,
+        "task": f"Abrir navegador para login em {domain}",
+        "kind": "login_session", "url": url, "status": "queued",
+        "domains": [domain],
+        "log": [{"text": ("Sessão de login solicitada; o agente abrirá o "
+                          "navegador e manterá a janela aberta."),
+                 "kind": "user", "at": _iso()}],
+        "results": [], "proposed_actions": [], "steps": 0, "page": {},
+        "created_at": _iso(), "updated_at": _iso(), "source": "local_agent",
+        "conversation_id": None, "device_id": None,
+        "run_id": run_id, "max_steps": 1, "action_signatures": [],
+        "cancel_requested": False, "target": "local", "executor": "local",
+        "company_id": vault.company_id_of(payload),
+        "wait_seconds": wait, "resume_requested": False,
+        "vault_attempted_domains": [], "vault_denied_domains": [],
+        "vault_attempted_credential_ids": [],
+        "vault_denied_credential_ids": [],
     })
     return tid
 

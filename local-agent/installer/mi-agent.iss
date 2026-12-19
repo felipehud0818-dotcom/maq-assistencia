@@ -7,7 +7,7 @@
 ; do Windows e NÃO é apagado na desinstalação (revogue no painel da MI).
 
 #ifndef Version
-  #define Version "2.1.0"
+  #define Version "2.2.0"
 #endif
 #ifndef BackendUrl
   #define BackendUrl "https://mastermaq-system.online"
