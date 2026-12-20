@@ -146,8 +146,12 @@ const Bubble = ({ m, onDecide }) => {
       >
         <MessageBody content={m.content} />
         {m.progress?.length > 0 && <ProgressTimeline progress={{ events: m.progress, status: "completed" }} compact collapsed />}
-        {m.attachment_name && <p className="mt-1 text-xs opacity-80 flex items-center gap-1"><Paperclip size={12} /> {m.attachment_name}</p>}
-        {m.photo_ids?.length > 0 && <p className="mt-1 text-xs opacity-80 flex items-center gap-1"><Camera size={12} /> {m.photo_ids.length} foto(s)</p>}
+        {(m.attachments?.length > 0 ? m.attachments : (m.attachment_name ? [{ name: m.attachment_name }] : [])).map((a, i) => (
+          <p key={i} className="mt-1 text-xs opacity-80 flex items-center gap-1" data-testid="mi-message-attachment">
+            {a.kind === 'image' ? <Camera size={12} /> : <Paperclip size={12} />} {a.name}
+            {a.error ? <span className="text-amber-300">— não lido: {a.error}</span> : null}
+          </p>
+        ))}
         {(m.actions || []).map(a => <ActionCard key={a.id} a={a} onDecide={onDecide} />)}
       </div>
     </div>
@@ -633,7 +637,7 @@ const VaultPanel = ({ auth, onClose, onContinueTask, onRefreshAgent }) => {
   );
 };
 
-const ConversationList = ({ convs, activeId, onSelect, onNew, onDelete, mobileOpen, agentStatus, pairCode, onPair, onDownloadAgent, onRefreshAgent, onSafetyDecision, onRevokeDevice, onOpenVault, onContinueTask }) => (
+const ConversationList = ({ convs, activeId, onSelect, onNew, onDelete, mobileOpen, agentStatus, pairCode, onPair, onDownloadAgent, onRefreshAgent, onSafetyDecision, onRevokeDevice, onOpenVault, onContinueTask, onFinishTask }) => (
   <aside className={`${mobileOpen ? 'flex absolute inset-y-0 left-0 z-30 shadow-xl' : 'hidden'} md:static md:shadow-none md:flex w-64 shrink-0 flex-col border-r border-gray-200 bg-white`} data-testid="mi-conversation-list">
     <div className="p-3">
       <button onClick={onNew} className="w-full flex items-center gap-2 px-3 py-2.5 rounded-lg text-white text-sm font-medium transition-opacity hover:opacity-90" style={{ background: NAVY }} data-testid="mi-new-conversation-btn">
@@ -705,11 +709,18 @@ const ConversationList = ({ convs, activeId, onSelect, onNew, onDelete, mobileOp
           {task.checkpoint?.progress && (
             <p className="text-[10px] text-gray-500" data-testid="mi-task-progress">{task.checkpoint.progress}</p>
           )}
-          <button onClick={() => onContinueTask(task.id)}
-            className="w-full rounded px-2 py-1 text-[10px] text-white" style={{ background: NAVY }}
-            data-testid={`mi-agent-resume-${task.id}`}>
-            Continuar de onde parou
-          </button>
+          <div className="flex gap-1">
+            <button onClick={() => onContinueTask(task.id)}
+              className="flex-1 rounded px-2 py-1 text-[10px] text-white" style={{ background: NAVY }}
+              data-testid={`mi-agent-resume-${task.id}`}>
+              Continuar de onde parou
+            </button>
+            <button onClick={() => onFinishTask(task.id)}
+              className="flex-1 rounded border border-gray-300 px-2 py-1 text-[10px] text-gray-700"
+              data-testid={`mi-agent-finish-${task.id}`}>
+              Finalizar tarefa
+            </button>
+          </div>
         </div>
       ))}
       {(agentStatus?.pending_approvals || []).map(task => (
@@ -736,11 +747,15 @@ const ConversationList = ({ convs, activeId, onSelect, onNew, onDelete, mobileOp
           )}
           {isVaultFillApproval(task) && <VaultApprovalCredential task={task} />}
           {isLoginWait(task) ? (
-            <button onClick={() => onContinueTask(task.id)} className="w-full rounded px-2 py-1 text-[10px] text-white" style={{ background: NAVY }} data-testid={`mi-agent-continue-${task.id}`}>Já entrei, continuar</button>
+            <div className="flex gap-1">
+              <button onClick={() => onContinueTask(task.id)} className="flex-1 rounded px-2 py-1 text-[10px] text-white" style={{ background: NAVY }} data-testid={`mi-agent-continue-${task.id}`}>Já entrei, continuar</button>
+              <button onClick={() => onFinishTask(task.id)} className="flex-1 rounded border border-gray-300 px-2 py-1 text-[10px] text-gray-700" data-testid={`mi-agent-finish-${task.id}`}>Finalizar tarefa</button>
+            </div>
           ) : (
             <div className="flex gap-1">
               <button onClick={() => onSafetyDecision(task.id, "approve")} className="flex-1 rounded px-2 py-1 text-[10px] text-white" style={{ background: NAVY }} data-testid={`mi-agent-approve-${task.id}`}>{isVaultFillApproval(task) ? 'Autorizar uso do cofre' : 'Aprovar etapa'}</button>
               <button onClick={() => onSafetyDecision(task.id, "deny")} className="flex-1 rounded border border-gray-200 px-2 py-1 text-[10px] text-gray-600" data-testid={`mi-agent-deny-${task.id}`}>Negar</button>
+              <button onClick={() => onFinishTask(task.id)} className="flex-1 rounded border border-gray-300 px-2 py-1 text-[10px] text-gray-700" data-testid={`mi-agent-finish-${task.id}`}>Finalizar tarefa</button>
             </div>
           )}
         </div>
@@ -761,13 +776,20 @@ const ConversationList = ({ convs, activeId, onSelect, onNew, onDelete, mobileOp
               <p className="text-[10px] text-gray-500" data-testid="mi-task-progress">{task.checkpoint.progress}</p>
             )}
             {task.url && <p className="text-[10px] text-gray-500 break-all">{task.url}</p>}
-            <button onClick={() => onContinueTask(task.id)} disabled={!!task.resume_requested}
-              className="w-full rounded px-2 py-1 text-[10px] text-white disabled:opacity-50" style={{ background: NAVY }}
-              data-testid={`mi-agent-continue-${task.id}`}>
-              {task.resume_requested ? 'Continuando…'
-                : (task.pause_reason === 'login' || task.kind === 'login_session')
-                  ? 'Já entrei, continuar' : 'Continuar de onde parou'}
-            </button>
+            <div className="flex gap-1">
+              <button onClick={() => onContinueTask(task.id)} disabled={!!task.resume_requested}
+                className="flex-1 rounded px-2 py-1 text-[10px] text-white disabled:opacity-50" style={{ background: NAVY }}
+                data-testid={`mi-agent-continue-${task.id}`}>
+                {task.resume_requested ? 'Continuando…'
+                  : (task.pause_reason === 'login' || task.kind === 'login_session')
+                    ? 'Já entrei, continuar' : 'Continuar de onde parou'}
+              </button>
+              <button onClick={() => onFinishTask(task.id)}
+                className="flex-1 rounded border border-gray-300 px-2 py-1 text-[10px] text-gray-700"
+                data-testid={`mi-agent-finish-${task.id}`}>
+                Finalizar tarefa
+              </button>
+            </div>
           </div>
         ))}
     </div>
@@ -805,8 +827,7 @@ export default function MiPage() {
   const [progress, setProgress] = useState(null);
   const [progressRunId, setProgressRunId] = useState(null);
   const [streamText, setStreamText] = useState('');
-  const [attachment, setAttachment] = useState(null);
-  const [photos, setPhotos] = useState([]);
+  const [attachments, setAttachments] = useState([]); // até 10 por mensagem
   const [uploading, setUploading] = useState(false);
   const [histOpen, setHistOpen] = useState(false);
   const [agentStatus, setAgentStatus] = useState({ connected: false, devices: [] });
@@ -986,18 +1007,39 @@ export default function MiPage() {
     dispatchVoice({ type: 'TOGGLE' });
   };
 
+  const MAX_ATTACHMENTS = 10;
   const uploadFiles = async (files) => {
+    const incoming = Array.from(files || []);
+    if (!incoming.length) return;
+    const room = MAX_ATTACHMENTS - attachments.length;
+    if (room <= 0) {
+      toast.error(`Máximo de ${MAX_ATTACHMENTS} arquivos por mensagem. Remova um para anexar outro.`);
+      return;
+    }
+    const accepted = incoming.slice(0, room);
+    if (incoming.length > room) {
+      toast.error(`Só cabem mais ${room} arquivo(s) (máximo de ${MAX_ATTACHMENTS} por mensagem); ${incoming.length - room} não foi(ram) anexado(s).`);
+    }
     setUploading(true);
     try {
-      for (const file of Array.from(files || [])) {
-        const fd = new FormData();
-        fd.append('file', file);
-        const res = await axios.post(`${API}/mi/upload`, fd, auth());
-        if (res.data.photo_id) setPhotos(prev => [...prev, res.data.photo_id]);
-        else setAttachment({ name: res.data.name, text: res.data.text, fileId: res.data.file_id });
+      for (const file of accepted) {
+        try {
+          const fd = new FormData();
+          fd.append('file', file);
+          const res = await axios.post(`${API}/mi/upload`, fd, auth());
+          setAttachments(prev => [...prev, {
+            name: res.data.name || file.name, size: res.data.size ?? file.size,
+            kind: res.data.kind, text: res.data.text,
+            file_id: res.data.file_id, photo_id: res.data.photo_id,
+            error: res.data.error || null,
+          }].slice(0, MAX_ATTACHMENTS));
+          if (res.data.error) toast.error(res.data.error);
+        } catch (e) {
+          const detail = e?.response?.data?.detail || `Não consegui ler ${file.name}.`;
+          setAttachments(prev => [...prev, { name: file.name, size: file.size, kind: 'document', error: detail }].slice(0, MAX_ATTACHMENTS));
+          toast.error(detail);
+        }
       }
-    } catch (e) {
-      toast.error(e?.response?.data?.detail || 'Erro ao ler arquivo');
     } finally {
       setUploading(false);
       if (fileRef.current) fileRef.current.value = '';
@@ -1069,6 +1111,21 @@ export default function MiPage() {
       return true;
     } catch (e) {
       toast.error(e?.response?.data?.detail || 'Não foi possível continuar a tarefa.');
+      refreshAgent();
+      return false;
+    }
+  };
+
+  // Finalizar/descartar tarefa pendente: encerra sem fechar o navegador.
+  const finishAgentTask = async (taskId) => {
+    if (!window.confirm('Finalizar esta tarefa pendente? Ela será descartada e você poderá pedir outra. O navegador da MI continua aberto e logado.')) return false;
+    try {
+      const res = await axios.post(`${API}/mi-local-agent/tasks/${taskId}/finish`, {}, auth());
+      toast.success(res.data?.message || 'Tarefa finalizada. O navegador continua aberto.');
+      refreshAgent();
+      return true;
+    } catch (e) {
+      toast.error(e?.response?.data?.detail || 'Não foi possível finalizar a tarefa.');
       refreshAgent();
       return false;
     }
@@ -1166,7 +1223,7 @@ export default function MiPage() {
 
   const send = async (text) => {
     const msg = (text ?? input).trim();
-    if (!msg || sending) return null;
+    if ((!msg && attachments.length === 0) || sending) return null;
     // Envio digitado/sugerido encerra o modo voz (não fala por cima). O
     // envio vindo da voz chega com status "thinking" e não é afetado.
     if (voiceRef.current.status === VOICE_STATUS.LISTENING
@@ -1174,23 +1231,21 @@ export default function MiPage() {
       dispatchVoice({ type: 'DEACTIVATE' });
     }
     setInput('');
-    const att = attachment;
-    const pics = photos;
-    setAttachment(null);
-    setPhotos([]);
+    const atts = attachments;
+    setAttachments([]);
     const requestId = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
     setProgressRunId(requestId);
     setProgress({ id: requestId, status: 'running', stage: 'received', label: 'Solicitação recebida', events: [{ stage: 'received', label: 'Solicitação recebida', detail: 'A MI recebeu sua mensagem.', at: new Date().toISOString() }] });
-    setMessages(prev => [...prev, { id: `tmp-${Date.now()}`, role: 'user', content: msg, attachment_name: att?.name, photo_ids: pics }]);
+    setMessages(prev => [...prev, { id: `tmp-${Date.now()}`, role: 'user', content: msg || `(${atts.length} arquivo(s) anexado(s))`, attachments: atts }]);
     setSending(true);
     setStreamText('');
     try {
       // Streaming completo: todas as rotas (simples, dados/ferramentas,
       // ação, navegador e anexos) chegam por SSE; fallback para /mi/chat
       // apenas se a conexão de streaming nem abrir.
-      const streamed = await tryStreamChat(msg, requestId, att, pics);
+      const streamed = await tryStreamChat(msg, requestId, atts);
       if (streamed) { loadConvs(); return streamed; }
-      const res = await axios.post(`${API}/mi/chat`, { message: msg, conversation_id: activeId, request_id: requestId, attachment_name: att?.name, attachment_text: att?.text, attachment_file_id: att?.fileId, photo_ids: pics }, auth());
+      const res = await axios.post(`${API}/mi/chat`, { message: msg, conversation_id: activeId, request_id: requestId, attachments: atts }, auth());
       setActiveId(res.data.conversation_id);
       setMessages(prev => [...prev, res.data.message]);
       setProgress({ id: requestId, status: 'completed', events: res.data.message.progress || [] });
@@ -1208,13 +1263,13 @@ export default function MiPage() {
     }
   };
 
-  const tryStreamChat = async (msg, requestId, att = null, pics = []) => {
+  const tryStreamChat = async (msg, requestId, atts = []) => {
     let response;
     try {
       response = await fetch(`${API}/mi/chat/stream`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ message: msg, conversation_id: activeId, request_id: requestId, attachment_name: att?.name, attachment_text: att?.text, attachment_file_id: att?.fileId, photo_ids: pics }),
+        body: JSON.stringify({ message: msg, conversation_id: activeId, request_id: requestId, attachments: atts }),
       });
     } catch { return null; }
     if (response.status === 409) return null;
@@ -1262,7 +1317,7 @@ export default function MiPage() {
       <div className="relative flex h-[calc(100vh-8rem)] lg:h-[calc(100vh-10rem)] rounded-xl border border-gray-200 overflow-hidden bg-gray-50" data-testid="mi-page">
         {histOpen && <div className="md:hidden absolute inset-0 z-20 bg-black/30" onClick={() => setHistOpen(false)} data-testid="mi-history-backdrop" />}
         <ConversationList convs={convs} activeId={activeId} mobileOpen={histOpen} agentStatus={agentStatus} pairCode={pairCode} onPair={createPairingCode} onDownloadAgent={downloadLocalAgent} onRefreshAgent={refreshAgent} onSafetyDecision={decideAgentSafety} onRevokeDevice={revokeAgentDevice}
-          onOpenVault={() => { setHistOpen(false); setVaultOpen(true); }} onContinueTask={continueAgentTask}
+          onOpenVault={() => { setHistOpen(false); setVaultOpen(true); }} onContinueTask={continueAgentTask} onFinishTask={finishAgentTask}
           onSelect={(id) => { setHistOpen(false); selectConv(id); }} onNew={() => { setHistOpen(false); newConv(); }} onDelete={deleteConv} />
         <section className="flex-1 flex flex-col min-w-0">
           <div className="p-2 border-b border-gray-200 bg-white flex items-center justify-between gap-2">
@@ -1296,21 +1351,45 @@ export default function MiPage() {
               </div>
             )}
           </div>
-          <form onSubmit={(e) => { e.preventDefault(); send(); }} className="p-3 border-t border-gray-200 bg-white">
-            {attachment && (
-              <div className="max-w-3xl mx-auto mb-2 flex items-center gap-2 text-xs text-gray-600" data-testid="mi-attachment-chip">
-                <Paperclip size={12} /> {attachment.name}
-                <button type="button" onClick={() => setAttachment(null)} className="text-gray-400 hover:text-red-600" data-testid="mi-attachment-remove"><X size={12} /></button>
-              </div>
-            )}
-            {photos.length > 0 && (
-              <div className="max-w-3xl mx-auto mb-2 flex items-center gap-2 text-xs text-gray-600" data-testid="mi-photos-chip">
-                <Camera size={12} /> {photos.length} foto(s) — viram FOTO 1..{photos.length} do laudo
-                <button type="button" onClick={() => setPhotos([])} className="text-gray-400 hover:text-red-600" data-testid="mi-photos-remove"><X size={12} /></button>
+          {[...(agentStatus?.resumable_tasks || []),
+            ...(agentStatus?.waiting_user || [])].slice(0, 1).map(task => (
+            <div key={task.id} className="mx-3 mb-2 rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 flex flex-wrap items-center gap-2"
+              data-testid="mi-pending-task-banner">
+              <p className="text-xs text-blue-900 flex-1 min-w-[180px]">
+                Tarefa pendente{task.checkpoint?.progress ? ` (${task.checkpoint.progress})` : ''}: {(task.summary || task.task || '').slice(0, 120)}
+              </p>
+              <button type="button" onClick={() => continueAgentTask(task.id)}
+                className="rounded px-2 py-1 text-[11px] text-white" style={{ background: NAVY }}
+                data-testid="mi-pending-continue-btn">Continuar de onde parou</button>
+              <button type="button" onClick={() => finishAgentTask(task.id)}
+                className="rounded border border-gray-300 bg-white px-2 py-1 text-[11px] text-gray-700"
+                data-testid="mi-pending-finish-btn">Finalizar tarefa</button>
+            </div>
+          ))}
+          <form onSubmit={(e) => { e.preventDefault(); send(); }}
+            onDragOver={e => e.preventDefault()}
+            onDrop={e => { e.preventDefault(); uploadFiles(e.dataTransfer?.files); }}
+            className="p-3 border-t border-gray-200 bg-white">
+            {attachments.length > 0 && (
+              <div className="max-w-3xl mx-auto mb-2 space-y-1" data-testid="mi-attachments-list">
+                <p className="text-[11px] text-gray-500" data-testid="mi-attachments-counter">
+                  {attachments.length}/10 arquivo(s) — a MI lê todos
+                </p>
+                {attachments.map((a, i) => (
+                  <div key={i} className="flex items-center gap-2 text-xs text-gray-600" data-testid="mi-attachment-chip">
+                    {a.kind === 'image' ? <Camera size={12} /> : <Paperclip size={12} />}
+                    <span className="truncate">{a.name}</span>
+                    {a.size ? <span className="text-gray-400">({(a.size / 1024).toFixed(0)} KB)</span> : null}
+                    {a.error ? <span className="text-amber-700">não lido: {a.error}</span> : null}
+                    <button type="button" aria-label={`Remover ${a.name}`}
+                      onClick={() => setAttachments(prev => prev.filter((_, j) => j !== i))}
+                      className="text-gray-400 hover:text-red-600" data-testid="mi-attachment-remove"><X size={12} /></button>
+                  </div>
+                ))}
               </div>
             )}
             <div className="max-w-3xl mx-auto flex items-end gap-2 rounded-2xl border border-gray-300 px-3 py-2 focus-within:border-gray-500 transition-colors">
-              <input ref={fileRef} type="file" multiple accept=".pdf,.docx,.txt,.csv,.md,image/*" className="hidden" onChange={e => uploadFiles(e.target.files)} data-testid="mi-file-input" />
+              <input ref={fileRef} type="file" multiple accept=".pdf,.docx,.xlsx,.txt,.csv,.md,.json,image/*" className="hidden" onChange={e => uploadFiles(e.target.files)} data-testid="mi-file-input" />
               <button type="button" onClick={() => fileRef.current?.click()} disabled={uploading} className="w-9 h-9 rounded-full flex items-center justify-center text-gray-500 hover:bg-gray-100 transition-colors" data-testid="mi-attach-btn">
                 {uploading ? <Loader2 size={16} className="animate-spin" /> : <Paperclip size={16} />}
               </button>
@@ -1318,8 +1397,9 @@ export default function MiPage() {
                 value={input}
                 onChange={e => setInput(e.target.value)}
                 onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } }}
+                onPaste={e => { const f = e.clipboardData?.files; if (f?.length) { e.preventDefault(); uploadFiles(f); } }}
                 rows={1}
-                placeholder="Pergunte à Mi sobre OSs ou manuais..."
+                placeholder="Pergunte à Mi ou anexe até 10 arquivos (PDF, DOCX, XLSX, CSV, imagem...)"
                 className="flex-1 resize-none outline-none text-sm max-h-40 py-1.5 bg-transparent"
                 data-testid="mi-input"
               />
@@ -1337,7 +1417,7 @@ export default function MiPage() {
               >
                 {voice.status === VOICE_STATUS.SPEAKING ? <Volume2 size={16} /> : voice.status === VOICE_STATUS.THINKING ? <Loader2 size={16} className="animate-spin" /> : <Mic size={16} />}
               </button>
-              <button type="submit" disabled={sending || !input.trim()} className="w-9 h-9 rounded-full flex items-center justify-center text-white disabled:opacity-40 transition-opacity" style={{ background: RED }} data-testid="mi-send-btn">
+              <button type="submit" disabled={sending || (!input.trim() && attachments.length === 0)} className="w-9 h-9 rounded-full flex items-center justify-center text-white disabled:opacity-40 transition-opacity" style={{ background: RED }} data-testid="mi-send-btn">
                 <Send size={16} />
               </button>
             </div>
@@ -1375,7 +1455,7 @@ export default function MiPage() {
       </div>
       {vaultOpen && (
         <VaultPanel auth={auth} onClose={() => setVaultOpen(false)}
-          onContinueTask={continueAgentTask} onRefreshAgent={refreshAgent} />
+          onContinueTask={continueAgentTask} onFinishTask={finishAgentTask} onRefreshAgent={refreshAgent} />
       )}
     </DashboardLayout>
   );

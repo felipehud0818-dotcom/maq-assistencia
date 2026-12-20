@@ -332,3 +332,22 @@ resolvida.
   está logado na anterior, a MI faz logout detectável (Sair/Logout) antes
   de preencher, ou espera o logout manual — nunca mistura sessões nem
   preenche por cima de sessão de outra conta.
+
+## Tarefa pendente e anexos (chat)
+
+- **Finalizar tarefa pendente:** botão "Finalizar tarefa" ao lado de
+  "Continuar de onde parou" (painel do agente e faixa no chat), com
+  confirmação. Encerra tarefa/run como canceladas pelo usuário, encerra
+  aprovação pendente associada e libera a fila. **Não fecha o navegador
+  da MI** (sessão persistente segue aberta e logada) e preserva
+  histórico/checkpoint. Endpoint do dono, idempotente:
+  `POST /api/mi-local-agent/tasks/{id}/finish` (alias de `/cancel`).
+- **Anexos:** até **10 arquivos por mensagem** (seleção múltipla,
+  arrastar e soltar ou colar), 15 MiB por arquivo e 40 MiB no total.
+  A MI lê todos: imagens por visão, PDF, DOCX (com tabelas), XLSX, CSV,
+  TXT, MD e JSON, cada um identificado pelo nome no contexto; ela
+  reconhece os arquivos, responde sobre cada um e compara entre eles.
+  Arquivo ilegível/não suportado gera aviso com nome e motivo, sem
+  derrubar os demais. Conteúdo de anexo nunca é executado; manual
+  técnico confidencial é bloqueado arquivo a arquivo. Metadados ficam
+  na conversa e reaparecem ao reabrir o histórico.

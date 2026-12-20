@@ -541,13 +541,7 @@ async def store_upload(data: bytes) -> str:
 
 
 def extract_upload(data: bytes, filename: str) -> str:
-    import subprocess
-    ext = filename.lower().rsplit(".", 1)[-1] if "." in filename else ""
-    if ext == "pdf":
-        return subprocess.run(["pdftotext", "-layout", "-", "-"], input=data, capture_output=True, timeout=120).stdout.decode(errors="ignore")
-    if ext == "docx":
-        import docx
-        return "\n".join(p.text for p in docx.Document(io.BytesIO(data)).paragraphs)
-    if ext in ("txt", "md", "csv", "json"):
-        return data.decode(errors="ignore")
-    raise ValueError("Formato não suportado (use PDF, DOCX, TXT ou CSV)")
+    # Leitura completa (PDF, DOCX com tabelas, XLSX, CSV, TXT, MD, JSON);
+    # texto vazio/ilegível vira erro específico em vez de anexo silencioso.
+    import mi_attachments
+    return mi_attachments.extract_text(data, filename)

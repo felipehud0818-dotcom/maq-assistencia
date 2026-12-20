@@ -17,6 +17,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 import mi_agent
+import mi_attachments
 import mi_artifacts
 import mi_capabilities
 import mi_evals
@@ -318,9 +319,21 @@ SYSTEM = (
 )
 
 
+class AttachmentIn(BaseModel):
+    name: str = "arquivo"
+    kind: Optional[str] = None
+    size: int = 0
+    text: Optional[str] = None
+    file_id: Optional[str] = None
+    photo_id: Optional[str] = None
+    error: Optional[str] = None
+
+
 class ChatBody(BaseModel):
-    message: str
+    message: str = ""
     conversation_id: Optional[str] = None
+    # Até 10 arquivos por mensagem (mi_attachments.MAX_ATTACHMENTS).
+    attachments: List[AttachmentIn] = []
     attachment_name: Optional[str] = None
     attachment_text: Optional[str] = None
     attachment_file_id: Optional[str] = None
@@ -547,21 +560,43 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
 
     @api_router.post("/mi/upload")
     async def mi_upload(file: UploadFile = File(...), _: dict = Depends(require_admin)):
+        """Lê UM arquivo (a tela envia até 10, um a um).
+
+        Erro de leitura/formato/tamanho volta no próprio arquivo
+        (``error``), sem derrubar os demais anexos da mensagem.
+        """
         data = await file.read()
-        if (file.content_type or "").startswith("image/") or re.search(r"\.(jpe?g|png|webp|heic)$", file.filename or "", re.I):
-            from laudo_generator import _to_jpeg_bytes
-            from manuais_module import put_object
-            pid = uuid.uuid4().hex
-            jpg = await asyncio.to_thread(_to_jpeg_bytes, data)
-            await asyncio.to_thread(put_object, f"{mi_agent.FILE_PREFIX}/{pid}.jpg", jpg, "image/jpeg")
-            return {"name": file.filename, "photo_id": pid}
+        name = file.filename or "arquivo"
+        base = {"name": name, "size": len(data),
+                "kind": mi_attachments.kind_of(name, file.content_type or "")}
+        problem = mi_attachments.describe_upload(
+            name, len(data), file.content_type or "")["error"]
+        if problem:
+            return {**base, "error": problem}
+        if base["kind"] == "image":
+            try:
+                from laudo_generator import _to_jpeg_bytes
+                from manuais_module import put_object
+                pid = uuid.uuid4().hex
+                jpg = await asyncio.to_thread(_to_jpeg_bytes, data)
+                await asyncio.to_thread(
+                    put_object, f"{mi_agent.FILE_PREFIX}/{pid}.jpg", jpg,
+                    "image/jpeg")
+            except Exception:
+                return {**base, "error": f"Não consegui ler a imagem {name}."}
+            return {**base, "photo_id": pid}
         try:
-            text = await asyncio.to_thread(mi_agent.extract_upload, data, file.filename or "")
+            text = await asyncio.to_thread(
+                mi_attachments.extract_text, data, name)
         except ValueError as e:
-            raise HTTPException(status_code=400, detail=str(e))
+            return {**base, "error": str(e)}
+        except Exception:
+            return {**base, "error": f"Não consegui ler {name} "
+                    "(arquivo corrompido ou protegido)."}
         # DOCX: guarda o original para a Mi editar sem perder layout.
-        fid = await mi_agent.store_upload(data) if (file.filename or "").lower().endswith(".docx") else None
-        return {"name": file.filename, "text": text[:60000], "chars": len(text), "file_id": fid}
+        fid = await mi_agent.store_upload(data) if name.lower().endswith(".docx") else None
+        return {**base, "text": text[:mi_attachments.MAX_TEXT_PER_FILE],
+                "chars": len(text), "file_id": fid}
 
     @api_router.get("/mi/files/{name}")
     async def mi_file(name: str):
@@ -744,6 +779,15 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
         frontend. body.request_id, when present, becomes the run_id.
         """
         text = (body.message or "").strip()
+        try:
+            attachments = mi_attachments.normalize_attachments(body)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        if not text and attachments:
+            names = ", ".join(a["name"] for a in attachments)
+            text = (f"Leia os {len(attachments)} arquivo(s) anexado(s) "
+                    f"({names}), reconheça cada um pelo nome e resuma o "
+                    "conteúdo de todos.")
         if not text:
             raise HTTPException(status_code=400, detail="Mensagem vazia")
         email = payload["email"]
@@ -868,6 +912,15 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
         plus an internal "usage" key the non-streaming endpoint strips.
         """
         text = (body.message or "").strip()
+        try:
+            attachments = mi_attachments.normalize_attachments(body)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        if not text and attachments:
+            names = ", ".join(a["name"] for a in attachments)
+            text = (f"Leia os {len(attachments)} arquivo(s) anexado(s) "
+                    f"({names}), reconheça cada um pelo nome e resuma o "
+                    "conteúdo de todos.")
         if not text:
             raise HTTPException(status_code=400, detail="Mensagem vazia")
         email = payload["email"]
@@ -910,21 +963,25 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
             asyncio.create_task(index_manuals(db, mongo_db))
 
         history = await msgs.find({"conversation_id": cid}, {"_id": 0}).sort("created_at", -1).to_list(10)
+        photo_ids = [a["photo_id"] for a in attachments if a.get("photo_id")]
         await msgs.insert_one({"id": str(uuid.uuid4()), "conversation_id": cid, "role": "user", "content": text,
-                               "attachment_name": body.attachment_name, "attachment_text": body.attachment_text,
-                               "attachment_file_id": body.attachment_file_id, "photo_ids": body.photo_ids, "created_at": now})
+                               "attachments": attachments,
+                               "attachment_name": ", ".join(a["name"] for a in attachments) or None,
+                               "attachment_text": attachments[0].get("text") if attachments else None,
+                               "attachment_file_id": attachments[0].get("file_id") if attachments else None,
+                               "photo_ids": photo_ids, "created_at": now})
         # Fast path: greeting/general question with no Mastermaq data involved.
         # Skips context preload and tools entirely; any doubt falls through to
         # the full path below.
-        history_has_files = any(m.get("attachment_text") or m.get("photo_ids") for m in history)
+        history_has_files = any(m.get("attachments") or m.get("attachment_text") or m.get("photo_ids") for m in history)
         history_is_safe = all(
             is_fast_path_message(m.get("content") or "")
             for m in history if m.get("role") == "user"
         )
         if history_is_safe and not history_has_files and is_fast_path_message(
             text,
-            has_attachment=bool(body.attachment_text or body.attachment_file_id),
-            has_photos=bool(body.photo_ids),
+            has_attachment=bool(attachments),
+            has_photos=bool(photo_ids),
         ):
             try:
                 response = await _model_response(
@@ -956,26 +1013,31 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
 
         conv_photos = [p async for m in msgs.find({"conversation_id": cid, "role": "user"}, {"photo_ids": 1}).sort("created_at", 1)
                        for p in (m.get("photo_ids") or [])][-8:]
-        attach = body.attachment_text and (body.attachment_name, body.attachment_text)
-        file_id = body.attachment_file_id
-        if not attach:
-            prev = await msgs.find_one({"conversation_id": cid, "attachment_text": {"$nin": [None, ""]}}, {"_id": 0}, sort=[("created_at", -1)])
-            attach = prev and (prev["attachment_name"], prev["attachment_text"])
-            file_id = prev and prev.get("attachment_file_id")
-        manual_attachment_blocked = bool(
-            attach and re.search(
-                r"\b(manual|service\s+manual|manual\s+(?:tecnico|técnico|de\s+servico|de\s+serviço|de\s+reparo)|guia\s+tecnico)\b",
-                f"{attach[0] or ''}\n{(attach[1] or '')[:5000]}",
-                re.I,
-            )
-        )
-        if manual_attachment_blocked:
-            logger.warning("[MI] Anexo identificado como manual técnico; conteúdo não enviado ao Meta Muse.")
-            attach = None
+        if not attachments:
+            # Continuidade: pergunta seguinte sobre os arquivos já enviados
+            # reusa TODOS os anexos da última mensagem que teve anexos.
+            prev = await msgs.find_one(
+                {"conversation_id": cid, "attachments": {"$exists": True, "$ne": []}},
+                {"_id": 0}, sort=[("created_at", -1)])
+            if prev and re.search(
+                    r"anex|arquivo|documento|planilha|foto|imagem|pdf|docx|xlsx|csv|nele|nela|deles|delas|compare|compar",
+                    text, re.I):
+                attachments = prev.get("attachments") or []
+                photo_ids = [a["photo_id"] for a in attachments
+                             if a.get("photo_id")]
+        file_id = next((a.get("file_id") for a in attachments
+                        if a.get("file_id")), None)
+        attachments_ctx = mi_attachments.build_context(attachments)
+        if attachments:
+            await progress("context", "Lendo anexos",
+                           f"{len(attachments)} arquivo(s): "
+                           + ", ".join(a["name"] for a in attachments)[:200])
         await progress("context", "Preparando contexto", "Carregando memória, anexos e dados necessários do sistema.")
         memories = await mi_memory.MemoryService(
             mi_memory.MongoMemoryStore(mongo_db)).relevant(email, text)
-        receipts_txt = await mi_agent.read_receipts(body.photo_ids) if body.photo_ids else ""
+        # Imagens anexadas vão por visão (abaixo); comprovante legado sem
+        # anexo identificado continua pela leitura de comprovantes.
+        receipts_txt = await mi_agent.read_receipts(photo_ids) if photo_ids and not attachments else ""
 
         await _load_os(db)
         hist_q = " ".join(m["content"] for m in history if m["role"] == "user")[-400:]
@@ -1024,8 +1086,7 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
         prompt = (
             f"Data de hoje: {datetime.now().strftime('%d/%m/%Y')}\n\n"
             + ("## Memória permanente (fatos que o usuário pediu para lembrar)\n" + "\n".join(f"- {m['fact']}" for m in memories) + "\n\n" if memories else "")
-            + (f"## Documento anexado: {attach[0]}\n{attach[1][:40000]}\n\n" if attach else "")
-            + ("## Documento anexado\nO arquivo foi identificado como possível manual técnico confidencial. Seu conteúdo não foi enviado ao Meta Muse.\n\n" if manual_attachment_blocked else "")
+            + attachments_ctx
             + f"## Resumo do banco de OSs\n{_os_cache['stats']}\n\n"
             f"## OSs relacionadas à pergunta\n{os_txt}\n\n"
             + (f"## Localização (OSs próximas, calculado pelas coordenadas)\n{geo_txt}\n\n" if geo_txt else "")
@@ -1050,8 +1111,28 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
         await progress("reasoning", "Analisando com Meta Muse", "A MI está interpretando a solicitação e decidindo se precisa consultar ferramentas.")
         usage_total = {}
         try:
+            user_content = prompt
+            image_parts = []
+            for att in attachments:
+                if att.get("kind") == "image" and att.get("photo_id") \
+                        and not att.get("error"):
+                    try:
+                        img_data, _ct = await asyncio.to_thread(
+                            get_object,
+                            f"{mi_agent.FILE_PREFIX}/{att['photo_id']}.jpg")
+                        image_parts.append(
+                            {"type": "input_text",
+                             "text": f"Imagem anexada: {att['name']}"})
+                        image_parts.append(
+                            muse.image_input(img_data, "image/jpeg"))
+                    except Exception:
+                        logger.warning(
+                            "[MI] imagem anexada ilegível: %s", att["name"])
+            if image_parts:
+                user_content = ([{"type": "input_text", "text": prompt}]
+                                + image_parts)
             response = await _model_response(
-                [{"role": "user", "content": prompt}],
+                [{"role": "user", "content": user_content}],
                 instructions,
                 tools=muse_tools,
                 max_output_tokens=cfg.max_output_tokens,

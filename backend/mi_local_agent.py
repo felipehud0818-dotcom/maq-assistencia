@@ -2181,21 +2181,49 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
         return task
 
     @router.post("/tasks/{task_id}/cancel")
+    @router.post("/tasks/{task_id}/finish")
     async def cancel_task(task_id: str, payload: dict = Depends(require_admin)):
-        task = await tasks.find_one({"id": task_id, "user_email": payload["email"],
-                                     "source": "local_agent"}, {"_id": 0})
+        """Finalizar/descartar a tarefa pendente (dono, idempotente).
+
+        Encerra a tarefa e a run como canceladas pelo usuário, encerra
+        aprovação pendente associada e libera a fila para tarefa nova.
+        NÃO fecha o navegador da MI: a sessão persistente continua aberta
+        e logada. Histórico e checkpoint ficam registrados.
+        """
+        task = await tasks.find_one(
+            {"id": task_id, "user_email": payload["email"],
+             "source": {"$in": ["local_agent", "cloud_agent"]}}, {"_id": 0})
         if not task:
-            raise HTTPException(status_code=404, detail="Tarefa local não encontrada.")
-        if task.get("status") in ("done", "error", "cancelled"):
-            return {"ok": True, "status": task["status"]}
+            raise HTTPException(status_code=404, detail="Tarefa não encontrada.")
+        if task.get("status") in ("done", "cancelled"):
+            return {"ok": True, "status": task["status"],
+                    "message": "Tarefa já encerrada.",
+                    "browser_kept_open": True}
+        # Aprovação pendente associada encerra junto (negada por descarte).
+        if task.get("run_id") and task.get("run_approval_id"):
+            try:
+                await _orchestrator(mongo_db).decide_approval(
+                    task["run_id"], task["run_approval_id"], approved=False,
+                    decided_by=payload["email"])
+            except Exception:
+                pass
+        summary = ("Tarefa finalizada pelo usuário. O navegador da MI "
+                   "continua aberto e logado; você já pode pedir outra "
+                   "tarefa.")
         await tasks.update_one({"id": task_id}, {"$push": {"log": {
-            "text": "Cancelamento solicitado pelo usuário.", "kind": "approval",
-            "at": _iso(),
-        }}, "$set": {"cancel_requested": True,
-                     "status": "cancelled" if task.get("status") == "queued" else task["status"],
-                     "updated_at": _iso()}})
+            "text": summary, "kind": "user", "at": _iso(),
+        }}, "$set": {
+            "status": "cancelled", "cancel_requested": True,
+            "cancelled_by_user": True, "resumable": False,
+            "resume_requested": False, "waiting_user": False,
+            "pending_safety_checks": [], "vault_pending": None,
+            "safety_approved": False, "vault_fill_approved": False,
+            "summary": summary, "finished_at": _iso(),
+            "updated_at": _iso(),
+        }})
         await _run_sync(mongo_db, task, "cancelled", by=payload["email"])
-        return {"ok": True, "status": "cancelled"}
+        return {"ok": True, "status": "cancelled", "message": summary,
+                "browser_kept_open": True}
 
     @router.get("/runs/{run_id}")
     async def get_run(run_id: str, payload: dict = Depends(require_admin)):
