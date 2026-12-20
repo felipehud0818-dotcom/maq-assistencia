@@ -116,7 +116,7 @@ OS_EDITABLE = {"status", "technician", "observations", "attendance_date", "prior
                "serial_number", "product", "service_type", "visit_fee", "visit_fee_paid", "installation_correct",
                "voltage_f1f2", "voltage_f1_terra", "voltage_f2_terra", "batch"}
 CONFIRM_TYPES = {"create_route", "update_route", "update_os", "create_os", "send_whatsapp", "delete_os", "sync_orders", "generate_laudo",
-                 "register_fee_payment", "browser_task"}
+                 "register_fee_payment", "browser_task", "whatsapp_web_task"}
 CREATE_OS = None  # injetado pelo server.py (cria OS reutilizando o endpoint)
 SYNC_ORDERS = None  # injetado pelo server.py (sync Hisense + HQ)
 BASE = (-19.8881334, -43.9420748)
@@ -162,6 +162,21 @@ def summarize(a: dict) -> str:
         return f"Enviar WhatsApp para {a.get('os_number') and 'OS ' + str(a['os_number']) or a.get('phone')}: \"{a.get('text')}\""
     if t == "create_os":
         return "Criar OS: " + "; ".join(f"{k}={v}" for k, v in (a.get("fields") or {}).items() if v)
+    if t == "whatsapp_web_task":
+        import mi_whatsapp
+        spec = a.get("whatsapp") or {}
+        action = spec.get("action") or "ler"
+        if action == "conectar":
+            return "Conectar o WhatsApp Web na janela da MI (PC local; escaneie o QR code se aparecer)"
+        if action == "enviar":
+            attach = (f" com o anexo {spec['attachment_name']}"
+                      if spec.get("attachment_name") else "")
+            return (f"Enviar pelo WhatsApp Web para "
+                    f"{mi_whatsapp.recipient_label(spec)}{attach}: "
+                    f"\"{spec.get('text') or ''}\" "
+                    "(o envio ainda pede aprovação com o texto exato)")
+        return ("WhatsApp Web (PC local): "
+                + mi_whatsapp.task_text(spec)[:300])
     if t == "browser_task":
         alvo = {"cloud": "navegador em nuvem", "local": "Chrome do computador pareado"}.get(
             str(a.get("target") or "auto"), "navegador (nuvem ou PC local)")
@@ -263,6 +278,21 @@ async def execute(db, a: dict, payload: dict = None):
     """Executa ação confirmada. Retorna texto de resultado."""
     from routes_module import create_route, update_route, RouteCreate, RouteUpdate
     t = a["type"]
+    if t == "whatsapp_web_task":
+        import mi_local_agent
+        import mi_whatsapp
+        from server import mongo_db
+        spec = mi_whatsapp.validate_spec(a.get("whatsapp") or {})
+        tid = await mi_local_agent.queue_whatsapp_task(
+            mongo_db, payload, spec,
+            conversation_id=a.get("conversation_id"))
+        if await mi_local_agent_device_online(mongo_db, payload):
+            text = (f"Tarefa {tid} do WhatsApp Web enviada para o "
+                    "agente local. Ela começará agora na janela da MI.")
+        else:
+            text = (f"Tarefa {tid} do WhatsApp Web na fila. "
+                    + mi_whatsapp.OFFLINE_MESSAGE)
+        return {"text": text, "task_id": tid, "executor": "local"}
     if t == "browser_task":
         import mi_cloud
         from server import mongo_db

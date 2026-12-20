@@ -203,3 +203,16 @@ Clique com o botão direito no ícone **Mastermaq MI** perto do relógio:
   **Continuar de onde parou** retoma sem repetir etapas concluídas.
 - Agentes anteriores à 2.3.0 fecham o navegador ao fim da tarefa; o
   painel avisa para atualizar.
+
+## WhatsApp Web (agente 2.4.0)
+
+- Menu da bandeja **Abrir WhatsApp Web** (ou botão na tela da MI): abre
+  `web.whatsapp.com` na janela persistente. Escaneie o QR code com o
+  celular uma vez (Aparelhos conectados > Conectar um aparelho); a
+  sessão fica salva no perfil e a janela não fecha sozinha.
+- Se a sessão expirar, a MI volta a mostrar o QR code na mesma janela e
+  retoma a tarefa após o escaneamento, sem perder o progresso.
+- Envio de mensagem/anexo só com aprovação no painel, mostrando
+  destinatário e texto exato. Sem envio em massa.
+- O celular precisa estar vinculado e com internet; o WhatsApp pode
+  desconectar a sessão periodicamente, exigindo novo QR code.

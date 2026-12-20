@@ -65,7 +65,8 @@ ROUTE = "subagent"
 # nunca são executados pelo filho (viram pedido de aprovação), mas o grupo
 # pode ser pedido para o filho formular a proposta com contexto.
 DELEGABLE_GROUPS = {"mastermaq", "web", "arquivos", "memoria",
-                    "agendamento", "navegador", "codigo", "subagentes"}
+                    "agendamento", "navegador", "whatsapp", "codigo",
+                    "subagentes"}
 DEFAULT_GROUPS = ["mastermaq", "web"]
 
 # Ferramentas de leitura que o subagente executa de verdade. Todo o resto
@@ -82,7 +83,8 @@ READ_ONLY_TOOLS = {
 SENSITIVE_TOOLS = {
     "propor_acao", "criar_arquivo", "editar_arquivo", "lembrar_fato",
     "esquecer_fato", "agendar_tarefa", "cancelar_agendamento",
-    "executar_no_navegador", "executar_python", "resumo_financeiro",
+    "executar_no_navegador", "whatsapp_web", "executar_python",
+    "resumo_financeiro",
     "buscar_manuais",
 }
 

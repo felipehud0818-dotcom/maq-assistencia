@@ -30,17 +30,23 @@ try:
 except ImportError:  # pacote .zip antigo sem o módulo: segue sem auto-update
     agent_update = None
 
-AGENT_VERSION = "2.3.0"
+AGENT_VERSION = "2.4.0"
 CAPABILITIES = {
     "hybrid": True, "structured_snapshot": True, "downloads": True,
     "uploads": True, "tabs": True, "screenshot": True,
     "auto_update": agent_update is not None, "tray_diagnostics": True,
     "login_wait": True, "login_session": True, "vault_fill": True,
     "persistent_browser": True, "task_checkpoint": True,
+    "whatsapp_web": True,
 }
 LOGIN_WAIT_MESSAGE = (
     "Faça login na janela aberta do navegador e clique em "
     "'Já entrei, continuar' (ou aguarde a retomada automática)")
+WHATSAPP_QR_MESSAGE = (
+    "Escaneie o QR code do WhatsApp Web com o celular "
+    "(Aparelhos conectados > Conectar um aparelho). A janela continua "
+    "aberta; a MI retoma sozinha quando conectar.")
+WHATSAPP_URL = "https://web.whatsapp.com/"
 if os.name == "nt":
     LOG_DIR = Path(os.path.expandvars(os.path.join("%LOCALAPPDATA%", "Mastermaq", "MI")))
 else:  # development/tests off Windows
@@ -328,6 +334,21 @@ def _tray_open_login(icon, _item):
                 "Mastermaq MI")
 
 
+
+def _tray_open_whatsapp(icon, _item):
+    # Abre o WhatsApp Web na janela persistente (QR uma vez).
+    if TASK_ACTIVE.is_set():
+        icon.notify("A MI está executando uma tarefa; aguarde ela "
+                    "terminar para abrir o WhatsApp Web.",
+                    "Mastermaq MI")
+        return
+    TRAY_LOGIN_URL["url"] = WHATSAPP_URL
+    TRAY_LOGIN_REQUEST.set()
+    icon.notify("Abrindo o WhatsApp Web; escaneie o QR code com o "
+                "celular se aparecer. A janela ficará aberta.",
+                "Mastermaq MI")
+
+
 def start_tray():
     global TRAY_ICON
     menu = pystray.Menu(
@@ -335,6 +356,7 @@ def start_tray():
                          _tray_status, enabled=False),
         pystray.MenuItem("Sobre consumo de IA", _tray_status),
         pystray.MenuItem("Abrir navegador para login", _tray_open_login),
+        pystray.MenuItem("Abrir WhatsApp Web", _tray_open_whatsapp),
         pystray.MenuItem("Fechar navegador da MI", _tray_close_browser),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("Abrir pasta de logs", _tray_open_logs),
@@ -621,7 +643,8 @@ class BrowserDriver:
         (el) => el.removeAttribute('data-mi-ref'));
       const selector = 'a[href], button, input, select, textarea, '
         + '[role="button"], [role="link"], [role="tab"], [role="menuitem"], '
-        + '[role="checkbox"], [role="radio"], [contenteditable="true"]';
+        + '[role="checkbox"], [role="radio"], [role="listitem"], '
+        + '[role="option"], [contenteditable="true"]';
       const elements = [];
       let seq = 0;
       for (const el of document.querySelectorAll(selector)) {
@@ -632,7 +655,7 @@ class BrowserDriver:
         const item = {
           ref, role: roleOf(el), name: nameOf(el),
           type: (el.getAttribute('type') || el.tagName).toLowerCase(),
-          value: el.type === 'password' ? '' : String(el.value ?? '').slice(0, 200),
+          value: el.type === 'password' ? '' : String(el.value ?? (el.isContentEditable ? el.innerText : '') ?? '').slice(0, 200),
           enabled: !el.disabled && el.getAttribute('aria-disabled') !== 'true',
           checked: (el.type === 'checkbox' || el.type === 'radio')
             ? !!el.checked : null,
@@ -888,6 +911,38 @@ class BrowserDriver:
         return {"url": url, "has_password": has_password,
                 "closed": self.is_closed()}
 
+
+    def whatsapp_state(self) -> str:
+        # Estado local da sessão do WhatsApp (nunca vai ao modelo):
+        # connected | awaiting_qr | expired | unknown, só pelos
+        # marcadores de sessão da tela.
+        if host_of(self.current_url) != "web.whatsapp.com":
+            return "unknown"
+        try:
+            text = str(self.page.evaluate(
+                "() => (document.body ? document.body.innerText : '')"
+                ".slice(0, 4000)") or "")
+        except Exception:
+            text = ""
+        import unicodedata as _ud
+        folded = "".join(
+            c for c in _ud.normalize("NFKD", text.lower())
+            if not _ud.combining(c))
+        if _re.search(r"(sessao expirada|session expired|"
+                      r"voce foi desconectado|telefone desconectado|"
+                      r"clique para recarregar|usar aqui|use here)",
+                      folded):
+            return "expired"
+        if _re.search(r"(escaneie|scan|qr code|codigo qr|"
+                      r"aparelhos conectados|conectar um aparelho|"
+                      r"entrar com (o )?numero de telefone)", folded):
+            return "awaiting_qr"
+        if _re.search(r"(digite uma mensagem|type a message|"
+                      r"pesquisar ou comecar uma nova conversa|"
+                      r"search or start new chat)", folded):
+            return "connected"
+        return "unknown"
+
     def fill_credential(self, username, password, username_ref=None,
                         password_ref=None, expected_domain=None,
                         submit_ref=None) -> dict:
@@ -1026,6 +1081,12 @@ class PersistentBrowserSession:
             "last_close_reason": self.last_close_reason,
             "persistent": True,
         }
+        if alive and host_of(driver.current_url) == "web.whatsapp.com":
+            try:
+                self._cached["whatsapp"] = {
+                    "state": driver.whatsapp_state()}
+            except Exception:
+                pass
 
     def ensure(self, domains=None, task_id=None):
         with self._lock:
@@ -1126,8 +1187,9 @@ def wait_for_user(client, driver, task_id, *, wait_seconds=600,
     hard_deadline = started + wait_seconds * 4
     driver.bring_to_front()
     set_tray_title("Aguardando login/aprovação — janela aberta")
-    _notify(LOGIN_WAIT_MESSAGE if reason in ("login", "mfa_captcha",
-                                             "login_session")
+    _notify(WHATSAPP_QR_MESSAGE if reason == "whatsapp_qr"
+            else LOGIN_WAIT_MESSAGE if reason in (
+                "login", "mfa_captcha", "login_session")
             else "A MI precisa de uma aprovação no painel do Mastermaq; "
                  "a janela do navegador continua aberta.")
     log.info("Aguardando %s com a janela aberta por até %ss (tarefa %s).",
@@ -1158,8 +1220,25 @@ def wait_for_user(client, driver, task_id, *, wait_seconds=600,
             log.info("Atividade na janela (URL mudou); espera renovada.")
             clear_polls = 0
         last_url = url or last_url
+        wa_state = ""
+        if reason == "whatsapp_qr":
+            try:
+                wa_state = driver.whatsapp_state()
+            except Exception:
+                wa_state = ""
         control = _control(client, task_id, "waiting", url=url,
-                           reason=reason) if task_id else {}
+                           reason=reason,
+                           whatsapp_state=wa_state) if task_id else {}
+        if reason == "whatsapp_qr" and wa_state == "connected":
+            clear_polls += 1
+            if clear_polls >= 2:
+                log.info("WhatsApp Web conectado; retomando a tarefa.")
+                if task_id:
+                    _control(client, task_id, "login_done", url=url,
+                             whatsapp_state="connected")
+                return {"outcome": "resumed_auto", "control": control}
+        elif reason == "whatsapp_qr":
+            clear_polls = 0
         action = control.get("action")
         if control.get("cancelled") or action == "cancel":
             _notify("Tarefa cancelada; a janela continua aberta da MI.")
@@ -1304,6 +1383,42 @@ def do_vault_fill(client, driver, task_id, vault_info):
         secret = None
 
 
+
+def fetch_task_attachment(client, task_id, action):
+    """Baixa o artefato aprovado do backend p/ a pasta de uploads.
+
+    Só quando a ação de upload traz artifact_id (ex.: anexo do envio
+    no WhatsApp, já aprovado no cartão). Retorna ação pronta ou erro.
+    """
+    artifact_id = str(action.get("artifact_id") or "")
+    if not artifact_id:
+        return action, None
+    try:
+        response = client.get(
+            f"/api/mi-local-agent/tasks/{task_id}/attachment",
+            timeout=60)
+        response.raise_for_status()
+        name = Path(response.headers.get("x-mi-file-name")
+                    or action.get("file_name") or "anexo").name
+        upload_dir = LOG_DIR / "uploads"
+        upload_dir.mkdir(parents=True, exist_ok=True)
+        target = upload_dir / name
+        target.write_bytes(response.content)
+        if target.stat().st_size > 10 * 1024 * 1024:
+            target.unlink(missing_ok=True)
+            return action, _hybrid_error(
+                "upload_too_large", "Arquivo excede 10 MiB.")
+        log.info("Anexo aprovado baixado para upload: %s.", name)
+        return {**action, "file_name": name}, None
+    except Exception as exc:
+        log.warning("Falha ao baixar anexo aprovado (%s).",
+                    type(exc).__name__)
+        return action, _hybrid_error(
+            "attachment_unavailable",
+            "Não foi possível baixar o anexo aprovado do servidor.",
+            retryable=True)
+
+
 def run_hybrid_task(client, driver: BrowserDriver, task: dict, call_id):
     """Structured loop: snapshot -> backend/model -> action -> snapshot.
 
@@ -1322,7 +1437,13 @@ def run_hybrid_task(client, driver: BrowserDriver, task: dict, call_id):
     elif task.get("resume_approved") and task.get("pending_hybrid_action"):
         # The administrator approved this exact action; execute it once,
         # then report through the normal observation channel.
-        action_result = driver.execute_hybrid(task["pending_hybrid_action"])
+        pending = task["pending_hybrid_action"]
+        if pending.get("action") == "upload":
+            pending, fetch_error = fetch_task_attachment(client, tid,
+                                                         pending)
+            action_result = fetch_error or driver.execute_hybrid(pending)
+        else:
+            action_result = driver.execute_hybrid(pending)
         screenshot_b64 = action_result.pop("screenshot_b64", None)
     while not STOP_EVENT.is_set():
         try:
@@ -1382,7 +1503,15 @@ def run_hybrid_task(client, driver: BrowserDriver, task: dict, call_id):
                 call_id = control.get("call_id") or step.get("call_id") \
                     or call_id
                 if hybrid_action:
-                    action_result = driver.execute_hybrid(hybrid_action)
+                    if hybrid_action.get("action") == "upload":
+                        hybrid_action, fetch_error = \
+                            fetch_task_attachment(client, tid,
+                                                  hybrid_action)
+                        action_result = fetch_error or \
+                            driver.execute_hybrid(hybrid_action)
+                    else:
+                        action_result = driver.execute_hybrid(
+                            hybrid_action)
                     screenshot_b64 = action_result.pop("screenshot_b64", None)
                 continue
             if outcome in ("continue", "resumed_auto"):
@@ -1439,7 +1568,12 @@ def run_hybrid_task(client, driver: BrowserDriver, task: dict, call_id):
             log.warning("Backend não retornou ação híbrida; encerrando tarefa.")
             return "error"
         call_id = step.get("call_id") or action.get("call_id")
-        action_result = driver.execute_hybrid(action)
+        if action.get("action") == "upload":
+            action, fetch_error = fetch_task_attachment(client, tid,
+                                                        action)
+            action_result = fetch_error or driver.execute_hybrid(action)
+        else:
+            action_result = driver.execute_hybrid(action)
         screenshot_b64 = action_result.pop("screenshot_b64", None)
     return "agent_stopped"
 

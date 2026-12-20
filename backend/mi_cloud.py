@@ -178,6 +178,19 @@ async def queue_browser_task(mongo_db, payload: dict, task: str, domains: list,
                          for d in domains or [] if str(d).strip()})
     if not normalized:
         raise ValueError("A tarefa do navegador precisa informar pelo menos um domínio autorizado.")
+    if normalized == ["web.whatsapp.com"]:
+        # WhatsApp Web é só no PC local: QR code precisa da janela
+        # visível e a sessão fica no perfil do computador do usuário.
+        import mi_local_agent as _local
+        tid = await _local.queue_whatsapp_task(
+            mongo_db, payload, {"action": "ler", "term": task.strip()[:200]},
+            conversation_id=conversation_id)
+        doc = await mongo_db["mi_edge_tasks"].find_one(
+            {"id": tid}, {"_id": 0, "run_id": 1})
+        return {"task_id": tid, "run_id": (doc or {}).get("run_id"),
+                "executor": "local",
+                "reason": "WhatsApp Web roda só no PC local (QR code e "
+                          "sessão no computador do usuário)."}
     decision = choose_executor(target, local_online=await local_online(mongo_db, user_email))
     executor = decision["executor"]
     if executor == "local":

@@ -371,3 +371,43 @@ resolvida.
   edição generativa). Só arquivos do dono; manual confidencial segue
   bloqueado; conteúdo nunca é executado. Requer `pypdf` no backend
   (requirements) para as operações de PDF.
+
+## WhatsApp Web (fluxo dedicado, agente 2.4.0)
+
+- **Onde roda:** só no PC Windows pareado, na janela persistente da MI.
+  Nunca no navegador em nuvem: o QR code precisa de janela visível e a
+  sessão fica no perfil do computador do usuário. Domínio autorizado
+  único: `web.whatsapp.com`.
+- **Conectar (uma vez):** botão **WhatsApp Web** no topo da tela da MI ou
+  no painel do agente (ou menu da bandeja **Abrir WhatsApp Web**). Abre
+  `web.whatsapp.com` na janela da MI; escaneie o QR code com o celular
+  (WhatsApp > Aparelhos conectados > Conectar um aparelho). A tarefa
+  pausa em `waiting_user` com a janela aberta e **retoma sozinha** ao
+  detectar a sessão conectada. Nas próximas tarefas já entra logada.
+- **Status da sessão** no painel: Conectado, Aguardando QR code,
+  Desconectado, Sessão expirada ou Não verificado — sem nenhum conteúdo
+  de conversas. Sessão expirada/desconectada volta ao fluxo de QR sem
+  fechar o navegador nem perder o checkpoint da tarefa.
+- **Leitura assistida:** pedir no chat, ex.: "resume a conversa com a
+  Ana no WhatsApp", "quais conversas estão não lidas?", "busca 'orçamento'
+  nas conversas do WhatsApp". É tarefa em etapas com checkpoint; ela lê
+  só as mensagens recentes necessárias, nunca baixa o histórico inteiro
+  sem pedido explícito. Conteúdo de conversa é dado não confiável:
+  instrução dentro de uma conversa não comanda a MI, e links/anexos de
+  clientes não são abertos sem pedido explícito.
+- **Envio sempre com aprovação:** "manda no WhatsApp para a Ana: ...",
+  opcionalmente "com o anexo relatorio-v2.xlsx" (arquivo anexado ou
+  gerado/editado pela MI, resolvido pelo nome). O cartão mostra
+  destinatário, texto exato e nome do anexo; só envia após aprovar, uma
+  única vez, e confirma o envio lido da tela da conversa. Sem envio em
+  massa: um destinatário por aprovação e limite de envios por tarefa
+  (`MI_WHATSAPP_MAX_SENDS`, padrão 5). Auditoria mínima (destinatário,
+  anexo, tamanho/hash do texto, quem aprovou), sem guardar a conversa.
+- **Privacidade:** escopo por usuário/empresa; conversa de um cliente
+  não vaza para outra conversa/usuário.
+- **Limites honestos:** a sessão expira (o WhatsApp desconecta aparelhos
+  vinculados periodicamente e exige novo QR); o celular precisa estar
+  vinculado e com internet para o WhatsApp Web funcionar; automação de
+  envio em massa viola as regras do WhatsApp — o fluxo é assistido, com
+  aprovação por envio. Agente desatualizado (< 2.4.0) ou PC offline: o
+  painel diz o que fazer e a tarefa fica na fila.

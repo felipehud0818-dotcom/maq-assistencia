@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
 import axios from 'axios';
 import { toast } from 'sonner';
-import { Plus, Send, Trash2, MessageSquare, Loader2, Sparkles, Paperclip, X, FileText, Check, Brain, Camera, Download, AlertCircle, Mic, Volume2, KeyRound, Eye, EyeOff, Pencil, LogIn } from 'lucide-react';
+import { Plus, Send, Trash2, MessageSquare, Loader2, Sparkles, Paperclip, X, FileText, Check, Brain, Camera, Download, AlertCircle, Mic, Volume2, KeyRound, Eye, EyeOff, Pencil, LogIn, MessageCircle } from 'lucide-react';
 import DashboardLayout from '../components/DashboardLayout';
 import { useAuth } from '../context/AuthContext';
 import {
@@ -637,7 +637,23 @@ const VaultPanel = ({ auth, onClose, onContinueTask, onRefreshAgent }) => {
   );
 };
 
-const ConversationList = ({ convs, activeId, onSelect, onNew, onDelete, mobileOpen, agentStatus, pairCode, onPair, onDownloadAgent, onRefreshAgent, onSafetyDecision, onRevokeDevice, onOpenVault, onContinueTask, onFinishTask }) => (
+const isWhatsAppSendApproval = (task) =>
+  (task?.pending_safety_checks || []).some(check => check?.code === 'whatsapp_send');
+
+const WhatsAppApprovalDetail = ({ task }) => {
+  const check = (task?.pending_safety_checks || []).find(c => c?.code === 'whatsapp_send');
+  const wa = check?.whatsapp || {};
+  if (!check) return null;
+  return (
+    <div className="rounded-md border border-green-200 bg-green-50 px-2 py-1.5 space-y-0.5" data-testid="mi-whatsapp-approval-detail">
+      <p className="text-[10px] text-green-900">Para: <strong>{wa.recipient || 'contato'}</strong></p>
+      {wa.text ? <p className="text-[10px] text-green-900 whitespace-pre-wrap">Mensagem exata: “{wa.text}”</p> : null}
+      {wa.attachment_name ? <p className="text-[10px] text-green-900">Anexo: {wa.attachment_name}</p> : null}
+    </div>
+  );
+};
+
+const ConversationList = ({ convs, activeId, onSelect, onNew, onDelete, mobileOpen, agentStatus, pairCode, onPair, onDownloadAgent, onRefreshAgent, onSafetyDecision, onRevokeDevice, onOpenVault, onContinueTask, onFinishTask, onConnectWhatsApp }) => (
   <aside className={`${mobileOpen ? 'flex absolute inset-y-0 left-0 z-30 shadow-xl' : 'hidden'} md:static md:shadow-none md:flex w-64 shrink-0 flex-col border-r border-gray-200 bg-white`} data-testid="mi-conversation-list">
     <div className="p-3">
       <button onClick={onNew} className="w-full flex items-center gap-2 px-3 py-2.5 rounded-lg text-white text-sm font-medium transition-opacity hover:opacity-90" style={{ background: NAVY }} data-testid="mi-new-conversation-btn">
@@ -676,6 +692,30 @@ const ConversationList = ({ convs, activeId, onSelect, onNew, onDelete, mobileOp
         <Download size={13} /> Baixar agente Windows
       </button>
       <button onClick={onRefreshAgent} className="w-full text-[10px] text-gray-500 hover:text-gray-800">Atualizar conexão</button>
+      <div className="border-t border-gray-100 pt-2 space-y-1" data-testid="mi-whatsapp-panel">
+        <div className="flex items-center justify-between gap-2">
+          <p className="text-[11px] font-semibold text-gray-800 flex items-center gap-1">
+            <MessageCircle size={13} className="text-green-700" /> WhatsApp Web
+          </p>
+          <span className={agentStatus?.whatsapp?.state === 'connected'
+            ? "text-[10px] font-medium text-green-700"
+            : agentStatus?.whatsapp?.state === 'awaiting_qr'
+              ? "text-[10px] font-medium text-amber-700"
+              : "text-[10px] font-medium text-gray-500"}
+            data-testid="mi-whatsapp-status">
+            {agentStatus?.whatsapp?.label || 'Não verificado'}
+          </span>
+        </div>
+        <p className="text-[10px] text-gray-500" data-testid="mi-whatsapp-status-message">
+          {agentStatus?.whatsapp?.message
+            || 'Abre na janela da MI no PC; escaneie o QR code uma única vez.'}
+        </p>
+        <button onClick={onConnectWhatsApp}
+          className="w-full flex items-center justify-center gap-1 rounded-md px-2 py-2 text-xs font-medium text-white bg-green-700 hover:bg-green-800"
+          data-testid="mi-whatsapp-connect-btn">
+          <MessageCircle size={13} /> WhatsApp Web
+        </button>
+      </div>
       {(agentStatus?.devices || []).map(device => (
         <div key={device.id} className="border-t border-gray-100 pt-2 text-[10px] text-gray-500" data-testid={`mi-agent-device-${device.id}`}>
           {device.name} · {device.active ? "Ativo" : "Revogado"}
@@ -726,11 +766,13 @@ const ConversationList = ({ convs, activeId, onSelect, onNew, onDelete, mobileOp
       {(agentStatus?.pending_approvals || []).map(task => (
         <div key={task.id} className="border-t border-amber-200 pt-2 space-y-1" data-testid={`mi-agent-safety-${task.id}`}>
           <p className="text-[10px] font-semibold text-amber-800">
-            {isVaultFillApproval(task)
-              ? 'A MI quer usar uma credencial do cofre'
-              : isLoginWait(task)
-                ? 'Aguardando você entrar no navegador'
-                : 'Aprovação de segurança necessária'}
+            {isWhatsAppSendApproval(task)
+              ? 'A MI quer enviar uma mensagem no WhatsApp'
+              : isVaultFillApproval(task)
+                ? 'A MI quer usar uma credencial do cofre'
+                : isLoginWait(task)
+                  ? 'Aguardando você entrar no navegador'
+                  : 'Aprovação de segurança necessária'}
           </p>
           <p className="text-[10px] text-gray-600 line-clamp-3">
             {(task.pending_safety_checks || []).find(check => check?.message)?.message
@@ -746,6 +788,7 @@ const ConversationList = ({ convs, activeId, onSelect, onNew, onDelete, mobileOp
             </p>
           )}
           {isVaultFillApproval(task) && <VaultApprovalCredential task={task} />}
+          {isWhatsAppSendApproval(task) && <WhatsAppApprovalDetail task={task} />}
           {isLoginWait(task) ? (
             <div className="flex gap-1">
               <button onClick={() => onContinueTask(task.id)} className="flex-1 rounded px-2 py-1 text-[10px] text-white" style={{ background: NAVY }} data-testid={`mi-agent-continue-${task.id}`}>Já entrei, continuar</button>
@@ -753,7 +796,7 @@ const ConversationList = ({ convs, activeId, onSelect, onNew, onDelete, mobileOp
             </div>
           ) : (
             <div className="flex gap-1">
-              <button onClick={() => onSafetyDecision(task.id, "approve")} className="flex-1 rounded px-2 py-1 text-[10px] text-white" style={{ background: NAVY }} data-testid={`mi-agent-approve-${task.id}`}>{isVaultFillApproval(task) ? 'Autorizar uso do cofre' : 'Aprovar etapa'}</button>
+              <button onClick={() => onSafetyDecision(task.id, "approve")} className="flex-1 rounded px-2 py-1 text-[10px] text-white" style={{ background: NAVY }} data-testid={`mi-agent-approve-${task.id}`}>{isWhatsAppSendApproval(task) ? 'Enviar mensagem' : isVaultFillApproval(task) ? 'Autorizar uso do cofre' : 'Aprovar etapa'}</button>
               <button onClick={() => onSafetyDecision(task.id, "deny")} className="flex-1 rounded border border-gray-200 px-2 py-1 text-[10px] text-gray-600" data-testid={`mi-agent-deny-${task.id}`}>Negar</button>
               <button onClick={() => onFinishTask(task.id)} className="flex-1 rounded border border-gray-300 px-2 py-1 text-[10px] text-gray-700" data-testid={`mi-agent-finish-${task.id}`}>Finalizar tarefa</button>
             </div>
@@ -765,9 +808,11 @@ const ConversationList = ({ convs, activeId, onSelect, onNew, onDelete, mobileOp
         .map(task => (
           <div key={task.id} className="border-t border-amber-200 pt-2 space-y-1" data-testid={`mi-agent-waiting-${task.id}`}>
             <p className="text-[10px] font-semibold text-amber-800">
-              {task.pause_reason === 'login' || task.kind === 'login_session'
-                ? 'Aguardando você entrar no navegador'
-                : 'Tarefa pausada — navegador continua aberto'}
+              {task.pause_reason === 'whatsapp_qr'
+                ? 'WhatsApp Web aguardando QR code'
+                : task.pause_reason === 'login' || task.kind === 'login_session'
+                  ? 'Aguardando você entrar no navegador'
+                  : 'Tarefa pausada — navegador continua aberto'}
             </p>
             <p className="text-[10px] text-gray-600 line-clamp-2">
               {task.summary || task.task || 'Faça o login (e MFA/CAPTCHA, se pedir) na janela do agente local e confirme para a MI continuar.'}
@@ -781,7 +826,7 @@ const ConversationList = ({ convs, activeId, onSelect, onNew, onDelete, mobileOp
                 className="flex-1 rounded px-2 py-1 text-[10px] text-white disabled:opacity-50" style={{ background: NAVY }}
                 data-testid={`mi-agent-continue-${task.id}`}>
                 {task.resume_requested ? 'Continuando…'
-                  : (task.pause_reason === 'login' || task.kind === 'login_session')
+                  : (task.pause_reason === 'login' || task.kind === 'login_session' || task.pause_reason === 'whatsapp_qr')
                     ? 'Já entrei, continuar' : 'Continuar de onde parou'}
               </button>
               <button onClick={() => onFinishTask(task.id)}
@@ -1131,6 +1176,18 @@ export default function MiPage() {
     }
   };
 
+  // Atalho WhatsApp Web: abre na janela persistente do PC local.
+  const connectWhatsApp = async () => {
+    try {
+      const res = await axios.post(`${API}/mi-local-agent/whatsapp/connect`, {}, auth());
+      toast.success(res.data?.message || 'Abrindo o WhatsApp Web na janela da MI.');
+      refreshAgent();
+    } catch (e) {
+      toast.error(e?.response?.data?.detail || 'Não foi possível abrir o WhatsApp Web.');
+      refreshAgent();
+    }
+  };
+
   const downloadLocalAgent = async () => {
     try {
       const res = await axios.get(`${API}/mi-local-agent/package.zip`, { ...auth(), responseType: "blob" });
@@ -1318,12 +1375,14 @@ export default function MiPage() {
         {histOpen && <div className="md:hidden absolute inset-0 z-20 bg-black/30" onClick={() => setHistOpen(false)} data-testid="mi-history-backdrop" />}
         <ConversationList convs={convs} activeId={activeId} mobileOpen={histOpen} agentStatus={agentStatus} pairCode={pairCode} onPair={createPairingCode} onDownloadAgent={downloadLocalAgent} onRefreshAgent={refreshAgent} onSafetyDecision={decideAgentSafety} onRevokeDevice={revokeAgentDevice}
           onOpenVault={() => { setHistOpen(false); setVaultOpen(true); }} onContinueTask={continueAgentTask} onFinishTask={finishAgentTask}
+          onConnectWhatsApp={() => { setHistOpen(false); connectWhatsApp(); }}
           onSelect={(id) => { setHistOpen(false); selectConv(id); }} onNew={() => { setHistOpen(false); newConv(); }} onDelete={deleteConv} />
         <section className="flex-1 flex flex-col min-w-0">
           <div className="p-2 border-b border-gray-200 bg-white flex items-center justify-between gap-2">
             <button onClick={() => setHistOpen(o => !o)} className="md:hidden flex items-center gap-1.5 text-xs font-medium px-2 py-1.5 rounded-md border border-gray-200" style={{ color: NAVY }} data-testid="mi-history-toggle-btn"><MessageSquare size={14} /> Histórico ({convs.length})</button>
             <span className="hidden md:block text-xs text-gray-500">Credenciais de login ficam no cofre, com aprovação a cada uso.</span>
             <div className="flex items-center gap-3">
+              <button onClick={connectWhatsApp} className="flex items-center gap-1.5 text-xs font-medium px-2 py-1.5 rounded-md border border-green-200 text-green-800 hover:border-green-500" data-testid="mi-whatsapp-open-top-btn"><MessageCircle size={14} /> WhatsApp Web{agentStatus?.whatsapp?.state === 'connected' ? ' · conectado' : agentStatus?.whatsapp?.state === 'awaiting_qr' ? ' · aguardando QR' : ''}</button>
               <button onClick={() => setVaultOpen(true)} className="flex items-center gap-1.5 text-xs font-medium px-2 py-1.5 rounded-md border border-gray-200 hover:border-gray-400" style={{ color: NAVY }} data-testid="mi-vault-open-top-btn"><KeyRound size={14} /> Cofre de credenciais</button>
               <button onClick={newConv} className="md:hidden flex items-center gap-1 text-xs font-medium" style={{ color: NAVY }} data-testid="mi-new-conversation-mobile-btn"><Plus size={14} /> Nova conversa</button>
             </div>
