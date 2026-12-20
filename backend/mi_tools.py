@@ -35,6 +35,8 @@ class ToolContext:
     finance_unlocked: bool = False
     proposed: list = field(default_factory=list)
     artifacts: list = field(default_factory=list)
+    # Anexos da conversa (nome/artifact_id) p/ editar pelo nome.
+    attachments: list = field(default_factory=list)
     # Subagentes (mi_subagents): profundidade atual (0 = MI principal),
     # run sob a qual delegar (run pai das filhas) e grupos permitidos
     # (None = sem restrição, comportamento atual da MI principal).

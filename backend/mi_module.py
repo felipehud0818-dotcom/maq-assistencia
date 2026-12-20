@@ -325,6 +325,7 @@ class AttachmentIn(BaseModel):
     size: int = 0
     text: Optional[str] = None
     file_id: Optional[str] = None
+    artifact_id: Optional[str] = None
     photo_id: Optional[str] = None
     error: Optional[str] = None
 
@@ -337,6 +338,7 @@ class ChatBody(BaseModel):
     attachment_name: Optional[str] = None
     attachment_text: Optional[str] = None
     attachment_file_id: Optional[str] = None
+    attachment_artifact_id: Optional[str] = None
     photo_ids: List[str] = []
     request_id: Optional[str] = None
 
@@ -559,11 +561,14 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
         }
 
     @api_router.post("/mi/upload")
-    async def mi_upload(file: UploadFile = File(...), _: dict = Depends(require_admin)):
+    async def mi_upload(file: UploadFile = File(...),
+                        payload: dict = Depends(require_admin)):
         """Lê UM arquivo (a tela envia até 10, um a um).
 
         Erro de leitura/formato/tamanho volta no próprio arquivo
-        (``error``), sem derrubar os demais anexos da mensagem.
+        (``error``), sem derrubar os demais anexos da mensagem. Todo
+        anexo válido vira artefato do dono (``artifact_id``), para a MI
+        editar pelo nome gerando nova versão sem perder o original.
         """
         data = await file.read()
         name = file.filename or "arquivo"
@@ -573,6 +578,21 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
             name, len(data), file.content_type or "")["error"]
         if problem:
             return {**base, "error": problem}
+
+        async def _store_artifact(blob: bytes, file_name: str):
+            try:
+                service = mi_artifacts.ArtifactService(
+                    mi_artifacts.MongoArtifactStore(mongo_db))
+                meta = await service.create(
+                    user_email=payload["email"], file_name=file_name,
+                    data=blob, source="attachment",
+                    original_name=file_name)
+                return meta["id"]
+            except Exception:
+                logger.warning("[MI] anexo sem artefato editável: %s",
+                               file_name)
+                return None
+
         if base["kind"] == "image":
             try:
                 from laudo_generator import _to_jpeg_bytes
@@ -584,7 +604,8 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
                     "image/jpeg")
             except Exception:
                 return {**base, "error": f"Não consegui ler a imagem {name}."}
-            return {**base, "photo_id": pid}
+            artifact_id = await _store_artifact(data, name)
+            return {**base, "photo_id": pid, "artifact_id": artifact_id}
         try:
             text = await asyncio.to_thread(
                 mi_attachments.extract_text, data, name)
@@ -593,10 +614,13 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
         except Exception:
             return {**base, "error": f"Não consegui ler {name} "
                     "(arquivo corrompido ou protegido)."}
-        # DOCX: guarda o original para a Mi editar sem perder layout.
+        # Original guardado como artefato do dono p/ edição pelo nome;
+        # DOCX mantém também o caminho legado de edição de laudo.
         fid = await mi_agent.store_upload(data) if name.lower().endswith(".docx") else None
+        artifact_id = await _store_artifact(data, name)
         return {**base, "text": text[:mi_attachments.MAX_TEXT_PER_FILE],
-                "chars": len(text), "file_id": fid}
+                "chars": len(text), "file_id": fid,
+                "artifact_id": artifact_id}
 
     @api_router.get("/mi/files/{name}")
     async def mi_file(name: str):
@@ -1020,7 +1044,7 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
                 {"conversation_id": cid, "attachments": {"$exists": True, "$ne": []}},
                 {"_id": 0}, sort=[("created_at", -1)])
             if prev and re.search(
-                    r"anex|arquivo|documento|planilha|foto|imagem|pdf|docx|xlsx|csv|nele|nela|deles|delas|compare|compar",
+                    r"anex|arquivo|documento|planilha|foto|imagem|pdf|docx|xlsx|csv|nele|nela|deles|delas|compare|compar|edit|alter|mud|corrig|acrescent|adicion|remov|apag|preench|assin|carimb|recort|redimension|gir|convert|junt|extrai|formula|coluna|linha",
                     text, re.I):
                 attachments = prev.get("attachments") or []
                 photo_ids = [a["photo_id"] for a in attachments
@@ -1103,6 +1127,16 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
         use_tools = cfg.tools_enabled and cfg.execution_mode == "tools"
         ctx = mi_tools.ToolContext(db=db, mongo_db=mongo_db, payload=payload, conversation_id=cid,
                                    finance_unlocked=await _finance_unlocked(request, email, payload))
+        ctx.attachments = list(attachments)
+        _artifact_service = mi_artifacts.ArtifactService(
+            mi_artifacts.MongoArtifactStore(mongo_db))
+        for _att in attachments:
+            if _att.get("artifact_id"):
+                try:
+                    await _artifact_service.link_conversation(
+                        _att["artifact_id"], email, cid)
+                except Exception:
+                    pass
         groups = mi_capabilities.select_groups(text)
         instructions = SYSTEM_FULL + ((TOOLS_PROMPT + mi_capabilities.prompt_for_groups(groups)) if use_tools else "")
         # Só os grupos necessários são oferecidos; manuais técnicos nunca

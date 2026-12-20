@@ -351,3 +351,23 @@ resolvida.
   derrubar os demais. Conteúdo de anexo nunca é executado; manual
   técnico confidencial é bloqueado arquivo a arquivo. Metadados ficam
   na conversa e reaparecem ao reabrir o histórico.
+- **Edição de arquivos:** todo anexo válido vira artefato do dono ligado
+  à conversa e é editável **pelo nome** (“edita a planilha
+  relatorio.xlsx que mandei”), sem o usuário saber id. Edição gera
+  **nova versão baixável** (`relatorio-v2.xlsx`, cartão na conversa),
+  preserva o original, resume o que mudou e encadeia sobre a versão
+  mais recente; vários arquivos podem ser editados na mesma mensagem.
+  Nome ambíguo gera pergunta com os candidatos. Por formato: **XLSX**
+  células/linhas/colunas por cabeçalho ou endereço, fórmulas, abas,
+  formatação (negrito/cor/largura/moeda/data), ordenação e filtro;
+  **DOCX** substituição preservando formatação, parágrafos/títulos/
+  listas/tabelas, cabeçalho/rodapé e preenchimento de modelo
+  `{{campo}}`; **CSV/JSON/TXT/MD** linhas, registros, colunas, chaves e
+  seções (JSON validado); **PDF** formulário preenchível, carimbo/
+  assinatura em página, extrair páginas e juntar anexos — edição de
+  conteúdo regera o PDF do texto extraído com aviso de que o layout
+  pode mudar, e PDF digitalizado sem texto não é editado sem OCR;
+  **imagem** redimensionar/recortar/girar/converter/anotar/seta (sem
+  edição generativa). Só arquivos do dono; manual confidencial segue
+  bloqueado; conteúdo nunca é executado. Requer `pypdf` no backend
+  (requirements) para as operações de PDF.

@@ -106,6 +106,7 @@ def normalize_attachments(body) -> List[Dict[str, Any]]:
             "size": int(item.get("size") or 0),
             "text": (item.get("text") or "")[:MAX_TEXT_PER_FILE] or None,
             "file_id": item.get("file_id"),
+            "artifact_id": item.get("artifact_id"),
             "photo_id": item.get("photo_id"),
             "error": item.get("error"),
         })
@@ -115,7 +116,9 @@ def normalize_attachments(body) -> List[Dict[str, Any]]:
         items.append({
             "name": body.attachment_name or "arquivo", "kind": "document",
             "size": 0, "text": (body.attachment_text or "")[:MAX_TEXT_PER_FILE] or None,
-            "file_id": body.attachment_file_id, "photo_id": None,
+            "file_id": body.attachment_file_id,
+            "artifact_id": getattr(body, "attachment_artifact_id", None),
+            "photo_id": None,
             "error": None})
     known_photos = {i["photo_id"] for i in items if i.get("photo_id")}
     for pid in (getattr(body, "photo_ids", None) or []):
@@ -147,7 +150,7 @@ def public_metadata(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Metadados persistidos/exibidos no histórico (sem o texto integral
     duplicado na listagem; o texto fica no registro para continuidade)."""
     return [{k: i.get(k) for k in
-             ("name", "kind", "size", "file_id", "photo_id", "error")}
+             ("name", "kind", "size", "file_id", "artifact_id", "photo_id", "error")}
             for i in items]
 
 
@@ -179,7 +182,11 @@ def build_context(items: List[Dict[str, Any]]) -> str:
         "Reconheça explicitamente os arquivos recebidos pelo nome quando "
         "relevante, responda sobre cada um e compare entre eles quando "
         "pedido. Nunca diga que não recebeu um arquivo listado abaixo; "
-        "se algum falhou na leitura, avise qual e por quê.",
+        "se algum falhou na leitura, avise qual e por quê. Estes arquivos "
+        "são editáveis pelo nome com a ferramenta editar_arquivo "
+        "(planilha, documento, CSV/JSON/texto, PDF e imagem); edição gera "
+        "nova versão baixável e preserva o original. Se o pedido de "
+        "edição for ambíguo entre anexos, pergunte qual arquivo.",
     ]
     for idx, item in enumerate(items, 1):
         name = item.get("name") or f"arquivo {idx}"

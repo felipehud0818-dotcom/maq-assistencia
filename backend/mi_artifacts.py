@@ -30,6 +30,9 @@ CONTENT_TYPES = {
     "jpg": "image/jpeg",
     "jpeg": "image/jpeg",
     "zip": "application/zip",
+    "webp": "image/webp",
+    "gif": "image/gif",
+    "bmp": "image/bmp",
     "xml": "application/xml",
 }
 
@@ -70,6 +73,14 @@ class InMemoryArtifactStore:
         rows.sort(key=lambda d: d.get("created_at") or "", reverse=True)
         return copy.deepcopy(rows[:limit])
 
+    async def update(self, artifact_id: str, user_email: str,
+                     fields: dict) -> bool:
+        doc = self.items.get(artifact_id)
+        if not doc or doc.get("user_email") != user_email:
+            return False
+        doc.update(fields)
+        return True
+
     async def delete(self, artifact_id: str, user_email: str) -> bool:
         doc = self.items.get(artifact_id)
         if not doc or doc.get("user_email") != user_email:
@@ -94,6 +105,13 @@ class MongoArtifactStore:
             {"user_email": user_email}, {"_id": 0, "data_b64": 0},
         ).sort("created_at", -1).to_list(limit)
 
+    async def update(self, artifact_id: str, user_email: str,
+                     fields: dict) -> bool:
+        res = await self.col.update_one(
+            {"id": artifact_id, "user_email": user_email},
+            {"$set": dict(fields)})
+        return bool(getattr(res, "modified_count", 0))
+
     async def delete(self, artifact_id: str, user_email: str) -> bool:
         res = await self.col.delete_one({"id": artifact_id, "user_email": user_email})
         return bool(getattr(res, "deleted_count", 0))
@@ -103,6 +121,7 @@ def public_meta(doc: dict) -> Dict[str, Any]:
     return {k: doc.get(k) for k in (
         "id", "user_email", "file_name", "content_type", "size_bytes",
         "sha256", "source", "conversation_id", "run_id", "created_at",
+        "parent_artifact_id", "root_name", "version", "original_name",
     )}
 
 
@@ -112,7 +131,12 @@ class ArtifactService:
 
     async def create(self, *, user_email: str, file_name: str, data: bytes,
                      source: str = "mi", conversation_id: Optional[str] = None,
-                     run_id: Optional[str] = None) -> Dict[str, Any]:
+                     run_id: Optional[str] = None,
+                     parent_artifact_id: Optional[str] = None,
+                     root_name: Optional[str] = None,
+                     version: int = 1,
+                     original_name: Optional[str] = None,
+                     ) -> Dict[str, Any]:
         if not user_email:
             raise ValueError("Artefato sem dono.")
         if data is None or len(data) == 0:
@@ -131,6 +155,10 @@ class ArtifactService:
             "source": source,
             "conversation_id": conversation_id,
             "run_id": run_id,
+            "parent_artifact_id": parent_artifact_id,
+            "root_name": root_name or name,
+            "version": int(version or 1),
+            "original_name": original_name or file_name,
             "data_b64": base64.b64encode(data).decode("ascii"),
             "created_at": _now(),
         }
@@ -154,3 +182,18 @@ class ArtifactService:
 
     async def delete(self, artifact_id: str, user_email: str) -> bool:
         return await self.store.delete(str(artifact_id or ""), user_email)
+
+    async def link_conversation(self, artifact_id: str, user_email: str,
+                                conversation_id: str) -> bool:
+        """Liga um anexo enviado antes da conversa existir a ela."""
+        if not artifact_id or not conversation_id:
+            return False
+        found = await self.get_owned(artifact_id, user_email)
+        if not found:
+            return False
+        meta, _data = found
+        if meta.get("conversation_id"):
+            return meta["conversation_id"] == conversation_id
+        return await self.store.update(
+            str(artifact_id), user_email,
+            {"conversation_id": conversation_id})
