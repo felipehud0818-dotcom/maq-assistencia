@@ -198,8 +198,14 @@ async def queue_browser_task(mongo_db, payload: dict, task: str, domains: list,
             mongo_db, payload, task, normalized, conversation_id,
             max_steps=max_steps, target=target, executor="local")
         doc = await mongo_db["mi_edge_tasks"].find_one({"id": tid}, {"_id": 0, "run_id": 1})
+        online = await local_online(mongo_db, user_email)
         return {"task_id": tid, "run_id": (doc or {}).get("run_id"),
-                "executor": "local", "reason": decision["reason"]}
+                "executor": "local", "reason": decision["reason"],
+                "background": True, "agent_online": online,
+                "queued_reason": None if online else
+                "PC pareado offline; a tarefa fica na fila e retoma "
+                "sozinha quando ele conectar (nuvem indisponível para "
+                "esta tarefa)."}
     budget_steps = max(5, min(200, int(max_steps or 60)))
     tid = str(uuid.uuid4())
     orchestrator = orch.Orchestrator(
@@ -226,4 +232,6 @@ async def queue_browser_task(mongo_db, payload: dict, task: str, domains: list,
         "target": target, "executor": "cloud", "mode": "hybrid",
     })
     return {"task_id": tid, "run_id": run["id"], "executor": "cloud",
-            "reason": decision["reason"]}
+            "reason": decision["reason"], "background": True,
+            "agent_online": await local_online(mongo_db, user_email),
+            "queued_reason": None}

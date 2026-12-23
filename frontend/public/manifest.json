@@ -21,6 +21,25 @@
       "purpose": "any maskable"
     }
   ],
-  "categories": ["business", "productivity"],
-  "lang": "pt-BR"
+  "categories": [
+    "business",
+    "productivity"
+  ],
+  "lang": "pt-BR",
+  "scope": "/",
+  "shortcuts": [
+    {
+      "name": "MI — assistente",
+      "short_name": "MI",
+      "url": "/mi",
+      "description": "Conversar com a MI, avisos e tarefas em segundo plano",
+      "icons": [
+        {
+          "src": "/icons/icon-192.png",
+          "sizes": "192x192",
+          "type": "image/png"
+        }
+      ]
+    }
+  ]
 }

@@ -170,6 +170,15 @@ class CloudWorker:
         await self.tasks.update_one({"id": task_id}, update)
 
     async def _report_chat(self, task: dict, result: str):
+        # Push + chat: quem pediu pelo celular e fechou o app recebe o
+        # resultado mesmo assim (dedupe por tarefa no helper).
+        try:
+            import mi_local_agent
+            await mi_local_agent._push_task_event(
+                self.mongo_db, task, kind="result",
+                title="MI: tarefa concluída", body=result[:220])
+        except Exception:
+            pass
         conversation_id = task.get("conversation_id")
         if not conversation_id:
             return

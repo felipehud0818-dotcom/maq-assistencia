@@ -1,15 +1,21 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
 import axios from 'axios';
 import { toast } from 'sonner';
-import { Plus, Send, Trash2, MessageSquare, Loader2, Sparkles, Paperclip, X, FileText, Check, Brain, Camera, Download, AlertCircle, Mic, Volume2, KeyRound, Eye, EyeOff, Pencil, LogIn, MessageCircle } from 'lucide-react';
+import { Plus, Send, Trash2, MessageSquare, Loader2, Sparkles, Paperclip, X, FileText, Check, Brain, Camera, Download, AlertCircle, Mic, Volume2, KeyRound, Eye, EyeOff, Pencil, LogIn, MessageCircle, Bell, BellRing, Pause, Play, RefreshCw, SlidersHorizontal, PanelLeft, Clock } from 'lucide-react';
 import DashboardLayout from '../components/DashboardLayout';
 import { useAuth } from '../context/AuthContext';
 import {
-  VOICE_STATUS, VOICE_STATUS_LABEL, createVoiceState, voiceReducer,
+  VOICE_STATUS, createVoiceState, voiceReducer,
   voiceCapabilities, getRecognitionConstructor, extractTranscript,
   isLikelyEcho, isBargeIn, summarizeForSpeech, pickPtBrVoice,
-  classifyRecognitionError, recognitionErrorMessage,
+  classifyRecognitionError, recognitionErrorMessage, splitSpeechSentences,
 } from '../lib/miVoice';
+import {
+  normalizeSuggestedActions, MEMORY_KINDS, memoryKindLabel, memoryScopeLabel,
+  groupMemories, learnedMemoriesFromMessage, taskStatusLabel, summarizeTasks,
+  taskButtons, WHATSAPP_CONV_STATE_LABEL, whatsappAutoState,
+  urlBase64ToUint8Array, pushSupport, pushState,
+} from '../lib/miScreen';
 
 const API = `${process.env.REACT_APP_BACKEND_URL}/api`;
 const NAVY = '#1b2a8f';
@@ -133,7 +139,48 @@ const ProgressTimeline = ({ progress, compact = false, collapsed = false }) => {
   );
 };
 
-const Bubble = ({ m, onDecide }) => {
+// Botões de ação sugerida abaixo da mensagem proativa: chat_prompt envia
+// o prompt como mensagem do usuário; mi_action é convertido em prompt
+// (a MI executa com as aprovações normais). Ver lib/miScreen.js.
+const SuggestedActions = ({ message, onPick, disabled }) => {
+  const actions = normalizeSuggestedActions(message);
+  if (!actions.length) return null;
+  return (
+    <div className="mt-3 flex flex-wrap gap-2" data-testid="mi-suggested-actions">
+      {actions.map(action => (
+        <button key={action.id} type="button" disabled={disabled}
+          onClick={() => onPick(action.prompt)}
+          className="rounded-full border px-3 py-1.5 text-xs font-medium transition-colors disabled:opacity-50 hover:bg-gray-50"
+          style={{ borderColor: NAVY, color: NAVY }}
+          data-testid={`mi-suggested-action-${action.id}`}>
+          {action.label}
+        </button>
+      ))}
+    </div>
+  );
+};
+
+// Cartão quando a MI aprende algo no chat (ação remember do backend).
+const LearnedMemoryCard = ({ learned, onOpenMemory }) => (
+  <div className="mt-2 rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-2 text-xs"
+    data-testid="mi-learned-memory-card">
+    <p className="flex items-center gap-1.5 font-semibold text-indigo-900">
+      <Brain size={14} /> Aprendi e guardei na memória
+    </p>
+    <p className="text-indigo-900 mt-0.5">{learned.summary}</p>
+    <p className="text-indigo-700 mt-0.5">
+      {memoryKindLabel(learned.kind)} · {memoryScopeLabel(learned.scope)}
+      {onOpenMemory && (
+        <button type="button" onClick={onOpenMemory}
+          className="ml-2 font-medium underline" data-testid="mi-learned-memory-open">
+          Ver/editar memória
+        </button>
+      )}
+    </p>
+  </div>
+);
+
+const Bubble = ({ m, onDecide, onSuggested, onOpenMemory, sending }) => {
   const mine = m.role === 'user';
   return (
     <div className={`flex gap-3 ${mine ? 'justify-end' : ''}`} data-testid={`mi-message-${m.role}`}>
@@ -152,7 +199,11 @@ const Bubble = ({ m, onDecide }) => {
             {a.error ? <span className="text-amber-300">— não lido: {a.error}</span> : null}
           </p>
         ))}
-        {(m.actions || []).map(a => <ActionCard key={a.id} a={a} onDecide={onDecide} />)}
+        {learnedMemoriesFromMessage(m).map(learned => (
+          <LearnedMemoryCard key={learned.id} learned={learned} onOpenMemory={onOpenMemory} />
+        ))}
+        {(m.actions || []).filter(a => a.type !== 'remember').map(a => <ActionCard key={a.id} a={a} onDecide={onDecide} />)}
+        {!mine && <SuggestedActions message={m} onPick={onSuggested} disabled={sending} />}
       </div>
     </div>
   );
@@ -653,198 +704,789 @@ const WhatsAppApprovalDetail = ({ task }) => {
   );
 };
 
-const ConversationList = ({ convs, activeId, onSelect, onNew, onDelete, mobileOpen, agentStatus, pairCode, onPair, onDownloadAgent, onRefreshAgent, onSafetyDecision, onRevokeDevice, onOpenVault, onContinueTask, onFinishTask, onConnectWhatsApp }) => (
-  <aside className={`${mobileOpen ? 'flex absolute inset-y-0 left-0 z-30 shadow-xl' : 'hidden'} md:static md:shadow-none md:flex w-64 shrink-0 flex-col border-r border-gray-200 bg-white`} data-testid="mi-conversation-list">
-    <div className="p-3">
-      <button onClick={onNew} className="w-full flex items-center gap-2 px-3 py-2.5 rounded-lg text-white text-sm font-medium transition-opacity hover:opacity-90" style={{ background: NAVY }} data-testid="mi-new-conversation-btn">
-        <Plus size={16} /> Nova conversa
-      </button>
-    </div>
-    <div className="flex-1 overflow-y-auto px-2 pb-3 space-y-1">
-      {convs.map(c => (
-        <div key={c.id} className={`group flex items-center gap-2 px-3 py-2 rounded-lg cursor-pointer text-sm transition-colors ${c.id === activeId ? 'bg-gray-100 font-medium' : 'hover:bg-gray-50'}`}
-          onClick={() => onSelect(c.id)} data-testid={`mi-conversation-${c.id}`}>
-          <MessageSquare size={14} className="text-gray-400 shrink-0" />
-          <span className="truncate flex-1 text-gray-700">{c.title}</span>
-          <button onClick={(e) => { e.stopPropagation(); onDelete(c.id); }} className="opacity-0 group-hover:opacity-100 text-gray-400 hover:text-red-600 transition-opacity" data-testid={`mi-delete-${c.id}`}>
-            <Trash2 size={14} />
-          </button>
-        </div>
-      ))}
-      {convs.length === 0 && <p className="text-xs text-gray-400 px-3 py-2">Nenhuma conversa ainda.</p>}
-    </div>
-    <div className="m-3 mt-0 rounded-lg border border-gray-200 p-3 space-y-2" data-testid="mi-local-agent-panel">
-      <div className="flex items-center justify-between gap-2">
-        <p className="text-xs font-semibold text-gray-800">Agente local MI</p>
-        <span className={agentStatus?.connected ? "text-[10px] font-medium text-green-700" : "text-[10px] font-medium text-gray-500"}>
-          {agentStatus?.connected ? "Conectado" : "Desconectado"}
-        </span>
-      </div>
-      <p className="text-[11px] text-gray-500">Após a instalação única, funciona em segundo plano e não depende da aba do navegador.</p>
-      {pairCode && <div className="rounded-md bg-gray-50 border border-dashed border-gray-300 p-2 text-center">
-        <p className="text-[10px] text-gray-500">Código válido por 5 minutos</p>
-        <p className="text-xl font-bold tracking-[0.25em] text-gray-900">{pairCode}</p>
-      </div>}
-      <button onClick={onPair} className="w-full rounded-md px-2 py-2 text-xs font-medium text-white" style={{ background: NAVY }} data-testid="mi-local-agent-pair-btn">
-        Gerar código de pareamento
-      </button>
-      <button onClick={onDownloadAgent} className="w-full flex items-center justify-center gap-1 rounded-md border border-gray-200 px-2 py-2 text-xs text-gray-700" data-testid="mi-local-agent-download-btn">
-        <Download size={13} /> Baixar agente Windows
-      </button>
-      <button onClick={onRefreshAgent} className="w-full text-[10px] text-gray-500 hover:text-gray-800">Atualizar conexão</button>
-      <div className="border-t border-gray-100 pt-2 space-y-1" data-testid="mi-whatsapp-panel">
-        <div className="flex items-center justify-between gap-2">
-          <p className="text-[11px] font-semibold text-gray-800 flex items-center gap-1">
-            <MessageCircle size={13} className="text-green-700" /> WhatsApp Web
-          </p>
-          <span className={agentStatus?.whatsapp?.state === 'connected'
-            ? "text-[10px] font-medium text-green-700"
-            : agentStatus?.whatsapp?.state === 'awaiting_qr'
-              ? "text-[10px] font-medium text-amber-700"
-              : "text-[10px] font-medium text-gray-500"}
-            data-testid="mi-whatsapp-status">
-            {agentStatus?.whatsapp?.label || 'Não verificado'}
-          </span>
-        </div>
-        <p className="text-[10px] text-gray-500" data-testid="mi-whatsapp-status-message">
-          {agentStatus?.whatsapp?.message
-            || 'Abre na janela da MI no PC; escaneie o QR code uma única vez.'}
-        </p>
-        <button onClick={onConnectWhatsApp}
-          className="w-full flex items-center justify-center gap-1 rounded-md px-2 py-2 text-xs font-medium text-white bg-green-700 hover:bg-green-800"
-          data-testid="mi-whatsapp-connect-btn">
-          <MessageCircle size={13} /> WhatsApp Web
+// --- Layout -----------------------------------------------------------------
+// Histórico de conversa é a área principal (scroll próprio, composer sempre
+// visível). Lista de conversas e painel de ferramentas são recolhíveis; o
+// painel de ferramentas nasce RECOLHIDO e, aberto, tem scroll interno —
+// no celular os dois viram gaveta/overlay sobre o chat, nada estoura a tela.
+
+const ConversationList = ({ convs, activeId, onSelect, onNew, onDelete, open, onClose }) => {
+  if (!open) return null;
+  return (
+    <aside className="absolute inset-y-0 left-0 z-30 flex w-72 max-w-[85vw] shrink-0 flex-col border-r border-gray-200 bg-white shadow-xl md:static md:w-64 md:max-w-none md:shadow-none"
+      data-testid="mi-conversation-list" data-open="true" aria-label="Conversas">
+      <div className="flex items-center gap-2 p-3 pb-0">
+        <button onClick={onNew} className="flex-1 flex items-center gap-2 px-3 py-2.5 rounded-lg text-white text-sm font-medium transition-opacity hover:opacity-90" style={{ background: NAVY }} data-testid="mi-new-conversation-btn">
+          <Plus size={16} /> Nova conversa
+        </button>
+        <button onClick={onClose} aria-label="Recolher lista de conversas"
+          className="p-2 text-gray-400 hover:text-gray-700" data-testid="mi-conversation-list-close-btn">
+          <PanelLeft size={16} />
         </button>
       </div>
-      {(agentStatus?.devices || []).map(device => (
-        <div key={device.id} className="border-t border-gray-100 pt-2 text-[10px] text-gray-500" data-testid={`mi-agent-device-${device.id}`}>
-          {device.name} · {device.active ? "Ativo" : "Revogado"}
-          {device.agent_version ? ` · v${device.agent_version}` : ""}
-          {device.active && <button onClick={() => onRevokeDevice(device.id)} className="ml-2 text-red-600 underline">Revogar</button>}
-          {device.browser_session?.open ? (
-            <p className="text-green-700 break-all" data-testid="mi-browser-session-open">
-              Navegador da MI aberto e mantido aberto
-              {device.browser_session.url ? `: ${device.browser_session.url}` : ""}
-            </p>
-          ) : (
-            <p data-testid="mi-browser-session-closed">
-              Navegador da MI fechado
-              {device.browser_session?.last_close_reason
-                ? ` (${device.browser_session.last_close_reason})` : ""}
-              ; ele reabre na próxima tarefa, já no perfil logado.
-            </p>
-          )}
-          {device.agent_outdated && (
-            <p className="text-amber-700 font-medium" data-testid="mi-agent-outdated">
-              Agente desatualizado: esta versão fecha o navegador ao fim
-              da tarefa. Atualize para a v{device.min_agent_version || agentStatus?.min_agent_version || '2.3.0'} ou mais nova.
-            </p>
-          )}
-        </div>
-      ))}
-      {(agentStatus?.resumable_tasks || []).map(task => (
-        <div key={task.id} className="border-t border-blue-200 pt-2 space-y-1" data-testid={`mi-agent-resumable-${task.id}`}>
-          <p className="text-[10px] font-semibold text-blue-800">Tarefa pausada com progresso salvo</p>
-          <p className="text-[10px] text-gray-600 line-clamp-2">{task.summary || task.task}</p>
-          {task.checkpoint?.progress && (
-            <p className="text-[10px] text-gray-500" data-testid="mi-task-progress">{task.checkpoint.progress}</p>
-          )}
-          <div className="flex gap-1">
-            <button onClick={() => onContinueTask(task.id)}
-              className="flex-1 rounded px-2 py-1 text-[10px] text-white" style={{ background: NAVY }}
-              data-testid={`mi-agent-resume-${task.id}`}>
-              Continuar de onde parou
+      <div className="flex-1 min-h-0 overflow-y-auto px-2 py-3 space-y-1" data-testid="mi-conversation-list-scroll">
+        {convs.map(c => (
+          <div key={c.id} className={`group flex items-center gap-2 px-3 py-2 rounded-lg cursor-pointer text-sm transition-colors ${c.id === activeId ? 'bg-gray-100 font-medium' : 'hover:bg-gray-50'}`}
+            onClick={() => onSelect(c.id)} data-testid={`mi-conversation-${c.id}`}>
+            <MessageSquare size={14} className="text-gray-400 shrink-0" />
+            <span className="truncate flex-1 text-gray-700">{c.title}</span>
+            {c.kind === 'proactive' && <Bell size={12} className="text-gray-400 shrink-0" />}
+            <button onClick={(e) => { e.stopPropagation(); onDelete(c.id); }} className="opacity-0 group-hover:opacity-100 text-gray-400 hover:text-red-600 transition-opacity" data-testid={`mi-delete-${c.id}`}>
+              <Trash2 size={14} />
             </button>
-            <button onClick={() => onFinishTask(task.id)}
-              className="flex-1 rounded border border-gray-300 px-2 py-1 text-[10px] text-gray-700"
-              data-testid={`mi-agent-finish-${task.id}`}>
-              Finalizar tarefa
-            </button>
-          </div>
-        </div>
-      ))}
-      {(agentStatus?.pending_approvals || []).map(task => (
-        <div key={task.id} className="border-t border-amber-200 pt-2 space-y-1" data-testid={`mi-agent-safety-${task.id}`}>
-          <p className="text-[10px] font-semibold text-amber-800">
-            {isWhatsAppSendApproval(task)
-              ? 'A MI quer enviar uma mensagem no WhatsApp'
-              : isVaultFillApproval(task)
-                ? 'A MI quer usar uma credencial do cofre'
-                : isLoginWait(task)
-                  ? 'Aguardando você entrar no navegador'
-                  : 'Aprovação de segurança necessária'}
-          </p>
-          <p className="text-[10px] text-gray-600 line-clamp-3">
-            {(task.pending_safety_checks || []).find(check => check?.message)?.message
-              || task.task || task.title || task.summary || task.message
-              || (isVaultFillApproval(task)
-                ? 'Preencher o login com a credencial guardada no cofre, sem mostrar a senha.'
-                : 'Conclua o login no navegador do agente local e confirme para a MI continuar.')}
-          </p>
-          {((task.pending_safety_checks || []).find(check => check?.domain || check?.host)?.domain
-            || task.domain || task.url) && (
-            <p className="text-[10px] text-gray-500 break-all">
-              {(task.pending_safety_checks || []).find(check => check?.domain || check?.host)?.domain || task.domain || task.url}
-            </p>
-          )}
-          {isVaultFillApproval(task) && <VaultApprovalCredential task={task} />}
-          {isWhatsAppSendApproval(task) && <WhatsAppApprovalDetail task={task} />}
-          {isLoginWait(task) ? (
-            <div className="flex gap-1">
-              <button onClick={() => onContinueTask(task.id)} className="flex-1 rounded px-2 py-1 text-[10px] text-white" style={{ background: NAVY }} data-testid={`mi-agent-continue-${task.id}`}>Já entrei, continuar</button>
-              <button onClick={() => onFinishTask(task.id)} className="flex-1 rounded border border-gray-300 px-2 py-1 text-[10px] text-gray-700" data-testid={`mi-agent-finish-${task.id}`}>Finalizar tarefa</button>
-            </div>
-          ) : (
-            <div className="flex gap-1">
-              <button onClick={() => onSafetyDecision(task.id, "approve")} className="flex-1 rounded px-2 py-1 text-[10px] text-white" style={{ background: NAVY }} data-testid={`mi-agent-approve-${task.id}`}>{isWhatsAppSendApproval(task) ? 'Enviar mensagem' : isVaultFillApproval(task) ? 'Autorizar uso do cofre' : 'Aprovar etapa'}</button>
-              <button onClick={() => onSafetyDecision(task.id, "deny")} className="flex-1 rounded border border-gray-200 px-2 py-1 text-[10px] text-gray-600" data-testid={`mi-agent-deny-${task.id}`}>Negar</button>
-              <button onClick={() => onFinishTask(task.id)} className="flex-1 rounded border border-gray-300 px-2 py-1 text-[10px] text-gray-700" data-testid={`mi-agent-finish-${task.id}`}>Finalizar tarefa</button>
-            </div>
-          )}
-        </div>
-      ))}
-      {(agentStatus?.waiting_user || [])
-        .filter(task => !(agentStatus?.pending_approvals || []).some(p => p.id === task.id))
-        .map(task => (
-          <div key={task.id} className="border-t border-amber-200 pt-2 space-y-1" data-testid={`mi-agent-waiting-${task.id}`}>
-            <p className="text-[10px] font-semibold text-amber-800">
-              {task.pause_reason === 'whatsapp_qr'
-                ? 'WhatsApp Web aguardando QR code'
-                : task.pause_reason === 'login' || task.kind === 'login_session'
-                  ? 'Aguardando você entrar no navegador'
-                  : 'Tarefa pausada — navegador continua aberto'}
-            </p>
-            <p className="text-[10px] text-gray-600 line-clamp-2">
-              {task.summary || task.task || 'Faça o login (e MFA/CAPTCHA, se pedir) na janela do agente local e confirme para a MI continuar.'}
-            </p>
-            {task.checkpoint?.progress && (
-              <p className="text-[10px] text-gray-500" data-testid="mi-task-progress">{task.checkpoint.progress}</p>
-            )}
-            {task.url && <p className="text-[10px] text-gray-500 break-all">{task.url}</p>}
-            <div className="flex gap-1">
-              <button onClick={() => onContinueTask(task.id)} disabled={!!task.resume_requested}
-                className="flex-1 rounded px-2 py-1 text-[10px] text-white disabled:opacity-50" style={{ background: NAVY }}
-                data-testid={`mi-agent-continue-${task.id}`}>
-                {task.resume_requested ? 'Continuando…'
-                  : (task.pause_reason === 'login' || task.kind === 'login_session' || task.pause_reason === 'whatsapp_qr')
-                    ? 'Já entrei, continuar' : 'Continuar de onde parou'}
-              </button>
-              <button onClick={() => onFinishTask(task.id)}
-                className="flex-1 rounded border border-gray-300 px-2 py-1 text-[10px] text-gray-700"
-                data-testid={`mi-agent-finish-${task.id}`}>
-                Finalizar tarefa
-              </button>
-            </div>
           </div>
         ))}
+        {convs.length === 0 && <p className="text-xs text-gray-400 px-3 py-2">Nenhuma conversa ainda.</p>}
+      </div>
+    </aside>
+  );
+};
+
+const ToolsSection = ({ title, icon, testId, children, defaultOpen = false }) => (
+  <details className="rounded-xl border border-gray-200 bg-white" open={defaultOpen || undefined} data-testid={testId}>
+    <summary className="flex cursor-pointer select-none items-center gap-2 px-3 py-2.5 text-sm font-semibold text-gray-800">
+      {icon} {title}
+    </summary>
+    <div className="space-y-2 px-3 pb-3">{children}</div>
+  </details>
+);
+
+// --- Memória na tela ----------------------------------------------------------
+// GET/POST/PUT/DELETE /api/mi/memories: regras, correções, observações,
+// preferências e fatos que a MI usa em toda resposta.
+const MemorySection = ({ auth }) => {
+  const [rows, setRows] = useState(null);
+  const [kindFilter, setKindFilter] = useState('');
+  const [query, setQuery] = useState('');
+  const [form, setForm] = useState({ fact: '', kind: 'regra', scope: 'company' });
+  const [editing, setEditing] = useState(null); // {id, fact, kind, scope}
+  const [busy, setBusy] = useState(false);
+
+  const load = useCallback(async () => {
+    try {
+      const params = {};
+      if (kindFilter) params.kind = kindFilter;
+      if (query.trim()) params.q = query.trim();
+      const res = await axios.get(`${API}/mi/memories`, { ...auth(), params });
+      setRows(Array.isArray(res.data) ? res.data : res.data?.memories || []);
+    } catch (e) {
+      setRows([]);
+      toast.error(e?.response?.data?.detail || 'Não foi possível carregar a memória.');
+    }
+  }, [auth, kindFilter, query]);
+
+  useEffect(() => { load(); }, [load]);
+
+  const add = async (e) => {
+    e.preventDefault();
+    if (!form.fact.trim()) { toast.error('Escreva o que a MI deve guardar.'); return; }
+    setBusy(true);
+    try {
+      await axios.post(`${API}/mi/memories`, { ...form, fact: form.fact.trim() }, auth());
+      setForm({ ...form, fact: '' });
+      toast.success('Guardado na memória da MI.');
+      load();
+    } catch (err) {
+      toast.error(err?.response?.data?.detail || 'Não foi possível guardar.');
+    } finally { setBusy(false); }
+  };
+
+  const saveEdit = async () => {
+    setBusy(true);
+    try {
+      await axios.put(`${API}/mi/memories/${editing.id}`,
+        { fact: editing.fact, kind: editing.kind, scope: editing.scope }, auth());
+      setEditing(null);
+      toast.success('Memória atualizada.');
+      load();
+    } catch (err) {
+      toast.error(err?.response?.data?.detail || 'Não foi possível editar.');
+    } finally { setBusy(false); }
+  };
+
+  const remove = async (row) => {
+    if (!window.confirm(`Apagar da memória?\n\n“${row.fact}”`)) return;
+    try {
+      await axios.delete(`${API}/mi/memories/${row.id}`, auth());
+      toast.success('Apagado da memória.');
+      load();
+    } catch (err) {
+      toast.error(err?.response?.data?.detail || 'Não foi possível apagar.');
+    }
+  };
+
+  return (
+    <div className="space-y-3" data-testid="mi-memory-panel">
+      <p className="text-[11px] text-gray-500">
+        O que a MI guardou e usa em toda resposta. Você também ensina no chat:
+        “anota aí…”, “sempre faça…”, “prefiro…”.
+      </p>
+      <form onSubmit={add} className="space-y-2" data-testid="mi-memory-form">
+        <textarea value={form.fact} rows={2}
+          onChange={e => setForm({ ...form, fact: e.target.value })}
+          placeholder="Ex.: Sempre conferir a garantia antes de fechar a OS"
+          className="w-full rounded-md border border-gray-300 px-2.5 py-2 text-sm outline-none focus:border-gray-500"
+          data-testid="mi-memory-fact-input" />
+        <div className="flex gap-2">
+          <select value={form.kind} onChange={e => setForm({ ...form, kind: e.target.value })}
+            className="flex-1 rounded-md border border-gray-300 px-2 py-1.5 text-xs bg-white"
+            data-testid="mi-memory-kind-select" aria-label="Tipo">
+            {MEMORY_KINDS.map(k => <option key={k.kind} value={k.kind}>{k.singular}</option>)}
+          </select>
+          <select value={form.scope} onChange={e => setForm({ ...form, scope: e.target.value })}
+            className="flex-1 rounded-md border border-gray-300 px-2 py-1.5 text-xs bg-white"
+            data-testid="mi-memory-scope-select" aria-label="Escopo">
+            <option value="company">Toda a equipe</option>
+            <option value="user">Só você</option>
+          </select>
+          <button type="submit" disabled={busy}
+            className="rounded-md px-3 py-1.5 text-xs font-medium text-white disabled:opacity-50"
+            style={{ background: NAVY }} data-testid="mi-memory-add-btn">Guardar</button>
+        </div>
+      </form>
+      <div className="flex gap-2">
+        <input value={query} onChange={e => setQuery(e.target.value)}
+          placeholder="Buscar na memória…"
+          className="flex-1 min-w-0 rounded-md border border-gray-300 px-2.5 py-1.5 text-xs outline-none focus:border-gray-500"
+          data-testid="mi-memory-search-input" />
+        <select value={kindFilter} onChange={e => setKindFilter(e.target.value)}
+          className="rounded-md border border-gray-300 px-2 py-1.5 text-xs bg-white"
+          data-testid="mi-memory-filter-select" aria-label="Filtrar por tipo">
+          <option value="">Todos</option>
+          {MEMORY_KINDS.map(k => <option key={k.kind} value={k.kind}>{k.label}</option>)}
+        </select>
+      </div>
+      {rows === null && <p className="flex items-center gap-2 text-xs text-gray-500"><Loader2 size={13} className="animate-spin" /> Carregando memória…</p>}
+      {rows !== null && rows.length === 0 && (
+        <p className="text-xs text-gray-500" data-testid="mi-memory-empty">
+          Nada guardado ainda{kindFilter || query ? ' para esse filtro' : ''}.
+        </p>
+      )}
+      {groupMemories(rows || []).map(group => (
+        <div key={group.kind} data-testid={`mi-memory-group-${group.kind}`}>
+          <p className="text-[11px] font-semibold text-gray-500">{group.label} ({group.items.length})</p>
+          <div className="space-y-1.5 mt-1">
+            {group.items.map(row => (
+              <div key={row.id} className="rounded-lg border border-gray-200 px-2.5 py-2" data-testid={`mi-memory-item-${row.id}`}>
+                {editing?.id === row.id ? (
+                  <div className="space-y-2" data-testid="mi-memory-edit-form">
+                    <textarea value={editing.fact} rows={2}
+                      onChange={e => setEditing({ ...editing, fact: e.target.value })}
+                      className="w-full rounded-md border border-gray-300 px-2 py-1.5 text-xs outline-none"
+                      data-testid="mi-memory-edit-fact-input" />
+                    <div className="flex gap-2">
+                      <select value={editing.kind} onChange={e => setEditing({ ...editing, kind: e.target.value })}
+                        className="flex-1 rounded-md border border-gray-300 px-2 py-1 text-xs bg-white">
+                        {MEMORY_KINDS.map(k => <option key={k.kind} value={k.kind}>{k.singular}</option>)}
+                      </select>
+                      <select value={editing.scope} onChange={e => setEditing({ ...editing, scope: e.target.value })}
+                        className="flex-1 rounded-md border border-gray-300 px-2 py-1 text-xs bg-white">
+                        <option value="company">Toda a equipe</option>
+                        <option value="user">Só você</option>
+                      </select>
+                    </div>
+                    <div className="flex gap-2">
+                      <button type="button" disabled={busy} onClick={saveEdit}
+                        className="rounded px-2 py-1 text-[11px] text-white disabled:opacity-50" style={{ background: NAVY }}
+                        data-testid="mi-memory-edit-save-btn">Salvar</button>
+                      <button type="button" onClick={() => setEditing(null)}
+                        className="rounded border border-gray-300 px-2 py-1 text-[11px] text-gray-700">Cancelar</button>
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    <p className="text-xs text-gray-800">{row.fact}</p>
+                    <p className="text-[10px] text-gray-500 mt-0.5">
+                      {memoryScopeLabel(row.scope)}
+                      {row.user_email ? ` · ${row.user_email}` : ''}
+                      {row.source ? ` · via ${row.source}` : ''}
+                    </p>
+                    <div className="flex gap-2 mt-1.5">
+                      <button type="button"
+                        onClick={() => setEditing({ id: row.id, fact: row.fact, kind: row.kind || 'fato', scope: row.scope || 'user' })}
+                        className="flex items-center gap-1 rounded border border-gray-200 px-2 py-1 text-[11px] text-gray-700"
+                        data-testid={`mi-memory-edit-btn-${row.id}`}><Pencil size={11} /> Editar</button>
+                      <button type="button" onClick={() => remove(row)}
+                        className="flex items-center gap-1 rounded border border-red-200 px-2 py-1 text-[11px] text-red-700"
+                        data-testid={`mi-memory-delete-btn-${row.id}`}><Trash2 size={11} /> Apagar</button>
+                    </div>
+                  </>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      ))}
     </div>
-    <div className="m-3 mt-0">
-      <button onClick={onOpenVault} className="w-full flex items-center justify-center gap-1.5 rounded-md border border-gray-200 px-2 py-2 text-xs font-medium text-gray-700 hover:border-gray-400" data-testid="mi-vault-open-btn">
+  );
+};
+
+// --- Notificações Web Push ----------------------------------------------------
+// Permissão + subscribe com a chave VAPID do status; o service worker
+// mostra a notificação e abre a conversa ao clicar. Desktop e celular/PWA.
+const NotificationsSection = ({ auth }) => {
+  const [status, setStatus] = useState(null);
+  const [permission, setPermission] = useState(() =>
+    typeof window !== 'undefined' && 'Notification' in window
+      ? window.Notification.permission : 'unsupported');
+  const [subscribed, setSubscribed] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const support = pushSupport(typeof window === 'undefined' ? null : window);
+
+  const load = useCallback(async () => {
+    try {
+      const res = await axios.get(`${API}/mi-notifications/status`, auth());
+      setStatus(res.data);
+    } catch {
+      setStatus({ configured: false, hint: 'Não foi possível consultar o servidor de notificações agora.' });
+    }
+    try {
+      const reg = await navigator.serviceWorker?.getRegistration();
+      const sub = await reg?.pushManager?.getSubscription();
+      setSubscribed(Boolean(sub));
+    } catch { setSubscribed(false); }
+    if ('Notification' in window) setPermission(window.Notification.permission);
+  }, [auth]);
+
+  useEffect(() => { load(); }, [load]);
+
+  const enable = async () => {
+    setBusy(true);
+    try {
+      const granted = await window.Notification.requestPermission();
+      setPermission(granted);
+      if (granted !== 'granted') {
+        toast.error('Permissão de notificação não concedida neste aparelho.');
+        return;
+      }
+      // Garante o service worker (em preview/dev ele pode não estar ativo).
+      let reg = await navigator.serviceWorker.getRegistration();
+      if (!reg) reg = await navigator.serviceWorker.register('/service-worker.js');
+      reg = await navigator.serviceWorker.ready;
+      const sub = await reg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: urlBase64ToUint8Array(status.public_key),
+      });
+      await axios.post(`${API}/mi-notifications/subscribe`, sub.toJSON(), auth());
+      setSubscribed(true);
+      toast.success('Notificações ativadas neste aparelho.');
+      load();
+    } catch (e) {
+      toast.error(e?.response?.data?.detail || 'Não foi possível ativar as notificações neste aparelho.');
+    } finally { setBusy(false); }
+  };
+
+  const disable = async () => {
+    setBusy(true);
+    try {
+      const reg = await navigator.serviceWorker.getRegistration();
+      const sub = await reg?.pushManager?.getSubscription();
+      if (sub) {
+        await axios.post(`${API}/mi-notifications/unsubscribe`,
+          { endpoint: sub.endpoint }, auth()).catch(() => {});
+        await sub.unsubscribe();
+      }
+      setSubscribed(false);
+      toast.success('Notificações desativadas neste aparelho.');
+      load();
+    } catch {
+      toast.error('Não foi possível desativar agora.');
+    } finally { setBusy(false); }
+  };
+
+  const sendTest = async () => {
+    setBusy(true);
+    try {
+      await axios.post(`${API}/mi-notifications/test`, {}, auth());
+      toast.success('Teste enviado: veja a notificação e o chat "Avisos da MI".');
+    } catch (e) {
+      toast.error(e?.response?.data?.detail || 'Não foi possível enviar o teste.');
+    } finally { setBusy(false); }
+  };
+
+  const state = pushState({ status, permission, subscribed, supported: support.supported });
+  return (
+    <div className="space-y-2" data-testid="mi-notifications-panel">
+      <p className="flex items-center gap-1.5 text-xs font-medium text-gray-800" data-testid="mi-notifications-status">
+        {state.mode === 'on' ? <BellRing size={14} className="text-green-700" /> : <Bell size={14} className="text-gray-400" />}
+        {status === null ? 'Consultando…' : state.mode === 'on' ? 'Ativadas neste aparelho'
+          : state.mode === 'not-configured' ? 'Push não configurado no servidor'
+            : state.mode === 'denied' ? 'Bloqueadas neste aparelho'
+              : state.mode === 'unsupported' ? 'Sem suporte neste navegador' : 'Desativadas neste aparelho'}
+      </p>
+      <p className="text-[11px] text-gray-500" data-testid="mi-notifications-hint">
+        {status === null ? 'Verificando configuração…' : state.label}
+        {state.mode === 'not-configured' && status?.hint ? ` ${status.hint}` : ''}
+      </p>
+      {status?.configured && (
+        <p className="text-[11px] text-gray-500">
+          Aparelhos inscritos na sua conta: {status.subscriptions ?? 0}.
+          {!support.standalone && ' No celular, instale o Mastermaq na tela inicial para o push funcionar como app.'}
+        </p>
+      )}
+      <div className="flex flex-wrap gap-2">
+        {state.canEnable && (
+          <button type="button" disabled={busy || status === null} onClick={enable}
+            className="flex items-center gap-1 rounded-md px-3 py-2 text-xs font-medium text-white disabled:opacity-50"
+            style={{ background: NAVY }} data-testid="mi-notifications-enable-btn">
+            <Bell size={13} /> Ativar notificações neste aparelho
+          </button>
+        )}
+        {state.mode === 'on' && (
+          <>
+            <button type="button" disabled={busy} onClick={sendTest}
+              className="rounded-md border border-gray-200 px-3 py-2 text-xs text-gray-700 disabled:opacity-50"
+              data-testid="mi-notifications-test-btn">Enviar teste</button>
+            <button type="button" disabled={busy} onClick={disable}
+              className="rounded-md border border-gray-200 px-3 py-2 text-xs text-gray-700 disabled:opacity-50"
+              data-testid="mi-notifications-disable-btn">Desativar neste aparelho</button>
+          </>
+        )}
+      </div>
+    </div>
+  );
+};
+
+// --- WhatsApp automático (Web, não API) ---------------------------------------
+const WhatsAppAutoSection = ({ auth, agentStatus, onConnectWhatsApp }) => {
+  const [status, setStatus] = useState(null);
+  const [busy, setBusy] = useState(false);
+
+  const load = useCallback(async () => {
+    try {
+      const res = await axios.get(`${API}/mi/whatsapp/auto/status`, auth());
+      setStatus(res.data);
+    } catch {
+      setStatus({ config: {}, conversations: [], queued_outbox: [], hint: 'Não foi possível consultar o atendimento automático agora.' });
+    }
+  }, [auth]);
+
+  useEffect(() => { load(); }, [load]);
+  const auto = whatsappAutoState(status);
+
+  const setPaused = async (paused) => {
+    setBusy(true);
+    try {
+      const res = await axios.post(`${API}/mi/whatsapp/auto/pause`, { paused }, auth());
+      toast.success(res.data?.message || (paused ? 'Atendimento automático pausado.' : 'Atendimento automático retomado.'));
+      load();
+    } catch (e) {
+      toast.error(e?.response?.data?.detail || 'Não foi possível mudar o atendimento automático.');
+    } finally { setBusy(false); }
+  };
+
+  const pauseConversation = async (conv) => {
+    setBusy(true);
+    try {
+      await axios.post(
+        `${API}/mi/whatsapp/auto/conversations/${encodeURIComponent(conv.phone || conv.id)}/pause`,
+        { paused: !conv.paused }, auth());
+      toast.success(conv.paused ? 'Conversa retomada no automático.' : 'Conversa pausada: a MI só avisa você.');
+      load();
+    } catch (e) {
+      toast.error(e?.response?.data?.detail || 'Não foi possível pausar a conversa.');
+    } finally { setBusy(false); }
+  };
+
+  return (
+    <div className="space-y-2" data-testid="mi-whatsapp-panel">
+      <div className="flex items-center justify-between gap-2">
+        <p className="text-xs font-semibold text-gray-800 flex items-center gap-1">
+          <MessageCircle size={13} className="text-green-700" /> Atendimento automático
+        </p>
+        <span className={auto.active && auto.inWindowNow
+          ? 'text-[10px] font-medium text-green-700' : 'text-[10px] font-medium text-amber-700'}
+          data-testid="mi-whatsapp-auto-status">
+          {status === null ? 'Consultando…' : auto.label}
+        </span>
+      </div>
+      <p className="text-[11px] text-gray-500" data-testid="mi-whatsapp-status-message">
+        É o <strong>WhatsApp Web</strong> da sessão conectada no PC (QR uma única vez),
+        <strong> não a API oficial</strong> — por isso as mensagens chegam de verdade.
+        Primeiro contato recebe “Olá! Como posso te ajudar?” + coleta da OS,
+        das {auto.startHour}h às {auto.endHour}h. Os demais envios pedem sua aprovação.
+      </p>
+      <p className="text-[11px] text-gray-500">
+        Sessão no PC: <span data-testid="mi-whatsapp-status">{agentStatus?.whatsapp?.label || auto.sessionState}</span>
+        {auto.queued > 0 ? ` · ${auto.queued} envio(s) na fila (retoma ao reconectar)` : ''}
+        {auto.inAttendance > 0 ? ` · ${auto.inAttendance} conversa(s) em atendimento` : ''}
+      </p>
+      {auto.hint && <p className="text-[11px] text-gray-400">{auto.hint}</p>}
+      <div className="flex flex-wrap gap-2">
+        <button type="button" onClick={onConnectWhatsApp}
+          className="flex items-center gap-1 rounded-md px-2 py-2 text-xs font-medium text-white bg-green-700 hover:bg-green-800"
+          data-testid="mi-whatsapp-connect-btn">
+          <MessageCircle size={13} /> Conectar WhatsApp Web (QR)
+        </button>
+        {auto.paused ? (
+          <button type="button" disabled={busy} onClick={() => setPaused(false)}
+            className="flex items-center gap-1 rounded-md border border-green-300 px-2 py-2 text-xs font-medium text-green-800 disabled:opacity-50"
+            data-testid="mi-whatsapp-auto-resume-btn"><Play size={13} /> Retomar automático</button>
+        ) : (
+          <button type="button" disabled={busy} onClick={() => setPaused(true)}
+            className="flex items-center gap-1 rounded-md border border-amber-300 px-2 py-2 text-xs font-medium text-amber-800 disabled:opacity-50"
+            data-testid="mi-whatsapp-auto-pause-btn"><Pause size={13} /> Pausar automático</button>
+        )}
+        <button type="button" onClick={load} aria-label="Atualizar WhatsApp"
+          className="rounded-md border border-gray-200 px-2 py-2 text-xs text-gray-600"
+          data-testid="mi-whatsapp-auto-refresh-btn"><RefreshCw size={13} /></button>
+      </div>
+      {auto.conversations.length > 0 && (
+        <div className="space-y-1.5" data-testid="mi-whatsapp-conversations">
+          <p className="text-[11px] font-semibold text-gray-500">Conversas recentes</p>
+          {auto.conversations.slice(0, 10).map(conv => (
+            <div key={conv.id || conv.phone} className="flex items-center gap-2 rounded-lg border border-gray-200 px-2.5 py-2"
+              data-testid={`mi-whatsapp-conversation-${conv.phone || conv.id}`}>
+              <div className="flex-1 min-w-0">
+                <p className="text-xs font-medium text-gray-800 truncate">{conv.name || conv.phone || 'Contato'}</p>
+                <p className="text-[10px] text-gray-500">
+                  {WHATSAPP_CONV_STATE_LABEL[conv.state] || conv.state}
+                  {conv.os_number ? ` · OS ${conv.os_number}` : ''}
+                  {conv.paused ? ' · pausada' : ''}
+                </p>
+              </div>
+              <button type="button" disabled={busy} onClick={() => pauseConversation(conv)}
+                className="shrink-0 rounded border border-gray-200 px-2 py-1 text-[11px] text-gray-700 disabled:opacity-50"
+                data-testid={`mi-whatsapp-conversation-pause-${conv.phone || conv.id}`}>
+                {conv.paused ? 'Retomar' : 'Pausar'}
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+};
+
+// --- Tarefas em segundo plano (celular) ----------------------------------------
+// Enviar e fechar a tela não perde nada: a execução continua no servidor/PC,
+// o resultado chega no chat + push, e ao reabrir as tarefas aparecem aqui
+// com aprovar/continuar/finalizar pelo celular.
+const BackgroundTasksSection = ({ tasks, onSafetyDecision, onContinueTask, onFinishTask, onRefresh }) => {
+  const summary = summarizeTasks(tasks);
+  return (
+    <div className="space-y-2" data-testid="mi-background-tasks-panel">
+      <p className="text-[11px] text-gray-500">
+        Pode fechar a tela depois de pedir: a tarefa continua em segundo plano
+        (servidor/nuvem ou PC pareado, sem .bat no celular) e o resultado chega
+        no chat e por notificação. Ao reabrir, ela aparece aqui.
+      </p>
+      {summary.active === 0 && (
+        <p className="text-xs text-gray-500" data-testid="mi-background-tasks-empty">
+          Nenhuma tarefa em andamento agora.
+        </p>
+      )}
+      {summary.activeTasks.map(task => {
+        const buttons = taskButtons(task);
+        return (
+          <div key={task.id} className="rounded-lg border border-gray-200 px-2.5 py-2 space-y-1"
+            data-testid={`mi-background-task-${task.id}`}>
+            <p className="text-xs font-medium text-gray-800 line-clamp-2">
+              {task.summary || task.task || 'Tarefa da MI'}
+            </p>
+            <p className="text-[10px] text-gray-500">
+              <span data-testid={`mi-background-task-status-${task.id}`}>{taskStatusLabel(task)}</span>
+              {task.executor ? ` · ${task.executor === 'cloud' ? 'nuvem' : 'PC local'}` : ''}
+              {task.checkpoint?.progress ? ` · ${task.checkpoint.progress}` : ''}
+            </p>
+            <div className="flex flex-wrap gap-1">
+              {buttons.approve && (
+                <button type="button" onClick={() => onSafetyDecision(task.id, 'approve')}
+                  className="rounded px-2 py-1 text-[11px] text-white" style={{ background: NAVY }}
+                  data-testid={`mi-background-approve-${task.id}`}>Aprovar</button>
+              )}
+              {buttons.deny && (
+                <button type="button" onClick={() => onSafetyDecision(task.id, 'deny')}
+                  className="rounded border border-gray-300 px-2 py-1 text-[11px] text-gray-700"
+                  data-testid={`mi-background-deny-${task.id}`}>Negar</button>
+              )}
+              {buttons.continue && (
+                <button type="button" onClick={() => onContinueTask(task.id)}
+                  className="rounded px-2 py-1 text-[11px] text-white" style={{ background: NAVY }}
+                  data-testid={`mi-background-continue-${task.id}`}>Continuar de onde parou</button>
+              )}
+              {buttons.finish && (
+                <button type="button" onClick={() => onFinishTask(task.id)}
+                  className="rounded border border-gray-300 px-2 py-1 text-[11px] text-gray-700"
+                  data-testid={`mi-background-finish-${task.id}`}>Finalizar tarefa</button>
+              )}
+            </div>
+          </div>
+        );
+      })}
+      <button type="button" onClick={onRefresh} className="text-[11px] text-gray-500 hover:text-gray-800"
+        data-testid="mi-background-tasks-refresh-btn">Atualizar tarefas</button>
+    </div>
+  );
+};
+
+// Painel de ferramentas: recolhido por padrão, scroll interno quando
+// aberto; no celular é gaveta sobre o chat.
+const ToolsPanel = ({ auth, agentStatus, pairCode, bgTasks, onClose, onPair,
+  onDownloadAgent, onRefreshAgent, onSafetyDecision, onRevokeDevice,
+  onOpenVault, onContinueTask, onFinishTask, onConnectWhatsApp, onRefreshTasks }) => (
+  <aside className="absolute inset-y-0 right-0 z-30 flex w-80 max-w-[88vw] shrink-0 flex-col border-l border-gray-200 bg-gray-50 shadow-xl md:static md:shadow-none"
+    data-testid="mi-tools-panel" data-open="true" aria-label="Ferramentas da MI">
+    <div className="flex items-center gap-2 border-b border-gray-200 bg-white px-3 py-2.5">
+      <SlidersHorizontal size={15} style={{ color: NAVY }} />
+      <h2 className="flex-1 text-sm font-semibold text-gray-900">Ferramentas</h2>
+      <button onClick={onClose} aria-label="Recolher ferramentas"
+        className="p-1.5 text-gray-400 hover:text-gray-700" data-testid="mi-tools-close-btn">
+        <X size={16} />
+      </button>
+    </div>
+    <div className="flex-1 min-h-0 space-y-3 overflow-y-auto p-3" data-testid="mi-tools-scroll">
+      <ToolsSection title="Tarefas em segundo plano" testId="mi-tools-section-tasks"
+        icon={<Clock size={14} style={{ color: NAVY }} />} defaultOpen>
+        <BackgroundTasksSection tasks={bgTasks} onSafetyDecision={onSafetyDecision}
+          onContinueTask={onContinueTask} onFinishTask={onFinishTask} onRefresh={onRefreshTasks} />
+      </ToolsSection>
+
+      <ToolsSection title="WhatsApp Web" testId="mi-tools-section-whatsapp"
+        icon={<MessageCircle size={14} className="text-green-700" />}>
+        <WhatsAppAutoSection auth={auth} agentStatus={agentStatus} onConnectWhatsApp={onConnectWhatsApp} />
+      </ToolsSection>
+
+      <ToolsSection title="Memória da MI" testId="mi-tools-section-memory"
+        icon={<Brain size={14} style={{ color: NAVY }} />}>
+        <MemorySection auth={auth} />
+      </ToolsSection>
+
+      <ToolsSection title="Notificações" testId="mi-tools-section-notifications"
+        icon={<Bell size={14} style={{ color: NAVY }} />}>
+        <NotificationsSection auth={auth} />
+      </ToolsSection>
+
+      <ToolsSection title="Agente local e pareamento" testId="mi-tools-section-agent"
+        icon={<Download size={14} style={{ color: NAVY }} />}>
+        <div className="space-y-2" data-testid="mi-local-agent-panel">
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-xs font-semibold text-gray-800">Agente local MI</p>
+            <span className={agentStatus?.connected ? 'text-[10px] font-medium text-green-700' : 'text-[10px] font-medium text-gray-500'}>
+              {agentStatus?.connected ? 'Conectado' : 'Desconectado'}
+            </span>
+          </div>
+          <p className="text-[11px] text-gray-500">Após a instalação única, funciona em segundo plano e não depende da aba do navegador.</p>
+          {pairCode && <div className="rounded-md bg-gray-50 border border-dashed border-gray-300 p-2 text-center">
+            <p className="text-[10px] text-gray-500">Código válido por 5 minutos</p>
+            <p className="text-xl font-bold tracking-[0.25em] text-gray-900">{pairCode}</p>
+          </div>}
+          <button onClick={onPair} className="w-full rounded-md px-2 py-2 text-xs font-medium text-white" style={{ background: NAVY }} data-testid="mi-local-agent-pair-btn">
+            Gerar código de pareamento
+          </button>
+          <button onClick={onDownloadAgent} className="w-full flex items-center justify-center gap-1 rounded-md border border-gray-200 px-2 py-2 text-xs text-gray-700" data-testid="mi-local-agent-download-btn">
+            <Download size={13} /> Baixar agente Windows
+          </button>
+          <button onClick={onRefreshAgent} className="w-full text-[10px] text-gray-500 hover:text-gray-800">Atualizar conexão</button>
+          {(agentStatus?.devices || []).map(device => (
+            <div key={device.id} className="border-t border-gray-100 pt-2 text-[10px] text-gray-500" data-testid={`mi-agent-device-${device.id}`}>
+              {device.name} · {device.active ? 'Ativo' : 'Revogado'}
+              {device.agent_version ? ` · v${device.agent_version}` : ''}
+              {device.active && <button onClick={() => onRevokeDevice(device.id)} className="ml-2 text-red-600 underline">Revogar</button>}
+              {device.browser_session?.open ? (
+                <p className="text-green-700 break-all" data-testid="mi-browser-session-open">
+                  Navegador da MI aberto e mantido aberto
+                  {device.browser_session.url ? `: ${device.browser_session.url}` : ''}
+                </p>
+              ) : (
+                <p data-testid="mi-browser-session-closed">
+                  Navegador da MI fechado
+                  {device.browser_session?.last_close_reason
+                    ? ` (${device.browser_session.last_close_reason})` : ''}
+                  ; ele reabre na próxima tarefa, já no perfil logado.
+                </p>
+              )}
+              {device.agent_outdated && (
+                <p className="text-amber-700 font-medium" data-testid="mi-agent-outdated">
+                  Agente desatualizado: esta versão fecha o navegador ao fim
+                  da tarefa. Atualize para a v{device.min_agent_version || agentStatus?.min_agent_version || '2.3.0'} ou mais nova.
+                </p>
+              )}
+            </div>
+          ))}
+          {(agentStatus?.resumable_tasks || []).map(task => (
+            <div key={task.id} className="border-t border-blue-200 pt-2 space-y-1" data-testid={`mi-agent-resumable-${task.id}`}>
+              <p className="text-[10px] font-semibold text-blue-800">Tarefa pausada com progresso salvo</p>
+              <p className="text-[10px] text-gray-600 line-clamp-2">{task.summary || task.task}</p>
+              {task.checkpoint?.progress && (
+                <p className="text-[10px] text-gray-500" data-testid="mi-task-progress">{task.checkpoint.progress}</p>
+              )}
+              <div className="flex gap-1">
+                <button onClick={() => onContinueTask(task.id)}
+                  className="flex-1 rounded px-2 py-1 text-[10px] text-white" style={{ background: NAVY }}
+                  data-testid={`mi-agent-resume-${task.id}`}>
+                  Continuar de onde parou
+                </button>
+                <button onClick={() => onFinishTask(task.id)}
+                  className="flex-1 rounded border border-gray-300 px-2 py-1 text-[10px] text-gray-700"
+                  data-testid={`mi-agent-finish-${task.id}`}>
+                  Finalizar tarefa
+                </button>
+              </div>
+            </div>
+          ))}
+          {(agentStatus?.pending_approvals || []).map(task => (
+            <div key={task.id} className="border-t border-amber-200 pt-2 space-y-1" data-testid={`mi-agent-safety-${task.id}`}>
+              <p className="text-[10px] font-semibold text-amber-800">
+                {isWhatsAppSendApproval(task)
+                  ? 'A MI quer enviar uma mensagem no WhatsApp'
+                  : isVaultFillApproval(task)
+                    ? 'A MI quer usar uma credencial do cofre'
+                    : isLoginWait(task)
+                      ? 'Aguardando você entrar no navegador'
+                      : 'Aprovação de segurança necessária'}
+              </p>
+              <p className="text-[10px] text-gray-600 line-clamp-3">
+                {(task.pending_safety_checks || []).find(check => check?.message)?.message
+                  || task.task || task.title || task.summary || task.message
+                  || (isVaultFillApproval(task)
+                    ? 'Preencher o login com a credencial guardada no cofre, sem mostrar a senha.'
+                    : 'Conclua o login no navegador do agente local e confirme para a MI continuar.')}
+              </p>
+              {((task.pending_safety_checks || []).find(check => check?.domain || check?.host)?.domain
+                || task.domain || task.url) && (
+                <p className="text-[10px] text-gray-500 break-all">
+                  {(task.pending_safety_checks || []).find(check => check?.domain || check?.host)?.domain || task.domain || task.url}
+                </p>
+              )}
+              {isVaultFillApproval(task) && <VaultApprovalCredential task={task} />}
+              {isWhatsAppSendApproval(task) && <WhatsAppApprovalDetail task={task} />}
+              {isLoginWait(task) ? (
+                <div className="flex gap-1">
+                  <button onClick={() => onContinueTask(task.id)} className="flex-1 rounded px-2 py-1 text-[10px] text-white" style={{ background: NAVY }} data-testid={`mi-agent-continue-${task.id}`}>Já entrei, continuar</button>
+                  <button onClick={() => onFinishTask(task.id)} className="flex-1 rounded border border-gray-300 px-2 py-1 text-[10px] text-gray-700" data-testid={`mi-agent-finish-${task.id}`}>Finalizar tarefa</button>
+                </div>
+              ) : (
+                <div className="flex gap-1">
+                  <button onClick={() => onSafetyDecision(task.id, 'approve')} className="flex-1 rounded px-2 py-1 text-[10px] text-white" style={{ background: NAVY }} data-testid={`mi-agent-approve-${task.id}`}>{isWhatsAppSendApproval(task) ? 'Enviar mensagem' : isVaultFillApproval(task) ? 'Autorizar uso do cofre' : 'Aprovar etapa'}</button>
+                  <button onClick={() => onSafetyDecision(task.id, 'deny')} className="flex-1 rounded border border-gray-200 px-2 py-1 text-[10px] text-gray-600" data-testid={`mi-agent-deny-${task.id}`}>Negar</button>
+                  <button onClick={() => onFinishTask(task.id)} className="flex-1 rounded border border-gray-300 px-2 py-1 text-[10px] text-gray-700" data-testid={`mi-agent-finish-${task.id}`}>Finalizar tarefa</button>
+                </div>
+              )}
+            </div>
+          ))}
+          {(agentStatus?.waiting_user || [])
+            .filter(task => !(agentStatus?.pending_approvals || []).some(p => p.id === task.id))
+            .map(task => (
+              <div key={task.id} className="border-t border-amber-200 pt-2 space-y-1" data-testid={`mi-agent-waiting-${task.id}`}>
+                <p className="text-[10px] font-semibold text-amber-800">
+                  {task.pause_reason === 'whatsapp_qr'
+                    ? 'WhatsApp Web aguardando QR code'
+                    : task.pause_reason === 'login' || task.kind === 'login_session'
+                      ? 'Aguardando você entrar no navegador'
+                      : 'Tarefa pausada — navegador continua aberto'}
+                </p>
+                <p className="text-[10px] text-gray-600 line-clamp-2">
+                  {task.summary || task.task || 'Faça o login (e MFA/CAPTCHA, se pedir) na janela do agente local e confirme para a MI continuar.'}
+                </p>
+                {task.checkpoint?.progress && (
+                  <p className="text-[10px] text-gray-500" data-testid="mi-task-progress">{task.checkpoint.progress}</p>
+                )}
+                {task.url && <p className="text-[10px] text-gray-500 break-all">{task.url}</p>}
+                <div className="flex gap-1">
+                  <button onClick={() => onContinueTask(task.id)} disabled={!!task.resume_requested}
+                    className="flex-1 rounded px-2 py-1 text-[10px] text-white disabled:opacity-50" style={{ background: NAVY }}
+                    data-testid={`mi-agent-continue-${task.id}`}>
+                    {task.resume_requested ? 'Continuando…'
+                      : (task.pause_reason === 'login' || task.kind === 'login_session' || task.pause_reason === 'whatsapp_qr')
+                        ? 'Já entrei, continuar' : 'Continuar de onde parou'}
+                  </button>
+                  <button onClick={() => onFinishTask(task.id)}
+                    className="flex-1 rounded border border-gray-300 px-2 py-1 text-[10px] text-gray-700"
+                    data-testid={`mi-agent-finish-${task.id}`}>
+                    Finalizar tarefa
+                  </button>
+                </div>
+              </div>
+            ))}
+        </div>
+      </ToolsSection>
+
+      <button onClick={onOpenVault} className="w-full flex items-center justify-center gap-1.5 rounded-xl border border-gray-200 bg-white px-2 py-2.5 text-xs font-medium text-gray-700 hover:border-gray-400" data-testid="mi-vault-open-btn">
         <KeyRound size={13} style={{ color: NAVY }} /> Cofre de credenciais
       </button>
     </div>
   </aside>
 );
+
+// Tela cheia de conversa por voz: contínua por padrão (sem botão de
+// conversa contínua), X encerra, mensagens seguem no histórico do chat.
+const VoiceOverlay = ({ voice, caps, messages, onClose, onRetry }) => {
+  const status = voice.status;
+  const recent = messages.slice(-4);
+  const orbClass = status === VOICE_STATUS.LISTENING
+    ? 'animate-pulse' : status === VOICE_STATUS.SPEAKING ? 'animate-pulse' : '';
+  return (
+    <div className="fixed inset-0 z-50 flex flex-col text-white"
+      style={{ background: `linear-gradient(160deg, ${NAVY} 0%, #101a5c 55%, #0a0f38 100%)` }}
+      data-testid="mi-voice-overlay" role="dialog" aria-label="Conversa por voz com a MI">
+      <div className="flex items-center justify-between p-4">
+        <span className="text-sm font-semibold tracking-wide">MI · conversa por voz</span>
+        <button type="button" onClick={onClose} aria-label="Encerrar conversa por voz"
+          className="flex h-10 w-10 items-center justify-center rounded-full bg-white/10 hover:bg-white/20"
+          data-testid="mi-voice-close-btn">
+          <X size={20} />
+        </button>
+      </div>
+      <div className="flex flex-1 min-h-0 flex-col items-center justify-center gap-5 px-6 text-center">
+        {!caps.recognition ? (
+          <div className="max-w-md space-y-3" data-testid="mi-voice-unsupported">
+            <Mic size={40} className="mx-auto opacity-70" />
+            <p className="text-lg font-semibold">Voz não suportada neste navegador</p>
+            <p className="text-sm text-white/80">
+              Use o Chrome ou o Edge (desktop ou Android) para falar com a MI.
+              O chat por texto funciona normalmente — feche no X e continue por aqui.
+            </p>
+          </div>
+        ) : (
+          <>
+            <div className="relative flex h-40 w-40 items-center justify-center" data-testid="mi-voice-indicator" data-status={status}>
+              <span className={`absolute inset-0 rounded-full ${orbClass}`}
+                style={{ background: status === VOICE_STATUS.LISTENING ? RED : 'rgba(255,255,255,0.16)', opacity: status === VOICE_STATUS.SPEAKING ? 0.35 : 0.9 }} />
+              <span className="absolute inset-5 rounded-full bg-white/10" />
+              {status === VOICE_STATUS.THINKING
+                ? <Loader2 size={44} className="relative animate-spin" />
+                : status === VOICE_STATUS.SPEAKING
+                  ? <Volume2 size={44} className="relative" />
+                  : <Mic size={44} className="relative" />}
+            </div>
+            <p className="text-xl font-semibold" data-testid="mi-voice-overlay-status">
+              {status === VOICE_STATUS.LISTENING ? 'Ouvindo… pode falar'
+                : status === VOICE_STATUS.THINKING ? 'Pensando…'
+                  : status === VOICE_STATUS.SPEAKING ? 'Falando… fale por cima para interromper'
+                    : status === VOICE_STATUS.ERROR ? 'Não consegui usar o microfone'
+                      : 'Toque em falar para começar'}
+            </p>
+            {voice.interimTranscript && (
+              <p className="max-w-md text-sm text-white/85" data-testid="mi-voice-interim">“{voice.interimTranscript}”</p>
+            )}
+            {status === VOICE_STATUS.ERROR && (
+              <button type="button" onClick={onRetry}
+                className="rounded-full bg-white px-4 py-2 text-sm font-medium" style={{ color: NAVY }}
+                data-testid="mi-voice-retry-btn">Tentar de novo</button>
+            )}
+            <p className="max-w-md text-xs text-white/70">
+              Conversa contínua: a MI ouve, responde e volta a ouvir sozinha.
+              Pode interromper falando por cima. Encerre no X — as mensagens
+              ficam no histórico do chat. Só a transcrição é enviada; a MI não grava áudio.
+              {!caps.synthesis && ' Este navegador transcreve, mas não lê a resposta em voz alta.'}
+            </p>
+          </>
+        )}
+      </div>
+      {recent.length > 0 && (
+        <div className="mx-auto w-full max-w-2xl space-y-1.5 overflow-y-auto px-4 pb-5 max-h-[28vh]" data-testid="mi-voice-recent">
+          {recent.map(m => (
+            <p key={m.id} className={`text-sm ${m.role === 'user' ? 'text-right text-white' : 'text-white/85'}`}>
+              <span className="font-semibold">{m.role === 'user' ? 'Você: ' : 'MI: '}</span>
+              {String(m.content || '').slice(0, 220)}
+            </p>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+};
 
 const EmptyState = ({ onPick }) => (
   <div className="h-full flex flex-col items-center justify-center text-center px-4" data-testid="mi-empty-state">
@@ -874,7 +1516,12 @@ export default function MiPage() {
   const [streamText, setStreamText] = useState('');
   const [attachments, setAttachments] = useState([]); // até 10 por mensagem
   const [uploading, setUploading] = useState(false);
-  const [histOpen, setHistOpen] = useState(false);
+  const [histOpen, setHistOpen] = useState(() =>
+    typeof window === 'undefined' || window.innerWidth >= 768);
+  // Painel de ferramentas RECOLHIDO por padrão: o histórico é a área principal.
+  const [toolsOpen, setToolsOpen] = useState(false);
+  const [bgTasks, setBgTasks] = useState([]);
+  const [voiceOpen, setVoiceOpen] = useState(false);
   const [agentStatus, setAgentStatus] = useState({ connected: false, devices: [] });
   const [pairCode, setPairCode] = useState("");
   const [vaultOpen, setVaultOpen] = useState(false);
@@ -900,6 +1547,9 @@ export default function MiPage() {
   const sendRef = useRef(null);
   const dispatchVoiceRef = useRef(null);
   const synthesisWarnedRef = useRef(false);
+  const speechQueueRef = useRef(0); // frases TTS enfileiradas/falando
+  const streamSpeechRef = useRef(null); // TTS por frases do streaming
+  const sendingRef = useRef(false);
 
   const stopRecognition = useCallback(() => {
     if (restartTimerRef.current) { clearTimeout(restartTimerRef.current); restartTimerRef.current = null; }
@@ -908,7 +1558,9 @@ export default function MiPage() {
 
   const cancelSpeech = useCallback(() => {
     utteranceIdRef.current += 1; // invalida onend da fala interrompida
+    speechQueueRef.current = 0;
     spokenTextRef.current = '';
+    if (streamSpeechRef.current) streamSpeechRef.current.cancelled = true;
     try { window.speechSynthesis?.cancel(); } catch { /* sem síntese */ }
   }, []);
 
@@ -970,6 +1622,34 @@ export default function MiPage() {
     }
   }, []);
 
+  // Enfileira uma frase no TTS sem cancelar as anteriores: é assim que a
+  // resposta do streaming é falada frase a frase, com baixa latência.
+  // SPEECH_ENDED só dispara quando a fila esvazia E o stream terminou.
+  const enqueueSentence = useCallback((sentence) => {
+    const spoken = String(sentence || '').trim();
+    if (!spoken || !voiceCaps.synthesis) return;
+    const utterance = new SpeechSynthesisUtterance(spoken);
+    utterance.lang = 'pt-BR';
+    const voicePtBr = pickPtBrVoice(window.speechSynthesis.getVoices?.() || []);
+    if (voicePtBr) utterance.voice = voicePtBr;
+    utterance.rate = 1.02;
+    spokenTextRef.current = `${spokenTextRef.current} ${spoken}`.trim();
+    const id = utteranceIdRef.current;
+    speechQueueRef.current += 1;
+    const finish = () => {
+      if (utteranceIdRef.current !== id) return; // interrompida (barge-in/X)
+      speechQueueRef.current = Math.max(0, speechQueueRef.current - 1);
+      const stream = streamSpeechRef.current;
+      if (speechQueueRef.current === 0 && (!stream || stream.finished)) {
+        spokenTextRef.current = '';
+        dispatchVoiceRef.current?.({ type: 'SPEECH_ENDED' });
+      }
+    };
+    utterance.onend = finish;
+    utterance.onerror = finish;
+    window.speechSynthesis.speak(utterance);
+  }, [voiceCaps.synthesis]);
+
   const speakText = useCallback((text) => {
     const spoken = summarizeForSpeech(text);
     if (!spoken || !voiceCaps.synthesis) {
@@ -980,23 +1660,10 @@ export default function MiPage() {
       dispatchVoiceRef.current?.({ type: 'SPEECH_ENDED' });
       return;
     }
-    try { window.speechSynthesis.cancel(); } catch { /* segue */ }
-    const utterance = new SpeechSynthesisUtterance(spoken);
-    utterance.lang = 'pt-BR';
-    const voicePtBr = pickPtBrVoice(window.speechSynthesis.getVoices?.() || []);
-    if (voicePtBr) utterance.voice = voicePtBr;
-    utterance.rate = 1.02;
-    spokenTextRef.current = spoken;
-    const id = ++utteranceIdRef.current;
-    const finish = () => {
-      if (utteranceIdRef.current !== id) return; // fala interrompida/substituída
-      spokenTextRef.current = '';
-      dispatchVoiceRef.current?.({ type: 'SPEECH_ENDED' });
-    };
-    utterance.onend = finish;
-    utterance.onerror = finish;
-    window.speechSynthesis.speak(utterance);
-  }, [voiceCaps.synthesis]);
+    // Primeira frase do streaming já entra na fila; as seguintes são
+    // enfileiradas pelo tryStreamChat. Fora do streaming, fala o resumo.
+    enqueueSentence(spoken);
+  }, [voiceCaps.synthesis, enqueueSentence]);
 
   const dispatchVoice = useCallback((action) => {
     const { state: next, effects } = voiceReducer(voiceRef.current, action);
@@ -1009,23 +1676,41 @@ export default function MiPage() {
       else if (effect.type === 'speak') speakText(effect.text);
       else if (effect.type === 'send') {
         (async () => {
+          // Barge-in durante o streaming anterior: espera ele terminar
+          // para não perder o comando falado por cima.
+          for (let i = 0; i < 240 && sendingRef.current; i += 1) {
+            await new Promise(r => setTimeout(r, 500));
+          }
+          streamSpeechRef.current = { buffer: '', spoken: 0, finished: false, cancelled: false };
           const result = sendRef.current ? await sendRef.current(effect.text) : null;
+          const stream = streamSpeechRef.current;
           if (result?.content) {
             const pending = (result.actions || []).some(a => a.status === 'pending');
-            dispatchVoiceRef.current?.({
-              type: 'RESPONSE',
-              // Aviso primeiro: não some no resumo de respostas longas.
-              text: pending
-                ? `Há uma ação aguardando sua confirmação na tela. ${result.content}`
-                : result.content,
-            });
+            if (stream && stream.spoken > 0 && !stream.cancelled) {
+              // Já falou frase a frase durante o streaming.
+              if (pending) enqueueSentence('Há uma ação aguardando sua confirmação na tela.');
+              stream.finished = true;
+              if (speechQueueRef.current === 0) {
+                dispatchVoiceRef.current?.({ type: 'SPEECH_ENDED' });
+              }
+            } else {
+              if (stream) stream.finished = true;
+              dispatchVoiceRef.current?.({
+                type: 'RESPONSE',
+                // Aviso primeiro: não some no resumo de respostas longas.
+                text: pending
+                  ? `Há uma ação aguardando sua confirmação na tela. ${result.content}`
+                  : result.content,
+              });
+            }
           } else {
+            if (stream) stream.finished = true;
             dispatchVoiceRef.current?.({ type: 'SEND_FAILED' });
           }
         })();
       }
     }
-  }, [startRecognition, stopRecognition, cancelSpeech, speakText]);
+  }, [startRecognition, stopRecognition, cancelSpeech, speakText, enqueueSentence]);
 
   useEffect(() => { dispatchVoiceRef.current = dispatchVoice; }, [dispatchVoice]);
 
@@ -1044,12 +1729,21 @@ export default function MiPage() {
     try { window.speechSynthesis?.cancel(); } catch { /* sem síntese */ }
   }, []);
 
+  // Microfone abre a tela cheia de voz e já entra ouvindo (contínua por
+  // padrão, sem botão de conversa contínua). Sem suporte, o overlay
+  // mostra o fallback claro. Só o X encerra.
   const toggleVoice = () => {
-    if (!voiceCaps.recognition) {
-      toast.info('Voz não suportada neste navegador. Use o Chrome ou o Edge para falar com a MI.');
-      return;
+    setVoiceOpen(true);
+    if (!voiceCaps.recognition) return;
+    if (voiceRef.current.status === VOICE_STATUS.IDLE
+      || voiceRef.current.status === VOICE_STATUS.ERROR) {
+      dispatchVoice({ type: 'ACTIVATE' });
     }
-    dispatchVoice({ type: 'TOGGLE' });
+  };
+
+  const closeVoice = () => {
+    dispatchVoice({ type: 'DEACTIVATE' });
+    setVoiceOpen(false);
   };
 
   const MAX_ATTACHMENTS = 10;
@@ -1141,7 +1835,7 @@ export default function MiPage() {
         ...auth(), params: { decision }
       });
       toast.success(decision === "approve" ? "Etapa autorizada. O agente retomará a tarefa." : "Etapa negada. A tarefa foi pausada.");
-      refreshAgent();
+      refreshAgent(); refreshTasks();
     } catch (e) {
       toast.error(e?.response?.data?.detail || "Não foi possível registrar a decisão.");
     }
@@ -1240,11 +1934,19 @@ export default function MiPage() {
     return () => { active = false; if (timer) clearInterval(timer); };
   }, [localTaskIdsKey, activeId, auth]);
 
+  const refreshTasks = useCallback(async () => {
+    try {
+      const res = await axios.get(`${API}/mi/tasks`, auth());
+      setBgTasks(res.data?.tasks || []);
+    } catch { /* tarefas são informativas; não quebram o chat */ }
+  }, [auth]);
+
   useEffect(() => {
     refreshAgent();
-    const timer = setInterval(refreshAgent, 15000);
+    refreshTasks();
+    const timer = setInterval(() => { refreshAgent(); refreshTasks(); }, 15000);
     return () => clearInterval(timer);
-  }, [refreshAgent]);
+  }, [refreshAgent, refreshTasks]);
   useEffect(() => { endRef.current?.scrollIntoView({ behavior: 'smooth' }); }, [messages, sending, progress]);
 
   useEffect(() => {
@@ -1263,6 +1965,7 @@ export default function MiPage() {
 
   const selectConv = async (id) => {
     dispatchVoice({ type: 'DEACTIVATE' });
+    setVoiceOpen(false);
     setProgress(null);
     setProgressRunId(null);
     setActiveId(id);
@@ -1270,7 +1973,7 @@ export default function MiPage() {
     catch { toast.error('Erro ao carregar conversa'); }
   };
 
-  const newConv = () => { dispatchVoice({ type: 'DEACTIVATE' }); setActiveId(null); setMessages([]); setProgress(null); setProgressRunId(null); };
+  const newConv = () => { dispatchVoice({ type: 'DEACTIVATE' }); setVoiceOpen(false); setActiveId(null); setMessages([]); setProgress(null); setProgressRunId(null); };
 
   const deleteConv = async (id) => {
     await axios.delete(`${API}/mi/conversations/${id}`, auth()).catch(() => {});
@@ -1286,6 +1989,7 @@ export default function MiPage() {
     if (voiceRef.current.status === VOICE_STATUS.LISTENING
       || voiceRef.current.status === VOICE_STATUS.SPEAKING) {
       dispatchVoice({ type: 'DEACTIVATE' });
+      setVoiceOpen(false);
     }
     setInput('');
     const atts = attachments;
@@ -1295,6 +1999,7 @@ export default function MiPage() {
     setProgress({ id: requestId, status: 'running', stage: 'received', label: 'Solicitação recebida', events: [{ stage: 'received', label: 'Solicitação recebida', detail: 'A MI recebeu sua mensagem.', at: new Date().toISOString() }] });
     setMessages(prev => [...prev, { id: `tmp-${Date.now()}`, role: 'user', content: msg || `(${atts.length} arquivo(s) anexado(s))`, attachments: atts }]);
     setSending(true);
+    sendingRef.current = true;
     setStreamText('');
     try {
       // Streaming completo: todas as rotas (simples, dados/ferramentas,
@@ -1315,8 +2020,10 @@ export default function MiPage() {
       return null;
     } finally {
       setSending(false);
+      sendingRef.current = false;
       setProgressRunId(null);
       setStreamText('');
+      refreshTasks();
     }
   };
 
@@ -1348,13 +2055,44 @@ export default function MiPage() {
         if (!dataLine) continue;
         const data = JSON.parse(dataLine.slice(5).trim());
         const event = eventLine ? eventLine.slice(6).trim() : '';
-        if (event === 'text.delta') setStreamText(prev => prev + (data.text || ''));
+        if (event === 'text.delta') {
+          setStreamText(prev => prev + (data.text || ''));
+          // Voz: fala frase a frase conforme o texto chega (baixa
+          // latência), sem esperar a resposta inteira.
+          const stream = streamSpeechRef.current;
+          const voiceStatus = voiceRef.current.status;
+          if (stream && !stream.cancelled && voiceCaps.synthesis
+            && (voiceStatus === VOICE_STATUS.THINKING
+              || voiceStatus === VOICE_STATUS.SPEAKING)) {
+            stream.buffer += data.text || '';
+            const { sentences, rest } = splitSpeechSentences(stream.buffer);
+            stream.buffer = rest;
+            sentences.forEach(sentence => {
+              stream.spoken += 1;
+              if (stream.spoken === 1) {
+                // Primeira frase: entra em "falando" e arma o ouvido de
+                // barge-in (reconhecimento durante a fala).
+                dispatchVoiceRef.current?.({ type: 'RESPONSE', text: sentence });
+              } else {
+                enqueueSentence(sentence);
+              }
+            });
+          }
+        }
         else if (event === 'status' || event === 'tool.started' || event === 'tool.finished') {
           const label = data.label || (event === 'tool.started' ? `Consultando ${data.name || 'o sistema'}…` : null);
           if (label) setProgress(prev => ({ ...(prev || {}), id: requestId, status: 'running', label,
             events: [...(prev?.events || []), { stage: event, label, detail: data.detail || '', at: new Date().toISOString() }].slice(-40) }));
         }
-        else if (event === 'run.completed') completed = data;
+        else if (event === 'run.completed') {
+          completed = data;
+          const stream = streamSpeechRef.current;
+          if (stream && !stream.cancelled && stream.spoken > 0) {
+            const { sentences } = splitSpeechSentences(stream.buffer, { flush: true });
+            stream.buffer = '';
+            sentences.forEach(sentence => { stream.spoken += 1; enqueueSentence(sentence); });
+          }
+        }
         else if (event === 'run.failed') failed = data.cancelled ? 'Solicitação cancelada.' : (data.detail || 'Erro ao falar com a Mi');
       }
     }
@@ -1369,28 +2107,56 @@ export default function MiPage() {
   // O efeito "send" da voz sempre chama a versão mais recente do envio.
   sendRef.current = send;
 
+  const bgSummary = summarizeTasks(bgTasks);
+  const approvalsCount = (agentStatus?.pending_approvals || []).length;
+
   return (
     <DashboardLayout>
-      <div className="relative flex h-[calc(100vh-8rem)] lg:h-[calc(100vh-10rem)] rounded-xl border border-gray-200 overflow-hidden bg-gray-50" data-testid="mi-page">
-        {histOpen && <div className="md:hidden absolute inset-0 z-20 bg-black/30" onClick={() => setHistOpen(false)} data-testid="mi-history-backdrop" />}
-        <ConversationList convs={convs} activeId={activeId} mobileOpen={histOpen} agentStatus={agentStatus} pairCode={pairCode} onPair={createPairingCode} onDownloadAgent={downloadLocalAgent} onRefreshAgent={refreshAgent} onSafetyDecision={decideAgentSafety} onRevokeDevice={revokeAgentDevice}
-          onOpenVault={() => { setHistOpen(false); setVaultOpen(true); }} onContinueTask={continueAgentTask} onFinishTask={finishAgentTask}
-          onConnectWhatsApp={() => { setHistOpen(false); connectWhatsApp(); }}
-          onSelect={(id) => { setHistOpen(false); selectConv(id); }} onNew={() => { setHistOpen(false); newConv(); }} onDelete={deleteConv} />
-        <section className="flex-1 flex flex-col min-w-0">
-          <div className="p-2 border-b border-gray-200 bg-white flex items-center justify-between gap-2">
-            <button onClick={() => setHistOpen(o => !o)} className="md:hidden flex items-center gap-1.5 text-xs font-medium px-2 py-1.5 rounded-md border border-gray-200" style={{ color: NAVY }} data-testid="mi-history-toggle-btn"><MessageSquare size={14} /> Histórico ({convs.length})</button>
-            <span className="hidden md:block text-xs text-gray-500">Credenciais de login ficam no cofre, com aprovação a cada uso.</span>
-            <div className="flex items-center gap-3">
-              <button onClick={connectWhatsApp} className="flex items-center gap-1.5 text-xs font-medium px-2 py-1.5 rounded-md border border-green-200 text-green-800 hover:border-green-500" data-testid="mi-whatsapp-open-top-btn"><MessageCircle size={14} /> WhatsApp Web{agentStatus?.whatsapp?.state === 'connected' ? ' · conectado' : agentStatus?.whatsapp?.state === 'awaiting_qr' ? ' · aguardando QR' : ''}</button>
-              <button onClick={() => setVaultOpen(true)} className="flex items-center gap-1.5 text-xs font-medium px-2 py-1.5 rounded-md border border-gray-200 hover:border-gray-400" style={{ color: NAVY }} data-testid="mi-vault-open-top-btn"><KeyRound size={14} /> Cofre de credenciais</button>
-              <button onClick={newConv} className="md:hidden flex items-center gap-1 text-xs font-medium" style={{ color: NAVY }} data-testid="mi-new-conversation-mobile-btn"><Plus size={14} /> Nova conversa</button>
+      <div className="relative flex h-[calc(100dvh-8rem)] lg:h-[calc(100dvh-10rem)] min-h-[420px] rounded-xl border border-gray-200 overflow-hidden bg-gray-50" data-testid="mi-page">
+        {(histOpen || toolsOpen) && (
+          <div className="md:hidden absolute inset-0 z-20 bg-black/30"
+            onClick={() => { setHistOpen(false); setToolsOpen(false); }}
+            data-testid="mi-drawer-backdrop" />
+        )}
+        <ConversationList convs={convs} activeId={activeId} open={histOpen}
+          onClose={() => setHistOpen(false)}
+          onSelect={(id) => { if (window.innerWidth < 768) setHistOpen(false); selectConv(id); }}
+          onNew={() => { if (window.innerWidth < 768) setHistOpen(false); newConv(); }}
+          onDelete={deleteConv} />
+        <section className="flex-1 flex flex-col min-w-0 min-h-0" data-testid="mi-chat-main">
+          <div className="p-2 border-b border-gray-200 bg-white flex items-center gap-2 shrink-0">
+            <button onClick={() => setHistOpen(o => !o)} aria-expanded={histOpen}
+              className="flex items-center gap-1.5 text-xs font-medium px-2 py-1.5 rounded-md border border-gray-200" style={{ color: NAVY }}
+              data-testid="mi-history-toggle-btn"><PanelLeft size={14} /> <span className="hidden sm:inline">Conversas</span> ({convs.length})</button>
+            <span className="hidden lg:block text-xs text-gray-500 truncate">
+              Histórico é a área principal; ferramentas ficam recolhidas ao lado.
+            </span>
+            <div className="ml-auto flex items-center gap-2">
+              {(bgSummary.active > 0 || approvalsCount > 0) && (
+                <button onClick={() => setToolsOpen(true)}
+                  className="flex items-center gap-1.5 text-xs font-medium px-2 py-1.5 rounded-md border border-blue-200 bg-blue-50 text-blue-900"
+                  data-testid="mi-background-indicator">
+                  <Loader2 size={13} className={bgSummary.running > 0 ? 'animate-spin' : ''} />
+                  {approvalsCount + bgSummary.needsUser > 0
+                    ? `${approvalsCount + bgSummary.needsUser} aguardando você`
+                    : `${bgSummary.active} em segundo plano`}
+                </button>
+              )}
+              <button onClick={connectWhatsApp} className="hidden sm:flex items-center gap-1.5 text-xs font-medium px-2 py-1.5 rounded-md border border-green-200 text-green-800 hover:border-green-500" data-testid="mi-whatsapp-open-top-btn"><MessageCircle size={14} /> WhatsApp Web{agentStatus?.whatsapp?.state === 'connected' ? ' · conectado' : agentStatus?.whatsapp?.state === 'awaiting_qr' ? ' · aguardando QR' : ''}</button>
+              <button onClick={() => setToolsOpen(o => !o)} aria-expanded={toolsOpen}
+                className="flex items-center gap-1.5 text-xs font-medium px-2 py-1.5 rounded-md border border-gray-200 hover:border-gray-400" style={{ color: NAVY }}
+                data-testid="mi-tools-toggle-btn"><SlidersHorizontal size={14} /> Ferramentas</button>
+              <button onClick={newConv} className="md:hidden flex items-center gap-1 text-xs font-medium" style={{ color: NAVY }} data-testid="mi-new-conversation-mobile-btn"><Plus size={14} /> Nova</button>
             </div>
           </div>
-          <div className="flex-1 overflow-y-auto px-4 py-6" data-testid="mi-messages">
+          <div className="flex-1 min-h-0 overflow-y-auto px-4 py-6" data-testid="mi-messages" aria-label="Histórico da conversa">
             {messages.length === 0 ? <EmptyState onPick={send} /> : (
               <div className="max-w-3xl mx-auto space-y-5">
-                {messages.map(m => <Bubble key={m.id} m={m} onDecide={decide} />)}
+                {messages.map(m => (
+                  <Bubble key={m.id} m={m} onDecide={decide} sending={sending}
+                    onSuggested={(prompt) => send(prompt)}
+                    onOpenMemory={() => setToolsOpen(true)} />
+                ))}
                 {sending && (
                   <div className="flex gap-3" data-testid="mi-thinking">
                     <div className="w-8 h-8 rounded-full flex items-center justify-center text-white text-xs font-bold shrink-0" style={{ background: RED }}>Mi</div>
@@ -1399,9 +2165,12 @@ export default function MiPage() {
                         <p className="flex items-center gap-2 text-sm text-gray-500"><Loader2 size={15} className="animate-spin" style={{ color: RED }} /> Pensando…</p>
                       )}
                       {progress && <ProgressTimeline progress={progress} compact collapsed />}
+                      <p className="mt-2 text-[11px] text-gray-500" data-testid="mi-background-note">
+                        Pode fechar a tela: continua em segundo plano e avisa no chat e por notificação.
+                      </p>
                       <button type="button" data-testid="mi-cancel-btn"
                         onClick={() => fetch(`${API}/mi/chat/stream/${progressRunId}/cancel`, { method: 'POST', headers: { Authorization: `Bearer ${token}` } }).catch(() => {})}
-                        className="mt-2 text-xs font-medium text-gray-500 hover:text-red-600">Cancelar</button>
+                        className="mt-1 text-xs font-medium text-gray-500 hover:text-red-600">Cancelar</button>
                     </div>
                   </div>
                 )}
@@ -1412,7 +2181,7 @@ export default function MiPage() {
           </div>
           {[...(agentStatus?.resumable_tasks || []),
             ...(agentStatus?.waiting_user || [])].slice(0, 1).map(task => (
-            <div key={task.id} className="mx-3 mb-2 rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 flex flex-wrap items-center gap-2"
+            <div key={task.id} className="mx-3 mb-2 rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 flex flex-wrap items-center gap-2 shrink-0"
               data-testid="mi-pending-task-banner">
               <p className="text-xs text-blue-900 flex-1 min-w-[180px]">
                 Tarefa pendente{task.checkpoint?.progress ? ` (${task.checkpoint.progress})` : ''}: {(task.summary || task.task || '').slice(0, 120)}
@@ -1428,7 +2197,7 @@ export default function MiPage() {
           <form onSubmit={(e) => { e.preventDefault(); send(); }}
             onDragOver={e => e.preventDefault()}
             onDrop={e => { e.preventDefault(); uploadFiles(e.dataTransfer?.files); }}
-            className="p-3 border-t border-gray-200 bg-white">
+            className="p-3 border-t border-gray-200 bg-white shrink-0" data-testid="mi-composer">
             {attachments.length > 0 && (
               <div className="max-w-3xl mx-auto mb-2 space-y-1" data-testid="mi-attachments-list">
                 <p className="text-[11px] text-gray-500" data-testid="mi-attachments-counter">
@@ -1449,7 +2218,7 @@ export default function MiPage() {
             )}
             <div className="max-w-3xl mx-auto flex items-end gap-2 rounded-2xl border border-gray-300 px-3 py-2 focus-within:border-gray-500 transition-colors">
               <input ref={fileRef} type="file" multiple accept=".pdf,.docx,.xlsx,.txt,.csv,.md,.json,image/*" className="hidden" onChange={e => uploadFiles(e.target.files)} data-testid="mi-file-input" />
-              <button type="button" onClick={() => fileRef.current?.click()} disabled={uploading} className="w-9 h-9 rounded-full flex items-center justify-center text-gray-500 hover:bg-gray-100 transition-colors" data-testid="mi-attach-btn">
+              <button type="button" onClick={() => fileRef.current?.click()} disabled={uploading} className="w-9 h-9 rounded-full flex items-center justify-center text-gray-500 hover:bg-gray-100 transition-colors shrink-0" data-testid="mi-attach-btn">
                 {uploading ? <Loader2 size={16} className="animate-spin" /> : <Paperclip size={16} />}
               </button>
               <textarea
@@ -1459,59 +2228,49 @@ export default function MiPage() {
                 onPaste={e => { const f = e.clipboardData?.files; if (f?.length) { e.preventDefault(); uploadFiles(f); } }}
                 rows={1}
                 placeholder="Pergunte à Mi ou anexe até 10 arquivos (PDF, DOCX, XLSX, CSV, imagem...)"
-                className="flex-1 resize-none outline-none text-sm max-h-40 py-1.5 bg-transparent"
+                className="flex-1 min-w-0 resize-none outline-none text-sm max-h-40 py-1.5 bg-transparent"
                 data-testid="mi-input"
               />
               <button
                 type="button"
                 onClick={toggleVoice}
-                aria-pressed={voice.status !== VOICE_STATUS.IDLE && voice.status !== VOICE_STATUS.ERROR}
-                aria-label={voice.status === VOICE_STATUS.LISTENING ? 'Parar de ouvir' : voice.status === VOICE_STATUS.SPEAKING ? 'Interromper e falar' : 'Falar com a MI'}
+                aria-pressed={voiceOpen}
+                aria-label="Conversar por voz com a MI"
                 title={!voiceCaps.recognition
                   ? 'Voz não suportada neste navegador (use Chrome ou Edge)'
-                  : 'Conversar por voz. Só a transcrição é enviada; a MI não grava áudio.'}
-                className={`w-9 h-9 rounded-full flex items-center justify-center transition-colors ${voice.status === VOICE_STATUS.LISTENING ? 'text-white animate-pulse' : voice.status === VOICE_STATUS.SPEAKING || voice.status === VOICE_STATUS.THINKING ? 'text-white' : 'text-gray-500 hover:bg-gray-100'} ${!voiceCaps.recognition ? 'opacity-40' : ''}`}
+                  : 'Conversar por voz (contínua; encerre no X). Só a transcrição é enviada.'}
+                className={`w-9 h-9 rounded-full flex items-center justify-center transition-colors shrink-0 ${voice.status === VOICE_STATUS.LISTENING ? 'text-white animate-pulse' : voice.status === VOICE_STATUS.SPEAKING || voice.status === VOICE_STATUS.THINKING ? 'text-white' : 'text-gray-500 hover:bg-gray-100'} ${!voiceCaps.recognition ? 'opacity-40' : ''}`}
                 style={voice.status === VOICE_STATUS.LISTENING ? { background: RED } : voice.status === VOICE_STATUS.SPEAKING || voice.status === VOICE_STATUS.THINKING ? { background: NAVY } : undefined}
                 data-testid="mi-voice-btn"
               >
                 {voice.status === VOICE_STATUS.SPEAKING ? <Volume2 size={16} /> : voice.status === VOICE_STATUS.THINKING ? <Loader2 size={16} className="animate-spin" /> : <Mic size={16} />}
               </button>
-              <button type="submit" disabled={sending || (!input.trim() && attachments.length === 0)} className="w-9 h-9 rounded-full flex items-center justify-center text-white disabled:opacity-40 transition-opacity" style={{ background: RED }} data-testid="mi-send-btn">
+              <button type="submit" disabled={sending || (!input.trim() && attachments.length === 0)} className="w-9 h-9 rounded-full flex items-center justify-center text-white disabled:opacity-40 transition-opacity shrink-0" style={{ background: RED }} data-testid="mi-send-btn">
                 <Send size={16} />
               </button>
             </div>
-            <div className="max-w-3xl mx-auto mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-gray-500" data-testid="mi-voice-status">
-              {voiceCaps.recognition ? (
-                <>
-                  <span className="flex items-center gap-1.5 min-w-0">
-                    <span className={`w-2 h-2 rounded-full shrink-0 ${voice.status === VOICE_STATUS.LISTENING ? 'animate-pulse' : ''}`} style={{ background: voice.status === VOICE_STATUS.LISTENING ? RED : voice.status === VOICE_STATUS.SPEAKING || voice.status === VOICE_STATUS.THINKING ? NAVY : voice.status === VOICE_STATUS.ERROR ? '#d97706' : '#d1d5db' }} />
-                    <span className="truncate">
-                      {VOICE_STATUS_LABEL[voice.status]}
-                      {voice.status === VOICE_STATUS.LISTENING && voice.interimTranscript ? ` “${voice.interimTranscript}”` : ''}
-                    </span>
-                  </span>
-                  <label className="flex items-center gap-1.5 cursor-pointer select-none ml-auto">
-                    <input
-                      type="checkbox"
-                      checked={voice.continuous}
-                      onChange={e => dispatchVoice({ type: 'SET_CONTINUOUS', value: e.target.checked })}
-                      className="accent-[#1b2a8f]"
-                      data-testid="mi-voice-continuous"
-                    />
-                    Conversa contínua
-                  </label>
-                  {voice.status !== VOICE_STATUS.IDLE && voice.status !== VOICE_STATUS.ERROR && (
-                    <span className="w-full sm:w-auto">Só a transcrição é enviada; a MI não grava nem envia áudio.</span>
-                  )}
-                  {!voiceCaps.synthesis && <span>Este navegador transcreve, mas não lê a resposta em voz alta.</span>}
-                </>
-              ) : (
-                <span>Voz não suportada neste navegador — use o Chrome ou o Edge para falar com a MI. O chat por texto funciona normalmente.</span>
-              )}
+            <div className="max-w-3xl mx-auto mt-1.5 text-[11px] text-gray-500" data-testid="mi-voice-status">
+              {voiceCaps.recognition
+                ? 'Toque no microfone para conversar por voz: contínua, pode interromper falando por cima, encerre no X.'
+                : 'Voz não suportada neste navegador — use o Chrome ou o Edge para falar com a MI. O chat por texto funciona normalmente.'}
             </div>
           </form>
         </section>
+        {toolsOpen && (
+          <ToolsPanel auth={auth} agentStatus={agentStatus} pairCode={pairCode} bgTasks={bgTasks}
+            onClose={() => setToolsOpen(false)} onPair={createPairingCode}
+            onDownloadAgent={downloadLocalAgent} onRefreshAgent={refreshAgent}
+            onSafetyDecision={decideAgentSafety} onRevokeDevice={revokeAgentDevice}
+            onOpenVault={() => setVaultOpen(true)} onContinueTask={continueAgentTask}
+            onFinishTask={finishAgentTask} onConnectWhatsApp={connectWhatsApp}
+            onRefreshTasks={refreshTasks} />
+        )}
       </div>
+      {voiceOpen && (
+        <VoiceOverlay voice={voice} caps={voiceCaps} messages={messages}
+          onClose={closeVoice}
+          onRetry={() => dispatchVoice({ type: 'ACTIVATE' })} />
+      )}
       {vaultOpen && (
         <VaultPanel auth={auth} onClose={() => setVaultOpen(false)}
           onContinueTask={continueAgentTask} onFinishTask={finishAgentTask} onRefreshAgent={refreshAgent} />

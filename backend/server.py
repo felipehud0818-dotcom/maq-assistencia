@@ -1040,15 +1040,29 @@ async def send_webhook_status(os_number: str, status: str, technician: str = "",
     return log_entry
 
 async def send_wa_notification(text: str):
-    """Send WhatsApp text message to Mastermaq office number."""
+    """Aviso interno (ex.: OS do site). API oficial só com opt-in;
+    sem ele, o aviso vai para o chat da MI + push dos admins — nunca
+    some em silêncio achando que foi pelo WhatsApp."""
     try:
+        import whatsapp_module
+        if not whatsapp_module.api_enabled():
+            import mi_notifications
+            import mi_whatsapp_monitor as monitor
+            service = monitor.WhatsAppMonitor(db, mongo_db)
+            config = await service.config()
+            await service.notify_users(
+                config, "", title="Mastermaq: nova OS pelo site",
+                body=text[:400], tag="mastermaq-os-site")
+            logger.info("Aviso interno enviado por chat+push "
+                        "(WhatsApp API desativada)")
+            return
         config = await db.whatsapp_config.find_one({}, {"_id": 0})
-        wa_token = os.environ.get("WA_PERMANENT_TOKEN", "")
+        wa_token = os.environ.get("WA_APP_PERMANENT_TOKEN") or os.environ.get("WA_PERMANENT_TOKEN", "")
         if not wa_token and config:
             wa_token = config.get("access_token", "")
         phone_id = config.get("phone_number_id", "") if config else ""
         if not wa_token or not phone_id:
-            logger.warning("WhatsApp not configured, skipping notification")
+            logger.warning("WhatsApp API com opt-in mas sem credenciais")
             return
         url = f"https://graph.facebook.com/v21.0/{phone_id}/messages"
         payload = {
@@ -3318,12 +3332,49 @@ class SendCopyRequest(BaseModel):
 
 
 @api_router.post("/whatsapp/send-copy")
-async def whatsapp_send_copy(body: SendCopyRequest, _: dict = Depends(verify_token)):
+async def whatsapp_send_copy(body: SendCopyRequest, payload: dict = Depends(verify_token)):
     """
-    Upload the PDF generated on the frontend to Meta Media API, then send it
-    as a document message to the customer. Logs the message in whatsapp_messages.
+    Cópia da OS em PDF para o cliente. API oficial só com opt-in; sem
+    ele, o PDF vira artefato e sai pelo WhatsApp Web (PC local) após
+    aprovação com destinatário/texto/anexo exatos.
     """
     import base64
+    import whatsapp_module
+    if not whatsapp_module.api_enabled():
+        try:
+            b64 = body.pdf_base64
+            if "," in b64:
+                b64 = b64.split(",", 1)[1]
+            pdf_bytes = base64.b64decode(b64)
+        except Exception:
+            raise HTTPException(status_code=400, detail="PDF inválido (base64)")
+        filename = body.filename or f"OS_{body.os_number}.pdf"
+        caption = body.caption or (
+            f"Cópia eletrônica da OS Nº {body.os_number}\n\n"
+            "Mastermaq Assistência Técnica\n(31) 3422-5293 | (31) 2526-8420")
+        import mi_artifacts
+        import mi_local_agent
+        service = mi_artifacts.ArtifactService(
+            mi_artifacts.MongoArtifactStore(mongo_db))
+        meta = await service.create(
+            user_email=payload.get("email") or "", file_name=filename,
+            data=pdf_bytes, source="whatsapp_copy")
+        task_id = await mi_local_agent.queue_whatsapp_task(
+            mongo_db, payload,
+            {"action": "enviar", "phone": body.phone, "text": caption,
+             "attachment_name": filename,
+             "attachment_artifact_id": meta["id"]})
+        online = await mi_local_agent.mi_local_agent_device_online(
+            mongo_db, payload)
+        return {"ok": True, "via": "whatsapp_web", "queued": True,
+                "task_id": task_id, "agent_online": online,
+                "message": ("Cópia enfileirada para o WhatsApp Web no PC "
+                            "local; aprove o envio (destinatário, texto e "
+                            "anexo) no painel. API oficial desativada."
+                            if online else
+                            "Cópia na fila: sai pelo WhatsApp Web quando "
+                            "o PC conectar, após sua aprovação. API "
+                            "oficial desativada.")}
     config = await db.whatsapp_config.find_one({}, {"_id": 0})
     wa_token = os.environ.get("WA_PERMANENT_TOKEN", "") or (config.get("access_token", "") if config else "")
     phone_id = (config or {}).get("phone_number_id", "")
@@ -3653,6 +3704,12 @@ async def _mi_create_os(fields: dict, payload: dict):
 import mi_agent as _mi_agent  # noqa: E402
 _mi_agent.CREATE_OS = _mi_create_os
 
+# Monitor do WhatsApp Web (primeiro contato -> OS) + flush da fila.
+from mi_whatsapp_monitor import (  # noqa: E402
+    setup_mi_whatsapp_monitor_routes, start_scheduler as _wa_scheduler)
+setup_mi_whatsapp_monitor_routes(api_router, db, mongo_db, require_admin,
+                                 create_os=_mi_create_os)
+
 
 async def _mi_sync_orders():
     """Mi (sync_orders confirmada): mesmo fluxo do botão Sincronizar (Hisense + HQ, último mês)."""
@@ -3673,6 +3730,17 @@ _mi_agent.SYNC_ORDERS = _mi_sync_orders
 @app.on_event("startup")
 async def startup_mi_index():
     asyncio.create_task(mi_index_manuals(db, mongo_db))
+    # Proatividade da MI (8h-19h America/Sao_Paulo configurável):
+    # monitor Telecontrol/roteiros com dedupe, avisos no chat + push.
+    try:
+        import mi_proactivity
+        mi_proactivity.start_scheduler(db, mongo_db)
+    except Exception as _e:
+        logger.warning(f"MI proatividade não iniciou: {_e}")
+    try:
+        _wa_scheduler(db, mongo_db, create_os=_mi_create_os)
+    except Exception as _e:
+        logger.warning(f"MI monitor WhatsApp não iniciou: {_e}")
 
 app.include_router(api_router)
 

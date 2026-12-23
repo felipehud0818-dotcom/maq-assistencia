@@ -230,10 +230,14 @@ console.log(JSON.stringify(out));
     def test_mi_page_voice_wiring_present(self):
         page = (REPO / "frontend" / "src" / "pages" / "MiPage.js") \
             .read_text(encoding="utf-8")
-        for needle in ("mi-voice-btn", "mi-voice-continuous", "miVoice",
+        for needle in ("mi-voice-btn", "mi-voice-overlay",
+                       "mi-voice-close-btn", "miVoice",
                        "tryStreamChat", "SpeechSynthesisUtterance",
                        "recognition.lang = 'pt-BR'"):
             self.assertIn(needle, page)
+        # Voz contínua é o padrão: sem botão/checkbox de conversa contínua.
+        self.assertNotIn("mi-voice-continuous", page)
+        self.assertNotIn("SET_CONTINUOUS", page)
 
 
 class _FakeResponse(io.BytesIO):

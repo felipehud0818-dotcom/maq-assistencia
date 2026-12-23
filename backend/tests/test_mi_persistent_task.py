@@ -240,7 +240,7 @@ def test_persistent_session_reused_and_never_closed_by_task(tmp_path,
     session.close_explicit()
     assert reopened.close_reasons == ["closed_by_user_request"]
     assert session.status()["open"] is False
-    assert agent.AGENT_VERSION == "2.4.0"
+    assert agent.AGENT_VERSION == "2.5.0"
     assert agent.CAPABILITIES["persistent_browser"] is True
 
 

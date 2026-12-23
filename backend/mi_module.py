@@ -23,11 +23,14 @@ import mi_capabilities
 import mi_evals
 import mi_cloud
 import mi_config
+import mi_intent
 import mi_memory
+import mi_notifications
+import mi_proactivity
 import mi_schedules
 import mi_tools
 import mi_muse_provider as muse
-from mi_fast_path import FAST_INSTRUCTIONS, is_fast_path_message
+from mi_fast_path import FAST_INSTRUCTIONS, build_fast_instructions, is_fast_path_message
 from manuais_module import get_object, _convert_pptx_to_pdf
 
 logger = logging.getLogger(__name__)
@@ -304,9 +307,18 @@ async def _search_manuals(mongo_db, q: str, limit: int = 8):
 
 
 SYSTEM = (
-    "Você é a Mi, assistente da Mastermaq (assistência técnica de eletrodomésticos em Belo Horizonte). "
-    "Responda sempre em português do Brasil. Use SOMENTE os dados de contexto fornecidos (OSs, roteiros, "
-    "localização das OSs e trechos de manuais). Ao usar um manual, cite o nome do manual e a página. "
+    "Você é a Mi, agente da Mastermaq (assistência técnica de eletrodomésticos em Belo Horizonte), "
+    "capaz de conversar, consultar os dados da empresa, executar tarefas em etapas com as ferramentas "
+    "disponíveis, verificar o resultado e reportar o que foi feito. Responda sempre em português do Brasil. "
+    + mi_memory.MEMORY_AFFIRMATION + " "
+    "MÉTODO: entenda o pedido no contexto da conversa; use primeiro a memória e os dados/ferramentas "
+    "antes de perguntar; planeje em etapas quando a tarefa for longa e execute sem pedir ao usuário para "
+    "dividir; verifique o resultado antes de dizer que concluiu; reporte com evidências (números, status, "
+    "o que mudou). Ambiguidade real que muda o resultado: faça UMA pergunta curta e objetiva; nos demais "
+    "casos, assuma a interpretação mais provável, diga qual assumiu e siga. Nunca nomeie ferramentas "
+    "internas para o usuário nem narre seu processo de preparo. "
+    "Para dados da empresa use o contexto fornecido (OSs, roteiros, localização) e as ferramentas; "
+    "ao usar um manual, cite o nome do manual e a página. "
     "Para ajudar a montar roteiros, agrupe OSs próximas pela distância informada (máximo 9 OSs por roteiro). "
     "Se a informação não estiver no contexto, diga que não encontrou — nunca invente números, códigos, peças ou procedimentos. "
     "Antes de dizer que não encontrou uma OS, procure-a pelo número na seção 'OSs relacionadas' (ela traz a ficha completa e atual de "
@@ -341,6 +353,9 @@ class ChatBody(BaseModel):
     attachment_artifact_id: Optional[str] = None
     photo_ids: List[str] = []
     request_id: Optional[str] = None
+    # Celular/segundo plano: executa desacoplado da conexão; fechar a
+    # aba/app NÃO cancela. Resultado no chat + push.
+    background: bool = False
 
 
 SYSTEM_FULL = (SYSTEM + "\nREGIONAIS DE SABARÁ (use para localizar OSs e montar roteiros):\n" + mi_agent.regions_text()
@@ -637,14 +652,85 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
         return Response(content=data, media_type=ctype,
                         headers={"Content-Disposition": f'{disp}; filename="documento_mi.{m.group(2)}"'})
 
+    def _memory_service():
+        return mi_memory.MemoryService(mi_memory.MongoMemoryStore(mongo_db))
+
+    def _is_admin(payload: dict) -> bool:
+        return payload.get("role") == "admin"
+
     @api_router.get("/mi/memories")
-    async def list_memories(payload: dict = Depends(require_admin)):
-        return await mi_agent.get_memories(mongo_db, payload["email"])
+    async def list_memories(kind: str = None, scope: str = None,
+                            q: str = None,
+                            payload: dict = Depends(require_admin)):
+        """Tela de memória: dono vê as suas + empresa; admin vê tudo."""
+        rows = await _memory_service().list_visible(
+            payload["email"], include_all=_is_admin(payload), kind=kind)
+        if scope:
+            rows = [r for r in rows if r["scope"] == scope]
+        if q:
+            wanted = mi_memory.tokens(q)
+            rows = [r for r in rows
+                    if wanted & mi_memory.tokens(r["fact"])]
+        return rows
+
+    @api_router.get("/mi/memories/summary")
+    async def memories_summary(payload: dict = Depends(require_admin)):
+        rows = await _memory_service().list_visible(
+            payload["email"], include_all=_is_admin(payload))
+        by_kind = {kind: 0 for kind in mi_memory.KINDS}
+        for row in rows:
+            by_kind[row["kind"]] += 1
+        return {"total": len(rows), "by_kind": by_kind,
+                "listing": mi_memory.format_memory_listing(rows)}
+
+    @api_router.post("/mi/memories")
+    async def create_memory(body: dict,
+                            payload: dict = Depends(require_admin)):
+        try:
+            return await _memory_service().remember(
+                user_email=payload["email"],
+                fact=str(body.get("fact") or body.get("fato") or ""),
+                kind=body.get("kind") or body.get("tipo"),
+                scope=body.get("scope") or body.get("escopo"),
+                source="manual")
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    @api_router.put("/mi/memories/{mid}")
+    async def update_memory(mid: str, body: dict,
+                            payload: dict = Depends(require_admin)):
+        try:
+            updated = await _memory_service().update(
+                mid, payload["email"],
+                fact=body.get("fact", body.get("fato")),
+                kind=body.get("kind", body.get("tipo")),
+                scope=body.get("scope", body.get("escopo")),
+                is_admin=_is_admin(payload))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        if not updated:
+            raise HTTPException(
+                status_code=404,
+                detail="Item de memória não encontrado ou sem permissão "
+                       "(só o dono ou admin edita).")
+        return updated
 
     @api_router.delete("/mi/memories/{mid}")
     async def delete_memory(mid: str, payload: dict = Depends(require_admin)):
-        await mongo_db["mi_memories"].delete_one({"id": mid, "user_email": payload["email"]})
-        return {"ok": True}
+        removed = await _memory_service().forget(
+            mid, payload["email"], is_admin=_is_admin(payload))
+        if not removed:
+            raise HTTPException(
+                status_code=404,
+                detail="Item de memória não encontrado ou sem permissão "
+                       "(só o dono ou admin apaga).")
+        return {"ok": True, "removed": True}
+
+    # Push/PWA + proatividade: contratos em MI_INTELIGENCIA_PROATIVIDADE.md
+    mi_notifications.setup_mi_notification_routes(
+        api_router, mongo_db, require_admin)
+    mi_proactivity.setup_mi_proactivity_routes(
+        api_router, db, mongo_db, require_admin)
 
     @api_router.get("/mi/artifacts")
     async def list_artifacts(payload: dict = Depends(require_admin)):
@@ -801,6 +887,11 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
         artifact.created, run.completed, run.failed. The legacy delta /
         completed / error events are emitted alongside for the current
         frontend. body.request_id, when present, becomes the run_id.
+
+        Segundo plano (celular): fechar a aba/app NÃO cancela a
+        execução — ela continua no servidor, grava a resposta no chat
+        e avisa por push. Cancelar só pelo endpoint explícito
+        POST /mi/chat/stream/{run_id}/cancel.
         """
         text = (body.message or "").strip()
         try:
@@ -819,9 +910,42 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
             await _own_conv(body.conversation_id, email)
         run_id = (body.request_id or str(uuid.uuid4()))[:64]
         queue: asyncio.Queue = asyncio.Queue()
+        state = {"detached": bool(getattr(body, "background", False)),
+                 "background": bool(getattr(body, "background", False))}
 
         async def emit(event_type, data):
+            if state["detached"]:
+                return  # ninguém ouvindo: progresso fica no banco/push
             await queue.put((event_type, data))
+
+        async def _notify_background(result=None, error=None):
+            if not (state["detached"] or state["background"]):
+                return
+            try:
+                pending = [a for a in ((result or {}).get("message") or {})
+                           .get("actions") or []
+                           if a.get("status") == "pending"]
+                if error:
+                    title, body_text = "MI: tarefa falhou", str(error)[:220]
+                elif pending:
+                    title = "MI: aprovação pendente"
+                    body_text = (pending[0].get("summary")
+                                 or "Uma ação aguarda sua confirmação.")
+                else:
+                    title = "MI: tarefa concluída"
+                    body_text = (((result or {}).get("message") or {})
+                                 .get("content") or "Resposta pronta no chat.")
+                service = mi_notifications.PushService(
+                    mi_notifications.MongoPushStore(mongo_db))
+                await service.send_to_user(
+                    email, mi_notifications.build_payload(
+                        title=title, body=str(body_text)[:220], url="/mi",
+                        tag=f"mi-run-{run_id[:8]}",
+                        data={"run_id": run_id,
+                              "conversation_id": (result or {}).get(
+                                  "conversation_id")}))
+            except Exception:
+                logger.warning("[MI] push de segundo plano falhou")
 
         async def runner():
             try:
@@ -841,31 +965,44 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
                     "cancelled": True}))
                 raise
             except HTTPException as exc:
-                await queue.put(("run.failed", {
-                    "run_id": run_id, "detail": str(exc.detail),
-                    "status_code": exc.status_code, "cancelled": False}))
+                await _notify_background(error=str(exc.detail))
+                if not state["detached"]:
+                    await queue.put(("run.failed", {
+                        "run_id": run_id, "detail": str(exc.detail),
+                        "status_code": exc.status_code, "cancelled": False}))
             except Exception:
                 logger.exception("[MI] streaming falhou (run %s)", run_id)
-                await queue.put(("run.failed", {
-                    "run_id": run_id,
-                    "detail": "Falha ao processar a solicitação.",
-                    "cancelled": False}))
+                await _notify_background(
+                    error="Falha ao processar a solicitação.")
+                if not state["detached"]:
+                    await queue.put(("run.failed", {
+                        "run_id": run_id,
+                        "detail": "Falha ao processar a solicitação.",
+                        "cancelled": False}))
             else:
-                await queue.put(("run.completed", {
-                    "run_id": run_id,
-                    "conversation_id": result["conversation_id"],
-                    "title": result["title"], "message": result["message"],
-                    "usage": result.get("usage") or {}}))
+                await _notify_background(result=result)
+                if not state["detached"]:
+                    await queue.put(("run.completed", {
+                        "run_id": run_id,
+                        "conversation_id": result["conversation_id"],
+                        "title": result["title"],
+                        "message": result["message"],
+                        "usage": result.get("usage") or {}}))
             finally:
                 entry = _stream_runs.get(run_id)
-                if entry is not None and entry.get("task") is asyncio.current_task():
+                try:
+                    current = asyncio.current_task()
+                except RuntimeError:
+                    current = None
+                if entry is not None and entry.get("task") is current:
                     _stream_runs.pop(run_id, None)
 
         previous = _stream_runs.get(run_id)
         if previous is not None and not previous["task"].done():
             previous["task"].cancel()  # same run_id supersedes the old run
         task = asyncio.create_task(runner())
-        _stream_runs[run_id] = {"task": task, "email": email}
+        _stream_runs[run_id] = {"task": task, "email": email,
+                                "state": state}
 
         async def events():
             last_sent = time.time()
@@ -877,14 +1014,15 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
                         event_type, data = await asyncio.wait_for(
                             queue.get(), timeout=0.5)
                     except asyncio.TimeoutError:
-                        # Client went away: cancel model/tools instead of
-                        # running to completion for nobody.
+                        # Cliente fechou a aba/app: NÃO cancela. A
+                        # execução continua em segundo plano no
+                        # servidor; resultado no chat + push.
                         try:
                             disconnected = await request.is_disconnected()
                         except Exception:
                             disconnected = False
                         if disconnected:
-                            task.cancel()
+                            state["detached"] = True
                             break
                         if task.done() and queue.empty():
                             break
@@ -906,8 +1044,10 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
                             "detail": data.get("detail") or "Erro ao falar com a Mi"})
                         break
             finally:
+                # Sem cancelamento ao fechar: só o endpoint explícito
+                # de cancelamento para a execução.
                 if not task.done():
-                    task.cancel()
+                    state["detached"] = True
 
         return StreamingResponse(
             events(), media_type="text/event-stream",
@@ -924,6 +1064,96 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
             return {"ok": True, "run_id": run_id, "status": "finished"}
         entry["task"].cancel()
         return {"ok": True, "run_id": run_id, "status": "cancelling"}
+
+    @api_router.post("/mi/chat/background")
+    async def mi_chat_background(body: ChatBody, request: Request,
+                                 payload: dict = Depends(require_admin)):
+        """Pedido do celular em segundo plano: responde na hora com o
+        run_id e executa no servidor/nuvem ou PC pareado, sem tela
+        aberta e sem .bat. Progresso em GET /mi/progress/{run_id} ou
+        /mi/tasks/{id}; resultado no chat + push; aprovações pelo
+        celular nos endpoints de ações/tarefas existentes."""
+        body.background = True
+        if not body.request_id:
+            body.request_id = str(uuid.uuid4())
+        # Reusa o runner do streaming já desacoplado (detached): a
+        # resposta SSE é descartada e a execução segue sozinha.
+        await mi_chat_stream(body, request, payload)
+        return {"ok": True, "run_id": body.request_id[:64],
+                "status": "running", "background": True,
+                "progress_url": f"/api/mi/progress/{body.request_id[:64]}",
+                "task_url": f"/api/mi/tasks/{body.request_id[:64]}",
+                "message": "Executando em segundo plano. Pode fechar o "
+                           "app; aviso por push e no chat ao concluir ou "
+                           "se precisar de aprovação."}
+
+    @api_router.get("/mi/tasks")
+    async def mi_tasks_list(payload: dict = Depends(require_admin)):
+        """Tarefas duráveis do usuário para a tela mobile."""
+        rows = await mongo_db["mi_edge_tasks"].find(
+            {"user_email": payload["email"],
+             "source": {"$in": ["local_agent", "cloud_agent"]}},
+            {"_id": 0, "id": 1, "task": 1, "kind": 1, "status": 1,
+             "summary": 1, "executor": 1, "target": 1, "pause_reason": 1,
+             "resumable": 1, "run_id": 1, "conversation_id": 1,
+             "created_at": 1, "updated_at": 1,
+             "pending_safety_checks": 1}).sort(
+                 "updated_at", -1).to_list(50)
+        for row in rows:
+            row["task"] = str(row.get("task") or "")[:200]
+            row["needs_approval"] = row.get("status") == \
+                "awaiting_safety_approval"
+            row["waiting_user"] = row.get("status") == "waiting_user"
+        return {"tasks": rows}
+
+    @api_router.get("/mi/tasks/{task_id}")
+    async def mi_task_status(task_id: str,
+                             payload: dict = Depends(require_admin)):
+        """Status por id: tarefa de navegador OU run de chat mobile."""
+        task = await mongo_db["mi_edge_tasks"].find_one(
+            {"id": task_id, "user_email": payload["email"]}, {"_id": 0})
+        if task:
+            log = task.get("log") or []
+            return {
+                "id": task["id"], "kind": task.get("kind") or "browser",
+                "status": task.get("status"),
+                "summary": task.get("summary"),
+                "task": str(task.get("task") or "")[:500],
+                "executor": task.get("executor") or "local",
+                "target": task.get("target") or "auto",
+                "events": log[-40:], "plan": task.get("plan"),
+                "checkpoint": task.get("checkpoint"),
+                "pending_safety_checks":
+                    task.get("pending_safety_checks") or [],
+                "needs_approval": task.get("status") ==
+                "awaiting_safety_approval",
+                "waiting_user": task.get("status") == "waiting_user",
+                "pause_reason": task.get("pause_reason"),
+                "resumable": bool(task.get("resumable")),
+                "run_id": task.get("run_id"),
+                "conversation_id": task.get("conversation_id"),
+                "background": True,
+                "created_at": task.get("created_at"),
+                "updated_at": task.get("updated_at"),
+                "actions": {
+                    "approve": f"/api/mi-local-agent/tasks/{task_id}/safety-decision?decision=approve",
+                    "deny": f"/api/mi-local-agent/tasks/{task_id}/safety-decision?decision=deny",
+                    "continue": f"/api/mi-local-agent/tasks/{task_id}/continue",
+                    "finish": f"/api/mi-local-agent/tasks/{task_id}/finish",
+                },
+            }
+        progress = await progress_col.find_one(
+            {"id": task_id, "user_email": payload["email"]}, {"_id": 0})
+        if progress:
+            return {"id": task_id, "kind": "chat",
+                    "status": progress.get("status"),
+                    "stage": progress.get("stage"),
+                    "label": progress.get("label"),
+                    "events": progress.get("events") or [],
+                    "conversation_id": progress.get("conversation_id"),
+                    "background": True,
+                    "updated_at": progress.get("updated_at")}
+        raise HTTPException(status_code=404, detail="Tarefa não encontrada")
 
     async def _mi_chat_impl(body: ChatBody, request: Request, payload: dict,
                             emit=None, run_id=None):
@@ -987,6 +1217,28 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
             asyncio.create_task(index_manuals(db, mongo_db))
 
         history = await msgs.find({"conversation_id": cid}, {"_id": 0}).sort("created_at", -1).to_list(10)
+        intent = mi_intent.classify(
+            text,
+            [m.get("content") or "" for m in reversed(history)
+             if m.get("role") == "user"],
+            has_attachment=bool(attachments))
+        is_admin = payload.get("role") == "admin"
+        memory_service = mi_memory.MemoryService(
+            mi_memory.MongoMemoryStore(mongo_db))
+        learned_doc = None
+        learned = intent.get("learned")
+        if learned:
+            try:
+                learned_doc = await memory_service.remember(
+                    user_email=email, fact=learned["fact"],
+                    kind=learned["kind"], scope=learned["scope"],
+                    source="auto")
+            except ValueError:
+                learned_doc = None  # ex.: segredo — nunca guardar
+        # Memória relevante em TODA conversa (fast-path inclusive).
+        memories = await memory_service.relevant(
+            email, text, include_all=is_admin)
+        memory_block = mi_memory.render_memory_block(memories)
         photo_ids = [a["photo_id"] for a in attachments if a.get("photo_id")]
         await msgs.insert_one({"id": str(uuid.uuid4()), "conversation_id": cid, "role": "user", "content": text,
                                "attachments": attachments,
@@ -994,6 +1246,37 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
                                "attachment_text": attachments[0].get("text") if attachments else None,
                                "attachment_file_id": attachments[0].get("file_id") if attachments else None,
                                "photo_ids": photo_ids, "created_at": now})
+        async def _deterministic_reply(answer_text, action_cards=None):
+            await progress("completed", "Resposta concluída", "",
+                           status="completed")
+            done_at = datetime.now(timezone.utc).isoformat()
+            reply_doc = {"id": str(uuid.uuid4()), "conversation_id": cid,
+                         "role": "assistant", "content": answer_text,
+                         "actions": action_cards or [], "progress": [],
+                         "created_at": done_at}
+            await msgs.insert_one(dict(reply_doc))
+            await convs.update_one({"id": cid},
+                                   {"$set": {"updated_at": done_at}})
+            return {"conversation_id": cid, "title": conv["title"],
+                    "message": reply_doc, "usage": {}}
+
+        if intent["intent"] == "memoria_listar" and not attachments:
+            rows = await memory_service.list_visible(
+                email, include_all=is_admin)
+            return await _deterministic_reply(
+                mi_memory.format_memory_listing(rows))
+        if learned and learned.get("standalone") and learned_doc:
+            confirmation = mi_memory.learning_confirmation(
+                learned, learned_doc)
+            return await _deterministic_reply(confirmation, [{
+                "id": str(uuid.uuid4()), "type": "remember",
+                "summary": confirmation, "status": "done",
+                "memory_id": learned_doc["id"],
+                "kind": learned_doc["kind"],
+                "scope": learned_doc["scope"]}])
+        if intent.get("ambiguous") and not attachments:
+            return await _deterministic_reply(intent["clarification"])
+
         # Fast path: greeting/general question with no Mastermaq data involved.
         # Skips context preload and tools entirely; any doubt falls through to
         # the full path below.
@@ -1007,13 +1290,18 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
             has_attachment=bool(attachments),
             has_photos=bool(photo_ids),
         ):
+            fast_history = [
+                {"role": m["role"], "content": (m.get("content") or "")[:800]}
+                for m in reversed(history)
+                if m.get("role") in ("user", "assistant")
+                and (m.get("content") or "").strip()][-6:]
             try:
                 response = await _model_response(
-                    [{"role": "user", "content": text}],
-                    FAST_INSTRUCTIONS,
+                    fast_history + [{"role": "user", "content": text}],
+                    build_fast_instructions(memory_block),
                     tools=None,
                     max_output_tokens=1200,
-                    reasoning_effort="minimal",
+                    reasoning_effort=intent["reasoning_effort"],
                     emit=emit, run_id=run_id,
                 )
             except muse.MuseConfigurationError as e:
@@ -1057,8 +1345,6 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
                            f"{len(attachments)} arquivo(s): "
                            + ", ".join(a["name"] for a in attachments)[:200])
         await progress("context", "Preparando contexto", "Carregando memória, anexos e dados necessários do sistema.")
-        memories = await mi_memory.MemoryService(
-            mi_memory.MongoMemoryStore(mongo_db)).relevant(email, text)
         # Imagens anexadas vão por visão (abaixo); comprovante legado sem
         # anexo identificado continua pela leitura de comprovantes.
         receipts_txt = await mi_agent.read_receipts(photo_ids) if photo_ids and not attachments else ""
@@ -1087,29 +1373,57 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
                 have.add(n)
         wa_txt = ""
         if re.search(r"whats|zap|wpp|mensag", text, re.I):
-            wa = (await db.whatsapp_messages.find({"direction": "inbound"}, {"_id": 0}).sort("received_at", -1).to_list(20)
-                  + await db.whatsapp_messages.find({"direction": "outbound"}, {"_id": 0}).sort("sent_at", -1).to_list(20))
-            wa_txt = "\n".join(f"{'←' if m.get('direction') == 'inbound' else '→'} {m.get('from') or m.get('to')} "
-                               f"{m.get('contact_name') or ''} [{m.get('status') or ''}] {(m.get('body') or '')[:200]}" for m in wa)
+            import whatsapp_module as _wa_api
+            if _wa_api.api_enabled():
+                wa = (await db.whatsapp_messages.find({"direction": "inbound"}, {"_id": 0}).sort("received_at", -1).to_list(20)
+                      + await db.whatsapp_messages.find({"direction": "outbound"}, {"_id": 0}).sort("sent_at", -1).to_list(20))
+                wa_txt = "\n".join(f"{'←' if m.get('direction') == 'inbound' else '→'} {m.get('from') or m.get('to')} "
+                                   f"{m.get('contact_name') or ''} [{m.get('status') or ''}] {(m.get('body') or '')[:200]}" for m in wa)
+            else:
+                # WhatsApp de verdade = WhatsApp Web (monitor). O log da
+                # API oficial desativada NÃO é apresentado como atual.
+                try:
+                    convs_wa = await mongo_db["mi_whatsapp_conversations"].find(
+                        {}, {"_id": 0, "name": 1, "phone": 1, "state": 1,
+                             "last_message": 1, "os_number": 1}).sort(
+                                 "updated_at", -1).to_list(20)
+                except Exception:
+                    convs_wa = []
+                lines = [f"← {c.get('name') or c.get('phone')} "
+                         f"[{c.get('state')}]"
+                         + (f" OS {c['os_number']}" if c.get("os_number") else "")
+                         + f" {(c.get('last_message') or '')[:200]}"
+                         for c in convs_wa]
+                wa_txt = ("WhatsApp Web (API oficial desativada). "
+                          "Conversas recentes do monitor:\n"
+                          + ("\n".join(lines) if lines else
+                             "(nenhuma ainda; para ler ao vivo use a "
+                             "tarefa WhatsApp Web no PC local)"))
 
         os_txt = "\n".join("; ".join(f"{k}={v}" for k, v in d.items() if v) for d in os_hits) or "(nenhuma OS relacionada)"
         # Não reenviar respostas antigas da MI: versões anteriores podiam conter trechos de manuais confidenciais.
         safe_history = []
         for item in reversed(history):
-            if item.get("role") != "user":
+            if item.get("role") not in ("user", "assistant"):
                 continue
-            historic_text = (item.get("content") or "").strip()
-            if len(historic_text) > 1000 or re.search(
+            historic_text = re.sub(
+                r"<acoes>.*?</acoes>", "",
+                item.get("content") or "", flags=re.S).strip()
+            if not historic_text or len(historic_text) > 1500 or re.search(
                 r"\b(manual|service\s+manual|código\s+de\s+erro|procedimento\s+técnico|manual\s+tecnico)\b",
                 historic_text, re.I,
             ):
                 continue
-            safe_history.append(f"Usuário: {historic_text[:800]}")
-        hist_txt = "\n".join(safe_history[-6:])
+            speaker = "Usuário" if item["role"] == "user" else "MI"
+            safe_history.append(f"{speaker}: {historic_text[:800]}")
+        hist_txt = "\n".join(safe_history[-8:])
         await progress("context_ready", "Contexto preparado", f"{len(os_hits)} OS(s) relacionadas e dados de roteiros verificados.")
         prompt = (
             f"Data de hoje: {datetime.now().strftime('%d/%m/%Y')}\n\n"
-            + ("## Memória permanente (fatos que o usuário pediu para lembrar)\n" + "\n".join(f"- {m['fact']}" for m in memories) + "\n\n" if memories else "")
+            + memory_block + "\n"
+            + (f"## Aprendizado nesta mensagem (já guardado; confirme em uma frase curta)\n"
+               f"{mi_memory.learning_confirmation(learned, learned_doc)}\n\n"
+               if learned_doc else "")
             + attachments_ctx
             + f"## Resumo do banco de OSs\n{_os_cache['stats']}\n\n"
             f"## OSs relacionadas à pergunta\n{os_txt}\n\n"
@@ -1137,7 +1451,8 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
                         _att["artifact_id"], email, cid)
                 except Exception:
                     pass
-        groups = mi_capabilities.select_groups(text)
+        groups = list(dict.fromkeys(
+            mi_capabilities.select_groups(text) + intent["groups"]))
         instructions = SYSTEM_FULL + ((TOOLS_PROMPT + mi_capabilities.prompt_for_groups(groups)) if use_tools else "")
         # Só os grupos necessários são oferecidos; manuais técnicos nunca
         # entram no prompt nem nas ferramentas enviadas à Meta.
@@ -1170,7 +1485,7 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
                 instructions,
                 tools=muse_tools,
                 max_output_tokens=cfg.max_output_tokens,
-                reasoning_effort="low",
+                reasoning_effort=intent["reasoning_effort"],
                 emit=emit, run_id=run_id,
             )
             usage_total = _merge_usage(usage_total, response.get("usage"))
@@ -1217,7 +1532,7 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
                     [], instructions,
                     tools=muse_tools,
                     max_output_tokens=cfg.max_output_tokens,
-                    reasoning_effort="low",
+                    reasoning_effort=intent["reasoning_effort"],
                     emit=emit, run_id=run_id,
                     previous_response_id=response["response_id"],
                     tool_outputs=outputs,
@@ -1236,7 +1551,7 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
                         instructions, tools=[],
                         max_output_tokens=min(16000,
                                               cfg.max_output_tokens * 2),
-                        reasoning_effort="low", emit=emit, run_id=run_id,
+                        reasoning_effort="medium", emit=emit, run_id=run_id,
                         previous_response_id=response["response_id"])
                     usage_total = _merge_usage(
                         usage_total, response.get("usage"))
@@ -1272,7 +1587,9 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
         for a in acts:
             aid = str(uuid.uuid4())
             if a["type"] == "remember":
-                await mi_agent.remember(mongo_db, email, a.get("fact"))
+                await mi_agent.remember(mongo_db, email, a.get("fact"),
+                                        kind=a.get("kind"),
+                                        scope=a.get("scope"))
                 actions.append({"id": aid, "type": "remember", "summary": f"Memorizado: {a.get('fact')}", "status": "done"})
             elif a["type"] == "generate_pdf":
                 try:
@@ -1339,5 +1656,7 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
 
     @api_router.post("/mi/chat")
     async def mi_chat(body: ChatBody, request: Request, payload: dict = Depends(require_admin)):
+        if getattr(body, "background", False):
+            return await mi_chat_background(body, request, payload)
         result = await _mi_chat_impl(body, request, payload)
         return {key: result[key] for key in ("conversation_id", "title", "message")}

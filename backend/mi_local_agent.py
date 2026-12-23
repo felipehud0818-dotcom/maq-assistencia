@@ -348,6 +348,40 @@ def _orchestrator(mongo_db) -> orch.Orchestrator:
     return orch.Orchestrator(orch.MongoStore(mongo_db), lease_seconds=LEASE_SECONDS)
 
 
+async def _push_task_event(mongo_db, task: dict, *, kind: str,
+                           title: str, body: str) -> None:
+    """Push (celular/desktop) de progresso/resultado, sem duplicar.
+
+    O chat continua sendo o registro (conversa da tarefa/Avisos); o
+    push é o aviso para quem fechou a aba/app. Dedupe por tarefa+tipo
+    gravado na própria tarefa. Nunca levanta exceção.
+    """
+    try:
+        email = (task or {}).get("user_email")
+        if not email or not task.get("id"):
+            return
+        fresh = await mongo_db["mi_edge_tasks"].find_one(
+            {"id": task["id"]}, {"_id": 0, "push_notified": 1}) or {}
+        notified = list(fresh.get("push_notified") or [])
+        if kind in notified:
+            return
+        import mi_notifications
+        service = mi_notifications.PushService(
+            mi_notifications.MongoPushStore(mongo_db))
+        await service.send_to_user(email, mi_notifications.build_payload(
+            title=title, body=body[:220], url="/mi",
+            tag=f"mi-task-{task['id'][:8]}",
+            data={"task_id": task["id"],
+                  "conversation_id": task.get("conversation_id")}))
+        await mongo_db["mi_edge_tasks"].update_one(
+            {"id": task["id"]},
+            {"$set": {"push_notified": (notified + [kind])[-20:]}})
+    except Exception:
+        import logging
+        logging.getLogger(__name__).warning(
+            "Push da tarefa %s falhou", (task or {}).get("id"))
+
+
 async def _run_sync(mongo_db, task: dict, event: str, **kwargs):
     """Best-effort mirror of task progress into the orchestrator run.
 
@@ -465,6 +499,10 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
                               "at": _iso()}},
             "$set": fields})
         await _run_sync(mongo_db, task, "waiting_user", summary=message)
+        await _push_task_event(
+            mongo_db, task, kind=f"waiting:{reason}",
+            title="MI precisa de você",
+            body=message[:220])
         response = {"done": False, "needs_user": True, "waiting_user": True,
                     "wait_seconds": wait, "message": message, "reason": reason,
                     "call_id": call_id, "action": None, "computer_calls": []}
@@ -571,6 +609,9 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
         if approval:
             await tasks.update_one({"id": task["id"]},
                                    {"$set": {"run_approval_id": approval["id"]}})
+        await _push_task_event(
+            mongo_db, task, kind="approval:vault",
+            title="MI: aprovação pendente", body=check["message"][:220])
         return {"done": False, "needs_approval": True,
                 "waiting_approval": True, "wait_seconds": wait,
                 "safety_checks": [check], "call_id": call_id,
@@ -687,7 +728,17 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
                              "pending_call_id": None,
                              "pending_hybrid_action": None}})
                 await _run_sync(mongo_db, task, "completed", result=final)
-                await _report_result(mongo_db, task, final)
+                if whatsapp.is_auto_approved(spec):
+                    # Atendimento automático: confirma no outbox do
+                    # monitor; quem avisa o usuário é o monitor.
+                    try:
+                        import mi_whatsapp_monitor as monitor
+                        await monitor.WhatsAppMonitor(
+                            None, mongo_db).mark_outbox_sent(task["id"])
+                    except Exception:
+                        pass
+                else:
+                    await _report_result(mongo_db, task, final)
                 return {"done": True, "status": "done", "message": final,
                         "action": None,
                         "whatsapp_state": "connected"}
@@ -908,6 +959,11 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
             wa_state, agent_online=connected,
             agent_outdated=wa_outdated,
             updated_at=wa_at)
+        whatsapp_status["monitor_supported"] = bool(rows) and (
+            (rows[0].get("capabilities") or {}).get("whatsapp_monitor")
+            or _version_tuple(rows[0].get("agent_version"))
+            >= _version_tuple("2.5.0"))
+        whatsapp_status["monitor_min_agent_version"] = "2.5.0"
         return {"connected": any(
             d.get("last_seen") and (_now() - datetime.fromisoformat(d["last_seen"])).total_seconds() < 45
             for d in rows
@@ -1256,6 +1312,11 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
             if approval:
                 await tasks.update_one({"id": task_id}, {"$set": {
                     "run_approval_id": approval["id"]}})
+            await _push_task_event(
+                mongo_db, task, kind="approval",
+                title="MI: aprovação pendente",
+                body="Uma etapa da tarefa aguarda sua aprovação no "
+                     "painel (pode aprovar pelo celular).")
             return {"done": False, "needs_approval": True,
                     "waiting_approval": True, "wait_seconds": wait,
                     "safety_checks": call["pending_safety_checks"],
@@ -1695,6 +1756,21 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
                       "artifact_id": wa_spec.get(
                           "attachment_artifact_id") or ""}
         approval_reason = browser_tools.action_requires_approval(action, observation)
+        if whatsapp.is_whatsapp_task(task) and \
+                whatsapp.is_auto_approved(wa_spec):
+            # Fluxo automático autorizado (primeiro contato): texto já
+            # conferido pela guarda; sem cartão. Auditoria + contagem.
+            approval_reason = None
+            if action.get("action") in ("press", "click") or \
+                    (action.get("action") == "type"
+                     and action.get("submit")):
+                audit = whatsapp.audit_record(
+                    wa_spec, approved_by="auto:primeiro_contato",
+                    via=wa_spec.get("auto_kind") or "auto")
+                audit["at"] = _iso()
+                await tasks.update_one({"id": task_id}, {
+                    "$inc": {"whatsapp_sends": 1},
+                    "$push": {"whatsapp_audit": audit}})
         signature = orch.action_signature(
             {k: v for k, v in action.items() if k != "call_id"}, fingerprint)
         signatures = (task.get("action_signatures") or []) + [signature]
@@ -1738,6 +1814,11 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
             if approval:
                 await tasks.update_one({"id": task_id}, {"$set": {
                     "run_approval_id": approval["id"]}})
+            await _push_task_event(
+                mongo_db, task, kind="approval",
+                title="MI: aprovação pendente",
+                body=(approval_reason or "Uma etapa aguarda sua "
+                      "aprovação.")[:220])
             return {"done": False, "needs_approval": True,
                     "waiting_approval": True, "wait_seconds": wait,
                     "safety_checks": checks, "call_id": action.get("call_id"),
@@ -2423,19 +2504,51 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
              "submit_ref": pending.get("submit_ref")},
             headers={"Cache-Control": "no-store"})
 
+    @router.get("/tasks")
+    async def list_tasks(payload: dict = Depends(require_admin)):
+        """Tarefas do usuário (celular): ativas + recentes, com estado.
+
+        Fechar aba/app não cancela nada: a tarefa é durável no servidor
+        e o progresso/resultado chega por push + chat.
+        """
+        rows = await tasks.find(
+            {"user_email": payload["email"],
+             "source": {"$in": ["local_agent", "cloud_agent"]}},
+            {"_id": 0, "id": 1, "task": 1, "kind": 1, "status": 1,
+             "summary": 1, "executor": 1, "target": 1, "source": 1,
+             "pause_reason": 1, "resumable": 1, "run_id": 1,
+             "conversation_id": 1, "created_at": 1, "updated_at": 1,
+             "pending_safety_checks": 1},
+        ).sort("updated_at", -1).to_list(50)
+        online = await mi_local_agent_device_online(mongo_db, payload)
+        for row in rows:
+            row["task"] = str(row.get("task") or "")[:200]
+            row["needs_approval"] = row.get("status") == \
+                "awaiting_safety_approval"
+            row["waiting_user"] = row.get("status") == "waiting_user"
+            row["queued_reason"] = (
+                "aguardando o PC pareado conectar"
+                if row.get("status") == "queued"
+                and row.get("executor") != "cloud" and not online
+                else None)
+        return {"tasks": rows, "agent_online": online}
+
     @router.get("/tasks/{task_id}")
     async def get_task_progress(task_id: str, payload: dict = Depends(require_admin)):
         task = await tasks.find_one(
-            {"id": task_id, "user_email": payload["email"], "source": "local_agent"},
+            {"id": task_id, "user_email": payload["email"],
+             "source": {"$in": ["local_agent", "cloud_agent"]}},
             {"_id": 0, "id": 1, "status": 1, "summary": 1, "steps": 1, "log": 1,
              "updated_at": 1, "pending_safety_checks": 1, "kind": 1, "url": 1,
              "pause_reason": 1, "wait_expires_at": 1, "resume_requested": 1,
              "close_reason": 1, "results_count": 1, "plan": 1,
              "checkpoint": 1, "resumable": 1, "browser_session": 1,
-             "release_reason": 1, "last_page_url": 1},
+             "release_reason": 1, "last_page_url": 1, "executor": 1,
+             "target": 1, "source": 1, "run_id": 1, "conversation_id": 1,
+             "created_at": 1, "task": 1, "whatsapp_state": 1},
         )
         if not task:
-            raise HTTPException(status_code=404, detail="Tarefa local não encontrada.")
+            raise HTTPException(status_code=404, detail="Tarefa não encontrada.")
         log = task.get("log") or []
         return {
             "id": task["id"], "status": task.get("status"), "summary": task.get("summary"),
@@ -2457,6 +2570,20 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
             "release_reason": task.get("release_reason"),
             "last_page_url": task.get("last_page_url"),
             "updated_at": task.get("updated_at"),
+            "executor": task.get("executor") or "local",
+            "target": task.get("target") or "auto",
+            "source": task.get("source"),
+            "run_id": task.get("run_id"),
+            "conversation_id": task.get("conversation_id"),
+            "created_at": task.get("created_at"),
+            "task": str(task.get("task") or "")[:500],
+            "whatsapp_state": task.get("whatsapp_state"),
+            "needs_approval": task.get("status") ==
+            "awaiting_safety_approval",
+            "background": True,
+            "hint": ("Tarefa durável: fechar a aba/app não cancela; "
+                     "progresso e resultado chegam por push e no chat. "
+                     "Aprovar/continuar/finalizar funciona pelo celular."),
         }
 
     @router.get("/task-approval/{task_id}")
@@ -2642,13 +2769,19 @@ async def mi_local_agent_device_online(mongo_db, payload) -> bool:
 
 
 async def queue_whatsapp_task(mongo_db, payload: dict, spec: dict,
-                              conversation_id: str = None) -> str:
+                              conversation_id: str = None,
+                              auto: bool = False) -> str:
     """Enfileira tarefa do WhatsApp Web SÓ no agente local.
 
     kind=whatsapp, domínio único web.whatsapp.com, plano em etapas e
     checkpoint próprios; envio sempre passa pela aprovação no cartão.
     """
     spec = whatsapp.validate_spec(spec)
+    if not auto:
+        # Só o monitor (backend) enfileira envio automático; pedido do
+        # chat/modelo nunca liga auto_approved sozinho.
+        spec = {**spec, "auto_approved": False, "auto_kind": "",
+                "outbox_id": ""}
     user_email = (payload or {}).get("email")
     device = await mongo_db["mi_local_devices"].find_one(
         {"user_email": user_email, "active": True},
@@ -2756,6 +2889,13 @@ async def queue_login_session(mongo_db, payload: dict, url: str) -> str:
 
 
 async def _report_result(mongo_db, task: dict, result: str):
+    # Resultado chega no chat da conversa E por push (celular fechado
+    # não perde a conclusão). Push com dedupe por tarefa.
+    await _push_task_event(
+        mongo_db, task, kind="result",
+        title="MI: tarefa concluída" if "interrompida" not in result
+        and "negada" not in result else "MI: tarefa pausada",
+        body=result[:220])
     conversation_id = task.get("conversation_id")
     if not conversation_id:
         return

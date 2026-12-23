@@ -15,6 +15,11 @@ Regras do fluxo (pedido do Felipe, 19/12/2026):
 - Envio só com aprovação humana mostrando destinatário e texto exato
   (e o nome do anexo, se houver). Sem envio em massa: um destinatário
   por aprovação e limite de envios por tarefa.
+- Única exceção (autorizada pelo Felipe): o atendimento automático de
+  primeiro contato do monitor (``auto_approved`` + ``auto_kind`` no
+  spec, gerado só pelo backend em ``mi_whatsapp_monitor``) envia a
+  saudação/perguntas/confirmação exatas sem cartão. O texto continua
+  conferido caractere a caractere; qualquer outro envio aprova.
 - Status da sessão nunca expõe conteúdo de conversas.
 
 Este módulo é puro (sem Mongo/modelo) para ser testável com páginas
@@ -271,8 +276,15 @@ def validate_spec(spec: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         limit = int(spec.get("limit") or spec.get("limite") or 20)
     except (TypeError, ValueError):
         limit = 20
+    auto_approved = bool(spec.get("auto_approved")) and \
+        action == "enviar" and not attachment_name
     return {
         "action": action,
+        "auto_approved": auto_approved,
+        "auto_kind": str(spec.get("auto_kind") or "")[:40]
+        if auto_approved else "",
+        "outbox_id": str(spec.get("outbox_id") or "")[:80]
+        if auto_approved else "",
         "contact": contact[:120],
         "phone": phone,
         "text": text[:4000],
@@ -387,7 +399,9 @@ def hybrid_instructions(spec: Optional[Dict[str, Any]] = None) -> str:
         "- Nunca baixe o histórico inteiro: leia só as mensagens "
         "recentes necessárias ao pedido.",
         "- Envio: um único destinatário, texto EXATO do pedido, e só "
-        "após aprovação humana no cartão. Não altere o texto, não "
+        "após aprovação humana no cartão (exceto o atendimento "
+        "automático de primeiro contato autorizado, que o backend "
+        "marca como auto-aprovado). Não altere o texto, não "
         "envie para outra conversa e não repita o envio.",
         "- Não abra links recebidos em conversas nem baixe anexos de "
         "clientes sem pedido explícito do usuário.",
@@ -446,6 +460,18 @@ def audit_record(spec: Dict[str, Any], *, approved_by: str = "",
     }
 
 
+def is_auto_approved(spec: Optional[Dict[str, Any]]) -> bool:
+    """Envio automático autorizado (só o fluxo de primeiro contato).
+
+    O spec nasce no backend (monitor); modelo/usuário não ligam isto
+    pelo chat porque ``validate_spec`` só preserva a marca em envio
+    sem anexo e quem enfileira tarefa automática é o monitor.
+    """
+    spec = spec or {}
+    return bool(spec.get("auto_approved")) and \
+        spec.get("action") == "enviar" and bool(spec.get("auto_kind"))
+
+
 def action_guard(action: Dict[str, Any], observation: Dict[str, Any],
                  spec: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """Decide se uma ação do modelo no WhatsApp precisa de aprovação.
@@ -475,6 +501,8 @@ def action_guard(action: Dict[str, Any], observation: Dict[str, Any],
                                      "o texto aprovado pelo usuário.",
                           "retryable": True}}}
         if action.get("submit"):
+            if is_auto_approved(spec):
+                return None  # fluxo autorizado; texto já conferido
             return {"approval": send_approval_check(
                 spec, via="enter", typed_text=typed)}
         return None
@@ -488,6 +516,8 @@ def action_guard(action: Dict[str, Any], observation: Dict[str, Any],
                               "message": "Esta tarefa é de leitura; "
                                          "não envie mensagem.",
                               "retryable": False}}}
+            if is_auto_approved(spec):
+                return None
             return {"approval": send_approval_check(spec, via="enter")}
         return None
     if kind == "click" and ref and ref == send_ref(observation):
@@ -498,6 +528,8 @@ def action_guard(action: Dict[str, Any], observation: Dict[str, Any],
                           "message": "Esta tarefa é de leitura; não "
                                      "envie mensagem.",
                           "retryable": False}}}
+        if is_auto_approved(spec):
+            return None
         return {"approval": send_approval_check(spec, via="send_button")}
     if kind == "upload":
         name = str(action.get("file_name") or "")
@@ -554,3 +586,76 @@ def send_confirmed(observation: Optional[Dict[str, Any]],
         if wanted and pending == wanted:
             return False  # ainda digitado, não enviado
     return True
+
+
+# --- Monitor: lista de conversas -------------------------------------------
+_UNREAD_RE = re.compile(
+    r"(\d+)\s+(mensagens?\s+n[aã]o\s+lidas?|unread\s+messages?)",
+    re.IGNORECASE)
+_PHONE_IN_NAME_RE = re.compile(r"(\+?\d[\d\s().-]{8,}\d)")
+
+
+def parse_chat_list(observation: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Conversas da lista do WhatsApp Web a partir da observação.
+
+    Aceita o relatório estruturado do agente (``observation["chats"]``,
+    extraído do DOM) e, como reserva, os itens da lista do snapshot
+    híbrido (nome com "N mensagens não lidas"). Não inventa telefone:
+    só extrai número quando ele aparece no nome da conversa (contato
+    não salvo); contato salvo vem sem número e o monitor trata como
+    conhecido/ambíguo, nunca como primeiro contato automático.
+    """
+    observation = observation or {}
+    chats: List[Dict[str, Any]] = []
+    raw = observation.get("chats")
+    if isinstance(raw, list):
+        for item in raw[:60]:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or item.get("contact") or "").strip()
+            phone = normalize_phone(item.get("phone") or "")
+            if not phone:
+                found = _PHONE_IN_NAME_RE.search(name)
+                if found:
+                    phone = normalize_phone(found.group(1))
+            try:
+                unread = int(item.get("unread") or 0)
+            except (TypeError, ValueError):
+                unread = 0
+            messages = []
+            for msg in item.get("messages") or []:
+                if isinstance(msg, dict) and str(msg.get("text") or "").strip():
+                    messages.append({
+                        "id": str(msg.get("id") or "")[:120],
+                        "text": str(msg.get("text") or "")[:2000],
+                        "from_me": bool(msg.get("from_me")),
+                    })
+            if not name and not phone:
+                continue
+            chats.append({
+                "name": name[:120], "phone": phone,
+                "is_group": bool(item.get("is_group")),
+                "unread": max(0, unread),
+                "preview": str(item.get("preview") or "")[:300],
+                "messages": messages[-10:],
+            })
+        return chats
+    for element in observation.get("elements") or []:
+        if not isinstance(element, dict):
+            continue
+        if element.get("role") not in ("listitem", "option", "row"):
+            continue
+        name = str(element.get("name") or "").strip()
+        if not name:
+            continue
+        unread_match = _UNREAD_RE.search(name)
+        unread = int(unread_match.group(1)) if unread_match else 0
+        clean = _UNREAD_RE.sub("", name).strip(" ,")
+        phone = ""
+        found = _PHONE_IN_NAME_RE.search(clean)
+        if found:
+            phone = normalize_phone(found.group(1))
+        chats.append({"name": clean[:120], "phone": phone,
+                      "is_group": False, "unread": unread,
+                      "preview": "", "messages": []})
+    return chats[:60]

@@ -27,11 +27,13 @@ export const VOICE_STATUS_LABEL = {
   idle: 'Voz desligada',
   listening: 'Ouvindo… pode falar',
   thinking: 'Pensando…',
-  speaking: 'Falando… toque no microfone para interromper',
+  speaking: 'Falando… fale por cima para interromper',
   error: 'Voz indisponível',
 };
 
-export function createVoiceState({ continuous = false } = {}) {
+// Contínua POR PADRÃO: a conversa por voz não tem botão de "conversa
+// contínua" — ela segue ouvindo/respondendo até o usuário fechar no X.
+export function createVoiceState({ continuous = true } = {}) {
   return {
     status: VOICE_STATUS.IDLE,
     continuous: Boolean(continuous),
@@ -368,4 +370,32 @@ export function pickPtBrVoice(voices) {
   };
   const ranked = [...list].sort((a, b) => score(b) - score(a));
   return score(ranked[0]) > 0 ? ranked[0] : null;
+}
+
+// --- TTS por frases a partir do streaming ------------------------------------
+// Recebe o texto acumulado do stream e devolve as frases completas prontas
+// para falar (baixa latência: a MI começa a falar antes da resposta acabar)
+// + o resto ainda incompleto. Com flush=true, o resto também vira frase.
+export function splitSpeechSentences(text, { flush = false } = {}) {
+  const clean = stripMarkdownForSpeech(text);
+  if (!clean) return { sentences: [], rest: '' };
+  const sentences = [];
+  let rest = clean;
+  for (;;) {
+    // Fim de frase: . ! ? … seguido de espaço/fim (não corta "3.5" nem "OS.2001").
+    const match = rest.match(/^([\s\S]*?[.!?…]+["')\]]*)(\s+|$)(?=[A-ZÀ-Ú0-9"“(]|$)/);
+    if (!match || !match[1].trim()) break;
+    const sentence = match[1].trim();
+    // Frase curta demais ("Ok.") espera juntar com a próxima, salvo no flush.
+    if (sentence.length < 12 && !flush && match[2]) break;
+    sentences.push(sentence);
+    rest = rest.slice(match[0].length);
+    if (!rest.trim()) { rest = ''; break; }
+  }
+  rest = rest.trim();
+  if (flush && rest) {
+    sentences.push(/[.!?…]$/.test(rest) ? rest : `${rest}.`);
+    rest = '';
+  }
+  return { sentences, rest };
 }

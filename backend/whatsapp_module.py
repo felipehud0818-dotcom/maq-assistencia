@@ -1,5 +1,12 @@
 """
-WhatsApp Business API Module
+WhatsApp Business API Module (DESATIVADO por padrão)
+
+Decisão do Felipe: WhatsApp de verdade é o WhatsApp Web na sessão
+persistente do PC da MI (mi_whatsapp + mi_whatsapp_monitor). Esta API
+oficial (Meta Graph) só funciona com opt-in explícito
+MI_WHATSAPP_API_ENABLED=true E credenciais; sem isso todo envio por
+aqui falha com erro claro (nunca "nunca chega" em silêncio) e os
+fluxos do sistema roteiam para o WhatsApp Web.
 Handles configuration, message sending, interactive menus, and webhook management
 with Meta webhook signature validation (X-Hub-Signature-256).
 
@@ -31,6 +38,34 @@ WA_APP_ID = os.environ.get("WA_APP_ID", "")
 WA_PERMANENT_TOKEN = os.environ.get("WA_APP_PERMANENT_TOKEN") or os.environ.get("WA_PERMANENT_TOKEN", "")
 WA_PHONE_NUMBER_ID = os.environ.get("WA_PHONE_NUMBER_ID", "")
 WA_WABA_ID = os.environ.get("WA_WABA_ID", "")
+API_DISABLED_MESSAGE = (
+    "WhatsApp API oficial desativada: o atendimento é pelo WhatsApp "
+    "Web na sessão da MI (PC local). Para reativar a API, defina "
+    "MI_WHATSAPP_API_ENABLED=true e as credenciais WA_* no env do "
+    "backend e reinicie.")
+
+
+class WhatsAppApiDisabled(ValueError):
+    """Tentativa de usar a API oficial sem opt-in explícito."""
+
+
+def api_enabled(env=None) -> bool:
+    """Opt-in explícito + credenciais. Padrão: DESATIVADA."""
+    env = os.environ if env is None else env
+    opted = str(env.get("MI_WHATSAPP_API_ENABLED") or "").strip().lower() \
+        in ("1", "true", "sim", "on")
+    if not opted:
+        return False
+    token = env.get("WA_APP_PERMANENT_TOKEN") or env.get("WA_PERMANENT_TOKEN")
+    phone_id = env.get("WA_PHONE_NUMBER_ID")
+    return bool(token and phone_id)
+
+
+def require_api_enabled(env=None) -> None:
+    if not api_enabled(env):
+        raise WhatsAppApiDisabled(API_DISABLED_MESSAGE)
+
+
 SCHEDULE_TEMPLATE = "agendamento_os"
 SCHEDULE_TEXT = ("Olá, {{1}}! Aqui é da Mastermaq Assistência Técnica. Referente à OS {{2}} ({{3}}), "
                  "podemos confirmar o agendamento para {{4}}?")
@@ -74,7 +109,9 @@ def _schedule_when(route_date: str) -> str:
 
 
 async def send_text(db, phone_raw: str, text: str) -> str:
-    """Envia texto livre (usado pela Mi). Fora da janela de 24h a Meta recusa — devolve o erro."""
+    """Envia texto livre pela API oficial (só com opt-in). Sem opt-in,
+    levanta WhatsAppApiDisabled — quem chama roteia p/ WhatsApp Web."""
+    require_api_enabled()
     if not (WA_PHONE_NUMBER_ID and WA_PERMANENT_TOKEN):
         raise ValueError("WhatsApp não configurado (WA_PHONE_NUMBER_ID/token)")
     digits = "".join(c for c in (phone_raw or "") if c.isdigit())
@@ -98,7 +135,9 @@ async def send_text(db, phone_raw: str, text: str) -> str:
 
 
 async def send_route_schedule(db, route: dict):
-    """Envia o template agendamento_os para o cliente de cada OS do roteiro recém-criado."""
+    """Envia o template agendamento_os pela API oficial (só opt-in).
+    Sem opt-in levanta WhatsAppApiDisabled; o roteiro usa WhatsApp Web."""
+    require_api_enabled()
     if not (WA_PHONE_NUMBER_ID and WA_PERMANENT_TOKEN):
         logger.warning("[WA] agendamento não enviado: WA_PHONE_NUMBER_ID/token ausentes")
         return
@@ -210,8 +249,13 @@ def setup_whatsapp_routes(api_router: APIRouter, db, verify_token):
     async def get_config(_: dict = Depends(verify_token)):
         config = await get_wa_config()
         if not config:
-            return {"configured": False}
-        masked = {**config, "configured": True}
+            return {"configured": False, "api_enabled": api_enabled(),
+                    "channel": "whatsapp_web" if not api_enabled() else "api",
+                    "message": None if api_enabled() else API_DISABLED_MESSAGE}
+        masked = {**config, "configured": True,
+                  "api_enabled": api_enabled(),
+                  "channel": "api" if api_enabled() else "whatsapp_web",
+                  "message": None if api_enabled() else API_DISABLED_MESSAGE}
         if masked.get("access_token"):
             token = masked["access_token"]
             masked["access_token_masked"] = f"{token[:12]}...{token[-8:]}" if len(token) > 20 else "***"
@@ -222,6 +266,8 @@ def setup_whatsapp_routes(api_router: APIRouter, db, verify_token):
 
     @api_router.post("/whatsapp/config")
     async def save_config(body: dict, _: dict = Depends(verify_token)):
+        if not api_enabled():
+            raise HTTPException(status_code=403, detail=API_DISABLED_MESSAGE)
         access_token = body.get("access_token", "").strip()
         phone_number_id = body.get("phone_number_id", "").strip()
         waba_id = body.get("waba_id", "").strip()
@@ -250,6 +296,8 @@ def setup_whatsapp_routes(api_router: APIRouter, db, verify_token):
     # --- Send Message ---
     @api_router.post("/whatsapp/send")
     async def send_message(body: dict, _: dict = Depends(verify_token)):
+        if not api_enabled():
+            raise HTTPException(status_code=403, detail=API_DISABLED_MESSAGE)
         config = await get_wa_config()
         token = get_access_token(config)
         if not token or not config or not config.get("phone_number_id"):
@@ -354,6 +402,8 @@ def setup_whatsapp_routes(api_router: APIRouter, db, verify_token):
 
     @api_router.post("/whatsapp/send-menu")
     async def send_interactive_menu(body: dict, _: dict = Depends(verify_token)):
+        if not api_enabled():
+            raise HTTPException(status_code=403, detail=API_DISABLED_MESSAGE)
         """Send interactive greeting menu with buttons to a phone number"""
         config = await get_wa_config()
         token = get_access_token(config)
@@ -444,6 +494,10 @@ def setup_whatsapp_routes(api_router: APIRouter, db, verify_token):
 
     async def send_auto_menu(from_phone: str):
         """Auto-send interactive menu only on FIRST contact of the day"""
+        if not api_enabled():
+            logger.warning("[WA] menu automático da API desativado; "
+                           "primeiro contato é pelo WhatsApp Web")
+            return
         config = await get_wa_config()
         token = get_access_token(config)
         if not token or not config or not config.get("phone_number_id"):
@@ -524,6 +578,10 @@ def setup_whatsapp_routes(api_router: APIRouter, db, verify_token):
 
     async def handle_interactive_reply(from_phone: str, reply_id: str, reply_title: str):
         """Handle interactive button/list replies and send follow-up messages"""
+        if not api_enabled():
+            logger.warning("[WA] resposta interativa da API desativada; "
+                           "atendimento é pelo WhatsApp Web")
+            return
         config = await get_wa_config()
         token = get_access_token(config)
         if not token or not config or not config.get("phone_number_id"):
@@ -610,6 +668,8 @@ def setup_whatsapp_routes(api_router: APIRouter, db, verify_token):
     # --- Get Templates ---
     @api_router.post("/whatsapp/templates/agendamento")
     async def create_schedule_template(_: dict = Depends(verify_token)):
+        if not api_enabled():
+            raise HTTPException(status_code=403, detail=API_DISABLED_MESSAGE)
         """Cria e envia para aprovação da Meta o template agendamento_os (pt_BR, UTILITY)."""
         if not WA_WABA_ID:
             raise HTTPException(status_code=400, detail="WA_WABA_ID não configurado")
@@ -627,6 +687,8 @@ def setup_whatsapp_routes(api_router: APIRouter, db, verify_token):
 
     @api_router.get("/whatsapp/templates")
     async def get_templates(_: dict = Depends(verify_token)):
+        if not api_enabled():
+            raise HTTPException(status_code=403, detail=API_DISABLED_MESSAGE)
         config = await get_wa_config()
         if not config or not config.get("waba_id"):
             raise HTTPException(status_code=400, detail="WABA ID nao configurado")
@@ -645,6 +707,8 @@ def setup_whatsapp_routes(api_router: APIRouter, db, verify_token):
     # --- Get Phone Number Info ---
     @api_router.get("/whatsapp/phone-info")
     async def get_phone_info(_: dict = Depends(verify_token)):
+        if not api_enabled():
+            raise HTTPException(status_code=403, detail=API_DISABLED_MESSAGE)
         config = await get_wa_config()
         if not config or not config.get("phone_number_id"):
             raise HTTPException(status_code=400, detail="Phone Number ID nao configurado")
@@ -669,6 +733,8 @@ def setup_whatsapp_routes(api_router: APIRouter, db, verify_token):
         Meta sends: hub.mode=subscribe, hub.challenge=<int>, hub.verify_token=<string>
         Must respond with hub.challenge value if verify_token matches.
         """
+        if not api_enabled():
+            raise HTTPException(status_code=403, detail=API_DISABLED_MESSAGE)
         params = dict(request.query_params)
         mode = params.get("hub.mode")
         token = params.get("hub.verify_token")
@@ -693,6 +759,8 @@ def setup_whatsapp_routes(api_router: APIRouter, db, verify_token):
         OPTIMIZED: Returns 200 OK immediately, processes async in background.
         Validates X-Hub-Signature-256 using WA_APP_SECRET.
         """
+        if not api_enabled():
+            raise HTTPException(status_code=403, detail=API_DISABLED_MESSAGE)
         raw_body = await request.body()
 
         # Validate signature if app_secret is configured
@@ -786,6 +854,9 @@ def setup_whatsapp_routes(api_router: APIRouter, db, verify_token):
         """Check webhook configuration status"""
         config = await get_wa_config()
         return {
+            "api_enabled": api_enabled(),
+            "channel": "api" if api_enabled() else "whatsapp_web",
+            "message": None if api_enabled() else API_DISABLED_MESSAGE,
             "configured": bool(config),
             "app_secret_set": bool(WA_APP_SECRET),
             "app_id": WA_APP_ID or None,

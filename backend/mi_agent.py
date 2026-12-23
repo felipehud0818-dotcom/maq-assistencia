@@ -60,16 +60,23 @@ def region_context(q: str, docs: list) -> str:
     return "\n".join(out)
 
 
-# --- Memória persistente (por usuário, vale para todas as conversas) ---
-async def get_memories(mongo_db, email: str):
-    return await mongo_db["mi_memories"].find({"user_email": email}, {"_id": 0}).sort("created_at", -1).to_list(200)
+# --- Memória persistente (regras/observações/preferências/correções/fatos;
+# vale para todas as conversas e, no escopo empresa, para toda a equipe) ---
+async def get_memories(mongo_db, email: str, is_admin: bool = False):
+    import mi_memory
+    service = mi_memory.MemoryService(mi_memory.MongoMemoryStore(mongo_db))
+    return await service.list_visible(email, include_all=is_admin)
 
 
-async def remember(mongo_db, email: str, fact: str):
+async def remember(mongo_db, email: str, fact: str, kind: str = None,
+                   scope: str = None):
+    import mi_memory
     fact = (fact or "").strip()
-    if fact:
-        await mongo_db["mi_memories"].insert_one({"id": str(uuid.uuid4()), "user_email": email, "fact": fact[:1000],
-                                                  "created_at": datetime.now(timezone.utc).isoformat()})
+    if not fact:
+        return None
+    service = mi_memory.MemoryService(mi_memory.MongoMemoryStore(mongo_db))
+    return await service.remember(user_email=email, fact=fact, kind=kind,
+                                  scope=scope, source="chat")
 
 
 # --- Ações ---
@@ -90,8 +97,8 @@ ACTIONS_PROMPT = (
     "(número da OS é gerado automaticamente se não informado)\n"
     '- {"type":"edit_docx","replacements":[{"find":"texto exato do documento","replace":"novo texto"}],"pdf":false} → edita o '
     "DOCX anexado mantendo layout e todo o resto do conteúdo igual (só troca os trechos indicados; use pdf=true para entregar em PDF).\n"
-    '- {"type":"send_whatsapp","os_number":"... (ou \"phone\":\"31999999999\")","text":"mensagem"} → envia WhatsApp pelo número oficial '
-    "da Mastermaq (o cliente precisa ter falado com a empresa nas últimas 24h, senão a Meta recusa).\n"
+    '- {"type":"send_whatsapp","os_number":"... (ou \"phone\":\"31999999999\")","text":"mensagem"} → envia pelo WhatsApp Web '
+    "na sessão da MI no PC local (a API oficial está desativada; o envio ainda pede aprovação com o texto exato).\n"
     '- {"type":"delete_os","os_number":"..."} → exclui a OS definitivamente.\n'
     '- {"type":"register_fee_payment","os_number":"...","amount":150.0,"paid_at":"AAAA-MM-DD","method":"pix|dinheiro|debito|credito",'
     '"payer":"nome de quem pagou","transaction_id":"..."} → registra a TAXA DE VISITA como PAGA a partir do comprovante enviado '
@@ -159,7 +166,9 @@ def summarize(a: dict) -> str:
                 f" em {a.get('paid_at') or 'hoje'} via {a.get('method') or 'pix'}" + (f" — pagador {a['payer']}" if a.get("payer") else "")
                 + (" · com comprovante anexado" if a.get("receipt_photo") else ""))
     if t == "send_whatsapp":
-        return f"Enviar WhatsApp para {a.get('os_number') and 'OS ' + str(a['os_number']) or a.get('phone')}: \"{a.get('text')}\""
+        return (f"Enviar pelo WhatsApp Web para "
+                f"{a.get('os_number') and 'OS ' + str(a['os_number']) or a.get('phone')}: "
+                f"\"{a.get('text')}\" (aprovação com texto exato em seguida)")
     if t == "create_os":
         return "Criar OS: " + "; ".join(f"{k}={v}" for k, v in (a.get("fields") or {}).items() if v)
     if t == "whatsapp_web_task":
@@ -326,15 +335,41 @@ async def execute(db, a: dict, payload: dict = None):
     if t == "register_fee_payment":
         return await _register_fee_payment(db, a)
     if t == "send_whatsapp":
-        from whatsapp_module import send_text
+        # WhatsApp de verdade = WhatsApp Web. A API oficial só entra com
+        # opt-in explícito (MI_WHATSAPP_API_ENABLED=true + credenciais);
+        # sem isso, nada é enviado "para o vazio": vira tarefa no PC
+        # local, com aprovação do texto exato antes de enviar.
+        import whatsapp_module
         phone = a.get("phone")
+        contact = ""
         if a.get("os_number"):
-            d = await db.service_orders.find_one({"os_number": str(a["os_number"])}, {"phone1": 1}) or {}
+            d = await db.service_orders.find_one(
+                {"os_number": str(a["os_number"])},
+                {"phone1": 1, "customer_name": 1}) or {}
             phone = d.get("phone1")
+            contact = d.get("customer_name") or ""
             if not phone:
                 raise ValueError(f"OS {a['os_number']} sem telefone")
-        sent_to = await send_text(db, phone, a.get("text") or "")
-        return f"WhatsApp enviado para {sent_to}."
+        if whatsapp_module.api_enabled():
+            sent_to = await whatsapp_module.send_text(
+                db, phone, a.get("text") or "")
+            return f"WhatsApp (API oficial, opt-in ativo) enviado para {sent_to}."
+        import mi_local_agent
+        from server import mongo_db
+        spec = {"action": "enviar", "contact": contact,
+                "phone": phone or "", "text": a.get("text") or ""}
+        tid = await mi_local_agent.queue_whatsapp_task(
+            mongo_db, payload, spec,
+            conversation_id=a.get("conversation_id"))
+        online = await mi_local_agent.mi_local_agent_device_online(
+            mongo_db, payload)
+        where = ("começará agora na janela da MI" if online else
+                 "está na fila e sai quando o PC conectar")
+        return {"text": (f"Tarefa {tid} de envio pelo WhatsApp Web "
+                         f"criada para {contact or phone}; {where}. "
+                         "O envio pede sua aprovação com o texto exato "
+                         "antes de sair (API oficial desativada)."),
+                "task_id": tid, "executor": "local"}
     if t == "create_os":
         r = await CREATE_OS(dict(a.get("fields") or {}), payload or {})
         num = r.get("os_number") if isinstance(r, dict) else getattr(r, "os_number", None)

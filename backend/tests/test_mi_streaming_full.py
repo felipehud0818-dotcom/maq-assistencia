@@ -613,7 +613,12 @@ def test_stream_cancel_interrupts_model(monkeypatch):
     assert progress["status"] == "cancelled"
 
 
-def test_stream_client_disconnect_cancels_model(monkeypatch):
+def test_stream_client_disconnect_keeps_running_in_background(monkeypatch):
+    """Fatia 2 (pedido do Felipe): fechar aba/app NÃO cancela.
+
+    A execução continua no servidor, grava a resposta no chat e avisa
+    por push. Cancelar só pelo endpoint explícito.
+    """
     import httpx
     from fastapi import APIRouter, FastAPI, Request
     from starlette.requests import Request as StarletteRequest
@@ -628,6 +633,17 @@ def test_stream_client_disconnect_cancels_model(monkeypatch):
         return False
 
     monkeypatch.setattr(mi_module, "_finance_unlocked", unlocked)
+    pushes = []
+
+    class FakePush:
+        def __init__(self, store):
+            pass
+
+        async def send_to_user(self, email, payload):
+            pushes.append(payload)
+            return {"sent": 1}
+
+    monkeypatch.setattr(mi_module.mi_notifications, "PushService", FakePush)
     app = FastAPI()
     router = APIRouter(prefix="/api")
     mi_module.setup_mi_routes(router, db, mongo, require_admin)
@@ -635,23 +651,21 @@ def test_stream_client_disconnect_cancels_model(monkeypatch):
 
     state = {"cancelled": False, "started": False}
 
-    async def hanging_stream(messages, instructions, **kwargs):
+    async def slow_stream(messages, instructions, **kwargs):
         state["started"] = True
         try:
             yield {"type": "commentary", "text": COMMENTARY}
-            await asyncio.sleep(3600)
-            yield completed_event("resp_never", message="nunca")
+            await asyncio.sleep(1.2)
+            yield {"type": "delta", "text": "Terminei em segundo plano."}
+            yield completed_event(
+                "resp_bg", message="Terminei em segundo plano.")
         except asyncio.CancelledError:
             state["cancelled"] = True
             raise
 
-    monkeypatch.setattr(muse, "stream_chat_response", hanging_stream)
+    monkeypatch.setattr(muse, "stream_chat_response", slow_stream)
 
     async def disconnected(self):
-        # ASGI transport never sends http.disconnect; simulate the client
-        # going away once the model is running (uvicorn sets this for real,
-        # and Starlette also cancels the response generator, whose finally
-        # cancels the runner task).
         return state["started"]
 
     monkeypatch.setattr(StarletteRequest, "is_disconnected", disconnected)
@@ -666,13 +680,16 @@ def test_stream_client_disconnect_cancels_model(monkeypatch):
                           "request_id": "run-disconnect-1"}) as resp:
                 assert resp.status_code == 200
                 async for _chunk in resp.aiter_text():
-                    pass
+                    pass  # cliente "fechou a aba"
             for _ in range(100):
-                if state["cancelled"]:
+                if mongo["mi_messages"].docs and \
+                        mongo["mi_messages"].docs[-1].get("role") == "assistant":
                     break
                 await asyncio.sleep(0.05)
 
     run(scenario())
-    assert state["cancelled"] is True
-    assert [m for m in mongo["mi_messages"].docs
-            if m.get("role") == "assistant"] == []
+    assert state["cancelled"] is False
+    assert mongo["mi_messages"].docs[-1]["content"] == \
+        "Terminei em segundo plano."
+    assert pushes and pushes[0]["title"] == "MI: tarefa concluída"
+

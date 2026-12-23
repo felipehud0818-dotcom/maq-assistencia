@@ -651,6 +651,54 @@ async def get_route_by_id(route_id: str, payload: dict = Depends(verify_token)):
     return route
 
 
+async def _notify_route_schedule(db, route: dict, payload: dict):
+    """Agendamento do roteiro: API oficial (opt-in) ou WhatsApp Web."""
+    try:
+        import whatsapp_module
+        if whatsapp_module.api_enabled():
+            await whatsapp_module.send_route_schedule(db, route)
+            return
+        from server import mongo_db
+        import mi_local_agent
+        import mi_notifications
+        when = whatsapp_module._schedule_when(route.get("date"))
+        queued = 0
+        for order in route.get("orders") or []:
+            os_doc = await db.service_orders.find_one(
+                {"os_number": order.get("os_number")},
+                {"phone1": 1, "product": 1, "model": 1,
+                 "customer_name": 1}) or {}
+            phone = order.get("phone1") or os_doc.get("phone1") or ""
+            if len("".join(c for c in str(phone) if c.isdigit())) < 10:
+                logger.warning("[WA Web] OS %s sem telefone; agendamento "
+                               "não enfileirado", order.get("os_number"))
+                continue
+            name = (order.get("customer_name")
+                    or os_doc.get("customer_name") or "cliente")
+            product = os_doc.get("product") or os_doc.get("model") \
+                or "seu equipamento"
+            text = whatsapp_module.SCHEDULE_TEXT
+            for i, value in enumerate(
+                    [name.split()[0].title(), str(order.get("os_number")),
+                     product, when], 1):
+                text = text.replace("{{" + str(i) + "}}", value)
+            await mi_local_agent.queue_whatsapp_task(
+                mongo_db, payload,
+                {"action": "enviar", "contact": name, "phone": phone,
+                 "text": text})
+            queued += 1
+        if queued and (payload or {}).get("email"):
+            await mi_notifications.notify_user(
+                mongo_db, payload["email"],
+                title="MI: agendamentos do roteiro no WhatsApp Web",
+                body=f"{queued} mensagem(ns) de agendamento aguardam sua "
+                     "aprovação (texto exato) para sair pelo WhatsApp "
+                     "Web no PC local. A API oficial está desativada.",
+                url="/mi", tag="mi-whatsapp-roteiro")
+    except Exception:
+        logger.exception("[WA Web] agendamento do roteiro falhou")
+
+
 @router.post("/")
 async def create_route(route_data: RouteCreate, payload: dict = Depends(verify_token)):
     db = get_db()
@@ -665,9 +713,11 @@ async def create_route(route_data: RouteCreate, payload: dict = Depends(verify_t
     route_dict["orders"] = await _sync_orders_coords(db, route_dict["orders"])
     await db.routes.insert_one(route_dict)
     route_dict.pop("_id", None)
-    # Mensagem de agendamento automática no WhatsApp para cada OS do roteiro.
-    from whatsapp_module import send_route_schedule
-    asyncio.create_task(send_route_schedule(db, dict(route_dict)))
+    # Mensagem de agendamento no WhatsApp para cada OS do roteiro.
+    # API oficial só com opt-in; sem ele, vira tarefa do WhatsApp Web
+    # (PC local) aguardando aprovação do texto exato — nunca some.
+    asyncio.create_task(_notify_route_schedule(db, dict(route_dict),
+                                               payload))
     return route_dict
 
 

@@ -82,7 +82,7 @@ TOOLS = [
         {"texto": _STR, "somente_abaixo_minimo": {"type": "boolean"}, "limite": _LIMIT}),
     _fn("buscar_manuais", "Busca trechos dos manuais técnicos indexados (códigos de erro, procedimentos, peças).",
         {"texto": _STR}, ["texto"]),
-    _fn("mensagens_whatsapp", "Últimas mensagens do WhatsApp oficial, opcionalmente de um telefone ou da OS.",
+    _fn("mensagens_whatsapp", "Últimas mensagens do WhatsApp Web (monitor da MI), opcionalmente de um telefone ou da OS. A API oficial está desativada.",
         {"telefone": _STR, "os_numero": _STR, "limite": _LIMIT}),
     _fn("propor_acao", "Propõe uma ação que ALTERA dados ou executa algo (criar/editar OS ou roteiro, enviar WhatsApp, "
         "sincronizar Telecontrol, laudo, taxa paga, PDF, memória...). Nada é executado sem o usuário confirmar. "
@@ -224,6 +224,28 @@ async def mensagens_whatsapp(ctx, a):
         o = await ctx.db.service_orders.find_one({"os_number": _s(a["os_numero"])}, {"phone1": 1})
         phone = re.sub(r"\D", "", _s((o or {}).get("phone1")))
     lim = min(int(a.get("limite") or 20), 50)
+    import whatsapp_module
+    if not whatsapp_module.api_enabled():
+        # Leitura pelo WhatsApp Web: registros do monitor (conversas,
+        # estado, última mensagem, OS criada) + fila de envios.
+        try:
+            convs = await ctx.mongo_db["mi_whatsapp_conversations"].find(
+                {}, {"_id": 0}).sort("updated_at", -1).to_list(100)
+        except Exception:
+            convs = []
+        if phone:
+            convs = [c for c in convs
+                     if phone[-8:] in re.sub(r"\D", "", str(c.get("phone")))]
+        return {"fonte": "whatsapp_web",
+                "nota": "API oficial desativada; para ler a conversa ao "
+                        "vivo use whatsapp_web (nao_lidas/ler) no PC local.",
+                "mensagens": [{
+                    "direcao": "inbound", "contato": c.get("name") or c.get("phone"),
+                    "telefone": c.get("phone"), "status": c.get("state"),
+                    "quando": c.get("last_message_at"),
+                    "os_number": c.get("os_number"),
+                    "texto": _s(c.get("last_message"))[:300]}
+                    for c in convs[:lim]]}
     docs = (await ctx.db.whatsapp_messages.find({"direction": "inbound"}, {"_id": 0}).sort("received_at", -1).to_list(200)
             + await ctx.db.whatsapp_messages.find({"direction": "outbound"}, {"_id": 0}).sort("sent_at", -1).to_list(200))
     docs.sort(key=lambda m: _s(m.get("received_at") or m.get("sent_at")), reverse=True)

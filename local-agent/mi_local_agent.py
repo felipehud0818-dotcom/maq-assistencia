@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import sys
 import time
 import logging
@@ -30,14 +31,14 @@ try:
 except ImportError:  # pacote .zip antigo sem o módulo: segue sem auto-update
     agent_update = None
 
-AGENT_VERSION = "2.4.0"
+AGENT_VERSION = "2.5.0"
 CAPABILITIES = {
     "hybrid": True, "structured_snapshot": True, "downloads": True,
     "uploads": True, "tabs": True, "screenshot": True,
     "auto_update": agent_update is not None, "tray_diagnostics": True,
     "login_wait": True, "login_session": True, "vault_fill": True,
     "persistent_browser": True, "task_checkpoint": True,
-    "whatsapp_web": True,
+    "whatsapp_web": True, "whatsapp_monitor": True,
 }
 LOGIN_WAIT_MESSAGE = (
     "Faça login na janela aberta do navegador e clique em "
@@ -156,6 +157,11 @@ PROFILE = Path(os.path.expandvars(os.getenv("MI_AGENT_PROFILE_DIR", os.path.join
 KEYRING_SERVICE = "Mastermaq MI Local Agent"
 KEYRING_USER = "device-token"
 POLL_SECONDS = max(3, int(os.getenv("MI_AGENT_POLL_SECONDS", "5")))
+WHATSAPP_POLL_SECONDS = max(
+    20, int(os.getenv("MI_WHATSAPP_POLL_SECONDS", "60")))
+WHATSAPP_MONITOR_ENABLED = os.getenv(
+    "MI_WHATSAPP_MONITOR", "1").strip().lower() not in (
+        "0", "false", "nao", "off")
 VIEWPORT = {"width": 1365, "height": 900}
 
 
@@ -942,6 +948,104 @@ class BrowserDriver:
                       r"search or start new chat)", folded):
             return "connected"
         return "unknown"
+
+    WHATSAPP_CHATS_JS = r"""
+    () => {
+      const rows = Array.from(document.querySelectorAll(
+        '#pane-side [role="listitem"], #pane-side [role="row"], '
+        + '[data-testid="cell-frame-container"]'));
+      const seen = new Set();
+      const chats = [];
+      for (const row of rows) {
+        const titleEl = row.querySelector('span[title]');
+        const name = titleEl ? (titleEl.getAttribute('title') || '').trim() : '';
+        if (!name || seen.has(name)) continue;
+        seen.add(name);
+        let unread = 0;
+        const badge = row.querySelector(
+          'span[aria-label*="não lida"], span[aria-label*="nao lida"], '
+          + 'span[aria-label*="unread"]');
+        if (badge) {
+          const m = (badge.getAttribute('aria-label') || '').match(/\d+/);
+          unread = m ? parseInt(m[0], 10) : 1;
+        }
+        const spans = Array.from(row.querySelectorAll('span[title]'))
+          .map((el) => (el.getAttribute('title') || '').trim())
+          .filter((t) => t && t !== name);
+        const preview = spans.length ? spans[spans.length - 1] : '';
+        const isGroup = !!row.querySelector(
+          '[data-icon="default-group"], [data-icon="group"]')
+          || /grupo/i.test(row.getAttribute('aria-label') || '');
+        chats.push({name, unread, preview, is_group: isGroup,
+                    messages: []});
+        if (chats.length >= 40) break;
+      }
+      return chats;
+    }
+    """
+
+    WHATSAPP_MESSAGES_JS = r"""
+    () => {
+      const out = [];
+      const nodes = document.querySelectorAll(
+        '#main div.message-in, #main [data-id] div.message-in');
+      for (const node of nodes) {
+        const textEl = node.querySelector(
+          'span.selectable-text, span[dir="ltr"], span[dir="auto"]');
+        const text = textEl ? (textEl.innerText || '').trim() : '';
+        if (!text) continue;
+        const holder = node.closest('[data-id]');
+        out.push({id: holder ? holder.getAttribute('data-id') : '',
+                  text, from_me: false});
+      }
+      return out.slice(-10);
+    }
+    """
+
+    def whatsapp_chats(self) -> dict:
+        """Lista de conversas + mensagens novas (monitor, sem fechar).
+
+        Só lê a aba do WhatsApp Web já aberta na sessão residente.
+        Conversa não lida é aberta para ler as mensagens recebidas
+        (é o atendimento automático autorizado); grupo não é aberto
+        para resposta, só reportado. Nada é enviado aqui.
+        """
+        if host_of(self.current_url) != "web.whatsapp.com":
+            return {"state": "unknown", "chats": []}
+        state = self.whatsapp_state()
+        if state != "connected":
+            return {"state": state, "chats": []}
+        try:
+            chats = self.page.evaluate(self.WHATSAPP_CHATS_JS) or []
+        except Exception:
+            return {"state": state, "chats": []}
+        for chat in chats:
+            if not chat.get("unread"):
+                continue
+            try:
+                row = self.page.locator(
+                    '#pane-side [role="listitem"], '
+                    '#pane-side [role="row"]').filter(
+                        has_text=str(chat.get("name") or "")).first
+                row.click(timeout=5000)
+                self.page.wait_for_timeout(700)
+                chat["messages"] = self.page.evaluate(
+                    self.WHATSAPP_MESSAGES_JS) or []
+                header = ""
+                try:
+                    header = self.page.evaluate(
+                        "() => { const h = document.querySelector("
+                        "'#main header'); return h ? h.innerText : ''; }")
+                except Exception:
+                    pass
+                if header and re.search(
+                        r"\b(participantes|participants)\b",
+                        header, re.IGNORECASE):
+                    chat["is_group"] = True
+            except Exception:
+                # Preview já vai no relatório; backend deduplica.
+                chat["messages"] = []
+        return {"state": state, "chats": chats}
 
     def fill_credential(self, username, password, username_ref=None,
                         password_ref=None, expected_domain=None,
@@ -1737,6 +1841,84 @@ def run_login_session(client, driver: BrowserDriver, task: dict):
         outcome, "error")
 
 
+_WHATSAPP_LAST_POLL = {"at": 0.0}
+_WHATSAPP_MARKER = LOG_DIR / "whatsapp-monitor.json"
+
+
+def _whatsapp_marker_connected() -> bool:
+    try:
+        data = json.loads(_WHATSAPP_MARKER.read_text(encoding="utf-8"))
+        return bool(data.get("connected_once"))
+    except Exception:
+        return False
+
+
+def whatsapp_monitor_poll(client) -> bool:
+    """Lê o WhatsApp Web na sessão residente e reporta ao backend.
+
+    Sem fechar janela e sem roubar a aba atual: usa a aba do WhatsApp
+    se existir; se o navegador já está aberto, abre o WhatsApp numa
+    aba nova e volta para a anterior. Se o navegador está fechado, só
+    reabre depois que a sessão já conectou uma vez (marcador local) —
+    o primeiro QR é sempre a pedido do usuário (painel/bandeja).
+    """
+    if not WHATSAPP_MONITOR_ENABLED:
+        return False
+    now = time.time()
+    if now - _WHATSAPP_LAST_POLL["at"] < WHATSAPP_POLL_SECONDS:
+        return False
+    _WHATSAPP_LAST_POLL["at"] = now
+    driver = BROWSER_SESSION.driver
+    browser_open = driver is not None and not driver.is_closed()
+    if not browser_open and not _whatsapp_marker_connected():
+        return False
+    previous_page = None
+    try:
+        driver = BROWSER_SESSION.ensure(["web.whatsapp.com"])
+        pages = [pg for pg in driver.context.pages
+                 if not pg.is_closed()]
+        wa_page = next((pg for pg in pages
+                        if host_of(pg.url or "") == "web.whatsapp.com"),
+                       None)
+        if wa_page is None:
+            previous_page = driver.page
+            wa_page = driver.context.new_page()
+            wa_page.goto(WHATSAPP_URL, wait_until="domcontentloaded",
+                         timeout=30000)
+            wa_page.wait_for_timeout(2500)
+        driver.page = wa_page
+        report = driver.whatsapp_chats()
+        if report.get("state") == "connected":
+            try:
+                _WHATSAPP_MARKER.write_text(
+                    json.dumps({"connected_once": True}),
+                    encoding="utf-8")
+            except Exception:
+                pass
+        api(client, "POST", "/api/mi-local-agent/whatsapp/chats",
+            timeout=30, json=report)
+        log.info("Monitor WhatsApp: estado=%s conversas=%d",
+                 report.get("state"), len(report.get("chats") or []))
+        return True
+    except Exception:
+        log.warning("Monitor WhatsApp falhou; tenta no próximo ciclo.",
+                    exc_info=True)
+        return False
+    finally:
+        # Volta para a aba que o usuário estava usando; a aba do
+        # WhatsApp continua aberta na sessão residente.
+        try:
+            if previous_page is not None and not previous_page.is_closed():
+                previous_page.bring_to_front()
+                if BROWSER_SESSION.driver is not None:
+                    BROWSER_SESSION.driver.page = previous_page
+            if BROWSER_SESSION.driver is not None:
+                BROWSER_SESSION.driver.set_domains([])
+                BROWSER_SESSION.refresh_status()
+        except Exception:
+            pass
+
+
 def run():
     if not acquire_single_instance():
         log.warning("Outro agente MI já está em execução; encerrando esta instância.")
@@ -1782,6 +1964,13 @@ def run():
                     set_tray_title("Conectado — aguardando tarefa")
                     task = payload.get("task")
                     if not task:
+                        # Ocioso: monitor do WhatsApp Web na sessão
+                        # residente (sem fechar janela).
+                        TASK_ACTIVE.set()
+                        try:
+                            whatsapp_monitor_poll(client)
+                        finally:
+                            TASK_ACTIVE.clear()
                         STOP_EVENT.wait(POLL_SECONDS)
                         continue
 

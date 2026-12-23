@@ -412,7 +412,7 @@ def test_agent_wait_for_qr_auto_resumes(tmp_path, monkeypatch):
     assert result["outcome"] == "resumed_auto"
     assert any(fields.get("whatsapp_state") == "connected"
                for _event, fields in controls)
-    assert agent.AGENT_VERSION == "2.4.0"
+    assert agent.AGENT_VERSION == "2.5.0"
     assert agent.CAPABILITIES["whatsapp_web"] is True
 
 
