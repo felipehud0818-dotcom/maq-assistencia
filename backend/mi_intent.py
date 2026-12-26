@@ -89,7 +89,10 @@ def _complexity(folded: str, intent: str) -> int:
     return score
 
 
-_REASONING = {0: "minimal", 1: "low", 2: "medium", 3: "high"}
+# Velocidade: medido com Muse — minimal ~1,5s, low ~5s, medium ~15s para responder.
+# Conversa/consulta simples: minimal; dados e ações com ferramentas: low (as ferramentas
+# trazem os fatos); só tarefas realmente multi-frente sobem para medium.
+_REASONING = {0: "minimal", 1: "minimal", 2: "low", 3: "medium"}
 
 
 def classify(text: str,

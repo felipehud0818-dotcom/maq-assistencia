@@ -3,6 +3,7 @@ import axios from 'axios';
 import { toast } from 'sonner';
 import { Plus, Send, Trash2, MessageSquare, Loader2, Sparkles, Paperclip, X, FileText, Check, Brain, Camera, Download, AlertCircle, Mic, Volume2, KeyRound, Eye, EyeOff, Pencil, LogIn, MessageCircle, Bell, BellRing, Pause, Play, RefreshCw, SlidersHorizontal, PanelLeft, Clock } from 'lucide-react';
 import DashboardLayout from '../components/DashboardLayout';
+import { VoiceCall } from '../components/mi/VoiceCall';
 import { useAuth } from '../context/AuthContext';
 import {
   VOICE_STATUS, createVoiceState, voiceReducer,
@@ -1490,13 +1491,13 @@ const VoiceOverlay = ({ voice, caps, messages, onClose, onRetry }) => {
 
 const EmptyState = ({ onPick }) => (
   <div className="h-full flex flex-col items-center justify-center text-center px-4" data-testid="mi-empty-state">
-    <div className="w-14 h-14 rounded-2xl flex items-center justify-center text-white text-xl font-bold mb-4" style={{ background: RED }}>Mi</div>
-    <h2 className="text-2xl font-semibold text-gray-900" style={{ fontFamily: 'Manrope, sans-serif' }}>Como posso ajudar?</h2>
-    <p className="text-sm text-gray-500 mt-1">Pergunte sobre qualquer OS ou sobre os manuais técnicos.</p>
+    <div className="w-11 h-11 rounded-full flex items-center justify-center text-gray-900 text-sm font-semibold mb-4 border border-gray-200 bg-white">Mi</div>
+    <h2 className="text-xl font-semibold text-gray-900 tracking-tight" style={{ fontFamily: 'Manrope, sans-serif' }}>Como posso ajudar?</h2>
+    <p className="text-sm text-gray-500 mt-1">OSs, roteiros, manuais, WhatsApp e tarefas no navegador.</p>
     <div className="grid gap-2 mt-6 w-full max-w-md">
       {SUGGESTIONS.map(s => (
         <button key={s} onClick={() => onPick(s)} className="text-left text-sm px-4 py-3 rounded-xl border border-gray-200 bg-white hover:border-gray-400 transition-colors flex items-center gap-2" data-testid="mi-suggestion-btn">
-          <Sparkles size={14} style={{ color: RED }} /> {s}
+          <MessageSquare size={14} className="text-gray-400" /> {s}
         </button>
       ))}
     </div>
@@ -2027,6 +2028,34 @@ export default function MiPage() {
     }
   };
 
+  // Acompanha uma execução pelo servidor até terminar (pausa enquanto a tela está oculta).
+  const recoverRun = async (requestId) => {
+    const started = Date.now();
+    while (Date.now() - started < 15 * 60 * 1000) {
+      if (document.hidden) {
+        await new Promise(r => { const on = () => { document.removeEventListener('visibilitychange', on); r(); }; document.addEventListener('visibilitychange', on); });
+      }
+      try {
+        const { data: p } = await axios.get(`${API}/mi/progress/${requestId}`, auth());
+        if (p?.status === 'completed' && p.conversation_id) {
+          const { data: list } = await axios.get(`${API}/mi/conversations/${p.conversation_id}/messages`, auth());
+          // Pronto s\u00f3 quando a resposta j\u00e1 foi gravada depois da pergunta.
+          const last = list[list.length - 1];
+          if (last?.role === 'assistant') return { conversation_id: p.conversation_id, message: last };
+        }
+        if (p?.status === 'error' || p?.status === 'cancelled') {
+          const err = new Error(p.label || 'A MI não conseguiu concluir.');
+          err.final = true;
+          throw err;
+        }
+      } catch (e) {
+        if (e?.final) throw e;
+      }
+      await new Promise(r => setTimeout(r, 2000));
+    }
+    throw new Error('A MI ainda está trabalhando — o resultado aparece no chat e por notificação.');
+  };
+
   const tryStreamChat = async (msg, requestId, atts = []) => {
     let response;
     try {
@@ -2043,8 +2072,12 @@ export default function MiPage() {
     let buffer = '';
     let completed = null;
     let failed = null;
+    let broken = false;
     for (;;) {
-      const { done, value } = await reader.read();
+      let chunkRead;
+      // Celular em segundo plano / rede caiu: a execução continua no servidor.
+      try { chunkRead = await reader.read(); } catch { broken = true; break; }
+      const { done, value } = chunkRead;
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
       const chunks = buffer.split('\n\n');
@@ -2097,9 +2130,14 @@ export default function MiPage() {
       }
     }
     if (failed) throw new Error(failed);
-    if (!completed) throw new Error('Erro ao falar com a Mi');
+    if (!completed) {
+      // Conexão caiu antes do fim (aba em segundo plano, troca de rede): retoma pelo servidor,
+      // sem reenviar o pedido e sem duplicar execução.
+      setProgress(prev => ({ ...(prev || {}), id: requestId, status: 'running', label: broken ? 'Reconectando… a MI continua trabalhando' : 'Aguardando a MI concluir…' }));
+      completed = await recoverRun(requestId);
+    }
     setActiveId(completed.conversation_id);
-    setMessages(prev => [...prev, completed.message]);
+    setMessages(prev => (prev.some(m => m.id === completed.message?.id) ? prev : [...prev, completed.message]));
     setProgress({ id: requestId, status: 'completed', events: [] });
     return { content: completed.message?.content || '', actions: completed.message?.actions || [] };
   };
@@ -2128,9 +2166,7 @@ export default function MiPage() {
             <button onClick={() => setHistOpen(o => !o)} aria-expanded={histOpen}
               className="flex items-center gap-1.5 text-xs font-medium px-2 py-1.5 rounded-md border border-gray-200" style={{ color: NAVY }}
               data-testid="mi-history-toggle-btn"><PanelLeft size={14} /> <span className="hidden sm:inline">Conversas</span> ({convs.length})</button>
-            <span className="hidden lg:block text-xs text-gray-500 truncate">
-              Histórico é a área principal; ferramentas ficam recolhidas ao lado.
-            </span>
+            <span className="flex-1" />
             <div className="ml-auto flex items-center gap-2">
               {(bgSummary.active > 0 || approvalsCount > 0) && (
                 <button onClick={() => setToolsOpen(true)}
@@ -2227,7 +2263,8 @@ export default function MiPage() {
                 onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } }}
                 onPaste={e => { const f = e.clipboardData?.files; if (f?.length) { e.preventDefault(); uploadFiles(f); } }}
                 rows={1}
-                placeholder="Pergunte à Mi ou anexe até 10 arquivos (PDF, DOCX, XLSX, CSV, imagem...)"
+                placeholder="Pergunte à Mi…"
+                title="Anexe até 10 arquivos (PDF, DOCX, XLSX, CSV, imagem)"
                 className="flex-1 min-w-0 resize-none outline-none text-sm max-h-40 py-1.5 bg-transparent"
                 data-testid="mi-input"
               />
@@ -2249,9 +2286,9 @@ export default function MiPage() {
                 <Send size={16} />
               </button>
             </div>
-            <div className="max-w-3xl mx-auto mt-1.5 text-[11px] text-gray-500" data-testid="mi-voice-status">
+            <div className="max-w-3xl mx-auto mt-1.5 text-[11px] text-gray-400 hidden sm:block" data-testid="mi-voice-status">
               {voiceCaps.recognition
-                ? 'Toque no microfone para conversar por voz: contínua, pode interromper falando por cima, encerre no X.'
+                ? 'Microfone abre uma chamada de voz com a MI — fale por cima para interromper.'
                 : 'Voz não suportada neste navegador — use o Chrome ou o Edge para falar com a MI. O chat por texto funciona normalmente.'}
             </div>
           </form>
@@ -2267,7 +2304,7 @@ export default function MiPage() {
         )}
       </div>
       {voiceOpen && (
-        <VoiceOverlay voice={voice} caps={voiceCaps} messages={messages}
+        <VoiceCall voice={voice} caps={voiceCaps} messages={messages}
           onClose={closeVoice}
           onRetry={() => dispatchVoice({ type: 'ACTIVATE' })} />
       )}

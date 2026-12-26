@@ -1532,7 +1532,10 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
                     [], instructions,
                     tools=muse_tools,
                     max_output_tokens=cfg.max_output_tokens,
-                    reasoning_effort=intent["reasoning_effort"],
+                    # Depois das ferramentas os fatos já estão nas saídas: síntese com
+                    # raciocínio mínimo (tarefas multi-frente mantêm o nível da intenção).
+                    reasoning_effort=("minimal" if intent.get("complexity", 2) <= 2
+                                      else intent["reasoning_effort"]),
                     emit=emit, run_id=run_id,
                     previous_response_id=response["response_id"],
                     tool_outputs=outputs,

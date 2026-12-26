@@ -11,6 +11,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import stop_state  # noqa: E402
 
 SEQ = ["A", "B", "C"]
+_LOOP = asyncio.new_event_loop()
 
 
 def test_next_all_pending_is_first():
@@ -50,14 +51,14 @@ def mdb(monkeypatch):
     monkeypatch.setattr(stop_state, "_mirror_route", _noop)
     yield db
     for col in ("route_stop_status", "route_stop_status_history"):
-        asyncio.get_event_loop().run_until_complete(db[col].delete_many({"route_id": "TEST_route"}))
+        _LOOP.run_until_complete(db[col].delete_many({"route_id": "TEST_route"}))
 
 
 ROUTE = {"id": "TEST_route", "orders": [{"os_number": n, "sequence": i} for i, n in enumerate(SEQ)]}
 
 
 def _run(coro):
-    return asyncio.get_event_loop().run_until_complete(coro)
+    return _LOOP.run_until_complete(coro)
 
 
 def test_statuses_survive_session_end_and_restart(mdb):

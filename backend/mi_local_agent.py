@@ -1489,6 +1489,7 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
         # Model turns per request: invalid actions, stage advances and
         # incomplete responses are handled here, in the same window,
         # without killing the task or costing an agent roundtrip.
+        pending_call_id = None
         for _turn in range(10):
             try:
                 if retry_inputs is not None:

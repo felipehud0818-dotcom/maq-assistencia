@@ -295,7 +295,7 @@ async def execute(db, a: dict, payload: dict = None):
         tid = await mi_local_agent.queue_whatsapp_task(
             mongo_db, payload, spec,
             conversation_id=a.get("conversation_id"))
-        if await mi_local_agent_device_online(mongo_db, payload):
+        if await mi_local_agent.mi_local_agent_device_online(mongo_db, payload):
             text = (f"Tarefa {tid} do WhatsApp Web enviada para o "
                     "agente local. Ela começará agora na janela da MI.")
         else:
@@ -575,7 +575,6 @@ def _edit_docx(data: bytes, replacements: list) -> tuple:
 
 
 def _docx_to_pdf(data: bytes) -> bytes:
-    import os
     import subprocess
     import tempfile
     with tempfile.TemporaryDirectory() as d:
