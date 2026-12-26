@@ -179,20 +179,23 @@ class TestMiScreenWiring(unittest.TestCase):
         ])
 
     def test_voice_overlay_continuous_no_button_x_barge_in(self):
-        self.assertMarkers([
-            'data-testid="mi-voice-overlay"',
-            'data-testid="mi-voice-close-btn"',
-            'data-testid="mi-voice-indicator"',
-            'data-testid="mi-voice-unsupported"',
-            "closeVoice",
-            "dispatchVoice({ type: 'DEACTIVATE' })",
-            # TTS por frases a partir do streaming.
-            "splitSpeechSentences(stream.buffer)",
-            "enqueueSentence(sentence)",
-            "streamSpeechRef",
-            # Mensagens da voz no histórico + recentes no overlay.
-            'data-testid="mi-voice-recent"',
-        ])
+        # Chamada global: overlay em VoiceCall, motor no provedor do App.
+        call = (REPO / "frontend" / "src" / "components" / "mi"
+                / "VoiceCall.js").read_text(encoding="utf-8")
+        ctx = (REPO / "frontend" / "src" / "context" / "MiCallContext.js") \
+            .read_text(encoding="utf-8")
+        for marker in ('data-testid="mi-voice-overlay"',
+                       'data-testid="mi-voice-close-btn"',
+                       'mi-voice-indicator',
+                       'data-testid="mi-voice-unsupported"',
+                       'data-testid="mi-voice-recent"'):
+            self.assertIn(marker, call)
+        for marker in ("DEACTIVATE",
+                       # TTS por frases a partir do streaming.
+                       "splitSpeechSentences(stream.buffer)",
+                       "enqueueSentence(sentence)",
+                       "streamSpeechRef"):
+            self.assertIn(marker, ctx)
         # Sem botão/checkbox de conversa contínua (é o padrão).
         self.assertNotIn("mi-voice-continuous", PAGE)
         self.assertNotIn("SET_CONTINUOUS", PAGE)

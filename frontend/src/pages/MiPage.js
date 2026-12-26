@@ -4,12 +4,8 @@ import { toast } from 'sonner';
 import { Plus, Send, Trash2, MessageSquare, Loader2, Sparkles, Paperclip, X, FileText, Check, Brain, Camera, Download, AlertCircle, Mic, Volume2, KeyRound, Eye, EyeOff, Pencil, LogIn, MessageCircle, Bell, BellRing, Pause, Play, RefreshCw, SlidersHorizontal, PanelLeft, Clock } from 'lucide-react';
 import DashboardLayout from '../components/DashboardLayout';
 import { useAuth } from '../context/AuthContext';
-import {
-  VOICE_STATUS, createVoiceState, voiceReducer,
-  voiceCapabilities, getRecognitionConstructor, extractTranscript,
-  isLikelyEcho, isBargeIn, summarizeForSpeech, pickPtBrVoice,
-  classifyRecognitionError, recognitionErrorMessage, splitSpeechSentences,
-} from '../lib/miVoice';
+import { useMiCall } from '../context/MiCallContext';
+import { VOICE_STATUS, VOICE_STATUS_LABEL } from '../lib/miVoice';
 import {
   normalizeSuggestedActions, MEMORY_KINDS, memoryKindLabel, memoryScopeLabel,
   groupMemories, learnedMemoriesFromMessage, taskStatusLabel, summarizeTasks,
@@ -691,14 +687,32 @@ const VaultPanel = ({ auth, onClose, onContinueTask, onRefreshAgent }) => {
 const isWhatsAppSendApproval = (task) =>
   (task?.pending_safety_checks || []).some(check => check?.code === 'whatsapp_send');
 
+// Texto editado no cartão de aprovação do WhatsApp, por tarefa: ao aprovar,
+// vai como edited_text e vira o texto exato aprovado (o backend confere o
+// hash antes de enviar; divergente não envia).
+const whatsappEditedTexts = new Map();
+
 const WhatsAppApprovalDetail = ({ task }) => {
   const check = (task?.pending_safety_checks || []).find(c => c?.code === 'whatsapp_send');
   const wa = check?.whatsapp || {};
+  const [text, setText] = useState(wa.text || '');
+  useEffect(() => { setText(wa.text || ''); }, [task?.id, wa.text]);
   if (!check) return null;
+  const edited = text !== (wa.text || '');
   return (
-    <div className="rounded-md border border-green-200 bg-green-50 px-2 py-1.5 space-y-0.5" data-testid="mi-whatsapp-approval-detail">
-      <p className="text-[10px] text-green-900">Para: <strong>{wa.recipient || 'contato'}</strong></p>
-      {wa.text ? <p className="text-[10px] text-green-900 whitespace-pre-wrap">Mensagem exata: “{wa.text}”</p> : null}
+    <div className="rounded-md border border-green-200 bg-green-50 px-2 py-1.5 space-y-1" data-testid="mi-whatsapp-approval-detail">
+      <p className="text-[10px] text-green-900">
+        Para: <strong>{wa.recipient || 'contato'}</strong>
+        {wa.is_group ? <strong className="text-red-700"> · GRUPO</strong> : null}
+      </p>
+      <label className="block text-[10px] text-green-900">
+        Mensagem exata que será enviada (pode editar antes de aprovar):
+        <textarea value={text} rows={3} maxLength={4000}
+          onChange={(e) => { setText(e.target.value); whatsappEditedTexts.set(task.id, e.target.value); }}
+          className="mt-0.5 w-full rounded border border-green-300 bg-white px-1.5 py-1 text-[11px] text-gray-900"
+          data-testid={`mi-whatsapp-approval-text-${task.id}`} />
+      </label>
+      {edited ? <p className="text-[10px] text-amber-800">Texto editado: ao aprovar, envia exatamente este texto.</p> : null}
       {wa.attachment_name ? <p className="text-[10px] text-green-900">Anexo: {wa.attachment_name}</p> : null}
     </div>
   );
@@ -1189,11 +1203,12 @@ const BackgroundTasksSection = ({ tasks, onSafetyDecision, onContinueTask, onFin
               {task.executor ? ` · ${task.executor === 'cloud' ? 'nuvem' : 'PC local'}` : ''}
               {task.checkpoint?.progress ? ` · ${task.checkpoint.progress}` : ''}
             </p>
+            {isWhatsAppSendApproval(task) && <WhatsAppApprovalDetail task={task} />}
             <div className="flex flex-wrap gap-1">
               {buttons.approve && (
                 <button type="button" onClick={() => onSafetyDecision(task.id, 'approve')}
                   className="rounded px-2 py-1 text-[11px] text-white" style={{ background: NAVY }}
-                  data-testid={`mi-background-approve-${task.id}`}>Aprovar</button>
+                  data-testid={`mi-background-approve-${task.id}`}>{isWhatsAppSendApproval(task) ? 'Enviar mensagem' : 'Aprovar'}</button>
               )}
               {buttons.deny && (
                 <button type="button" onClick={() => onSafetyDecision(task.id, 'deny')}
@@ -1409,94 +1424,15 @@ const ToolsPanel = ({ auth, agentStatus, pairCode, bgTasks, onClose, onPair,
   </aside>
 );
 
-// Tela cheia de conversa por voz: contínua por padrão (sem botão de
-// conversa contínua), X encerra, mensagens seguem no histórico do chat.
-const VoiceOverlay = ({ voice, caps, messages, onClose, onRetry }) => {
-  const status = voice.status;
-  const recent = messages.slice(-4);
-  const orbClass = status === VOICE_STATUS.LISTENING
-    ? 'animate-pulse' : status === VOICE_STATUS.SPEAKING ? 'animate-pulse' : '';
-  return (
-    <div className="fixed inset-0 z-50 flex flex-col text-white"
-      style={{ background: `linear-gradient(160deg, ${NAVY} 0%, #101a5c 55%, #0a0f38 100%)` }}
-      data-testid="mi-voice-overlay" role="dialog" aria-label="Conversa por voz com a MI">
-      <div className="flex items-center justify-between p-4">
-        <span className="text-sm font-semibold tracking-wide">MI · conversa por voz</span>
-        <button type="button" onClick={onClose} aria-label="Encerrar conversa por voz"
-          className="flex h-10 w-10 items-center justify-center rounded-full bg-white/10 hover:bg-white/20"
-          data-testid="mi-voice-close-btn">
-          <X size={20} />
-        </button>
-      </div>
-      <div className="flex flex-1 min-h-0 flex-col items-center justify-center gap-5 px-6 text-center">
-        {!caps.recognition ? (
-          <div className="max-w-md space-y-3" data-testid="mi-voice-unsupported">
-            <Mic size={40} className="mx-auto opacity-70" />
-            <p className="text-lg font-semibold">Voz não suportada neste navegador</p>
-            <p className="text-sm text-white/80">
-              Use o Chrome ou o Edge (desktop ou Android) para falar com a MI.
-              O chat por texto funciona normalmente — feche no X e continue por aqui.
-            </p>
-          </div>
-        ) : (
-          <>
-            <div className="relative flex h-40 w-40 items-center justify-center" data-testid="mi-voice-indicator" data-status={status}>
-              <span className={`absolute inset-0 rounded-full ${orbClass}`}
-                style={{ background: status === VOICE_STATUS.LISTENING ? RED : 'rgba(255,255,255,0.16)', opacity: status === VOICE_STATUS.SPEAKING ? 0.35 : 0.9 }} />
-              <span className="absolute inset-5 rounded-full bg-white/10" />
-              {status === VOICE_STATUS.THINKING
-                ? <Loader2 size={44} className="relative animate-spin" />
-                : status === VOICE_STATUS.SPEAKING
-                  ? <Volume2 size={44} className="relative" />
-                  : <Mic size={44} className="relative" />}
-            </div>
-            <p className="text-xl font-semibold" data-testid="mi-voice-overlay-status">
-              {status === VOICE_STATUS.LISTENING ? 'Ouvindo… pode falar'
-                : status === VOICE_STATUS.THINKING ? 'Pensando…'
-                  : status === VOICE_STATUS.SPEAKING ? 'Falando… fale por cima para interromper'
-                    : status === VOICE_STATUS.ERROR ? 'Não consegui usar o microfone'
-                      : 'Toque em falar para começar'}
-            </p>
-            {voice.interimTranscript && (
-              <p className="max-w-md text-sm text-white/85" data-testid="mi-voice-interim">“{voice.interimTranscript}”</p>
-            )}
-            {status === VOICE_STATUS.ERROR && (
-              <button type="button" onClick={onRetry}
-                className="rounded-full bg-white px-4 py-2 text-sm font-medium" style={{ color: NAVY }}
-                data-testid="mi-voice-retry-btn">Tentar de novo</button>
-            )}
-            <p className="max-w-md text-xs text-white/70">
-              Conversa contínua: a MI ouve, responde e volta a ouvir sozinha.
-              Pode interromper falando por cima. Encerre no X — as mensagens
-              ficam no histórico do chat. Só a transcrição é enviada; a MI não grava áudio.
-              {!caps.synthesis && ' Este navegador transcreve, mas não lê a resposta em voz alta.'}
-            </p>
-          </>
-        )}
-      </div>
-      {recent.length > 0 && (
-        <div className="mx-auto w-full max-w-2xl space-y-1.5 overflow-y-auto px-4 pb-5 max-h-[28vh]" data-testid="mi-voice-recent">
-          {recent.map(m => (
-            <p key={m.id} className={`text-sm ${m.role === 'user' ? 'text-right text-white' : 'text-white/85'}`}>
-              <span className="font-semibold">{m.role === 'user' ? 'Você: ' : 'MI: '}</span>
-              {String(m.content || '').slice(0, 220)}
-            </p>
-          ))}
-        </div>
-      )}
-    </div>
-  );
-};
-
 const EmptyState = ({ onPick }) => (
   <div className="h-full flex flex-col items-center justify-center text-center px-4" data-testid="mi-empty-state">
-    <div className="w-14 h-14 rounded-2xl flex items-center justify-center text-white text-xl font-bold mb-4" style={{ background: RED }}>Mi</div>
-    <h2 className="text-2xl font-semibold text-gray-900" style={{ fontFamily: 'Manrope, sans-serif' }}>Como posso ajudar?</h2>
-    <p className="text-sm text-gray-500 mt-1">Pergunte sobre qualquer OS ou sobre os manuais técnicos.</p>
+    <div className="w-11 h-11 rounded-full flex items-center justify-center text-gray-900 text-sm font-semibold mb-4 border border-gray-200 bg-white">Mi</div>
+    <h2 className="text-xl font-semibold text-gray-900 tracking-tight" style={{ fontFamily: 'Manrope, sans-serif' }}>Como posso ajudar?</h2>
+    <p className="text-sm text-gray-500 mt-1">OSs, roteiros, manuais, WhatsApp e tarefas no navegador.</p>
     <div className="grid gap-2 mt-6 w-full max-w-md">
       {SUGGESTIONS.map(s => (
         <button key={s} onClick={() => onPick(s)} className="text-left text-sm px-4 py-3 rounded-xl border border-gray-200 bg-white hover:border-gray-400 transition-colors flex items-center gap-2" data-testid="mi-suggestion-btn">
-          <Sparkles size={14} style={{ color: RED }} /> {s}
+          <MessageSquare size={14} className="text-gray-400" /> {s}
         </button>
       ))}
     </div>
@@ -1505,6 +1441,7 @@ const EmptyState = ({ onPick }) => (
 
 export default function MiPage() {
   const { token } = useAuth();
+  const call = useMiCall();
   const auth = useCallback(() => ({ headers: { Authorization: `Bearer ${token}` } }), [token]);
   const [convs, setConvs] = useState([]);
   const [activeId, setActiveId] = useState(null);
@@ -1521,230 +1458,23 @@ export default function MiPage() {
   // Painel de ferramentas RECOLHIDO por padrão: o histórico é a área principal.
   const [toolsOpen, setToolsOpen] = useState(false);
   const [bgTasks, setBgTasks] = useState([]);
-  const [voiceOpen, setVoiceOpen] = useState(false);
   const [agentStatus, setAgentStatus] = useState({ connected: false, devices: [] });
   const [pairCode, setPairCode] = useState("");
   const [vaultOpen, setVaultOpen] = useState(false);
   const fileRef = useRef(null);
   const endRef = useRef(null);
 
-  // --- Conversa por voz ---------------------------------------------------
-  // Estado/efeitos puros em lib/miVoice.js; aqui só executamos os efeitos
-  // (microfone do navegador, síntese de voz, envio pelo fluxo normal).
-  // Nenhum áudio é gravado ou enviado pela MI: só a transcrição em texto.
-  // O microfone só abre quando o usuário ativa o modo voz.
-  const [voiceCaps] = useState(() => (typeof window === 'undefined'
-    ? { recognition: false, synthesis: false, supported: false }
-    : voiceCapabilities(window)));
-  const [voice, setVoice] = useState(() => createVoiceState());
-  const voiceRef = useRef(voice);
-  const recognitionRef = useRef(null);
-  const recognitionActiveRef = useRef(false);
-  const recognitionEndedAtRef = useRef(0);
-  const restartTimerRef = useRef(null);
-  const utteranceIdRef = useRef(0);
-  const spokenTextRef = useRef('');
-  const sendRef = useRef(null);
-  const dispatchVoiceRef = useRef(null);
-  const synthesisWarnedRef = useRef(false);
-  const speechQueueRef = useRef(0); // frases TTS enfileiradas/falando
-  const streamSpeechRef = useRef(null); // TTS por frases do streaming
-  const sendingRef = useRef(false);
-
-  const stopRecognition = useCallback(() => {
-    if (restartTimerRef.current) { clearTimeout(restartTimerRef.current); restartTimerRef.current = null; }
-    try { recognitionRef.current?.stop(); } catch { /* já parado */ }
-  }, []);
-
-  const cancelSpeech = useCallback(() => {
-    utteranceIdRef.current += 1; // invalida onend da fala interrompida
-    speechQueueRef.current = 0;
-    spokenTextRef.current = '';
-    if (streamSpeechRef.current) streamSpeechRef.current.cancelled = true;
-    try { window.speechSynthesis?.cancel(); } catch { /* sem síntese */ }
-  }, []);
-
-  const startRecognition = useCallback(() => {
-    const status = voiceRef.current.status;
-    if (status !== VOICE_STATUS.LISTENING && status !== VOICE_STATUS.SPEAKING) return;
-    if (recognitionActiveRef.current) return;
-    // Evita loop apertado de reabertura após silêncio/erro do navegador.
-    const sinceEnd = Date.now() - recognitionEndedAtRef.current;
-    if (recognitionEndedAtRef.current && sinceEnd < 350) {
-      if (restartTimerRef.current) clearTimeout(restartTimerRef.current);
-      restartTimerRef.current = setTimeout(() => startRecognition(), 350 - sinceEnd);
-      return;
-    }
-    const Recognition = getRecognitionConstructor(window);
-    if (!Recognition) return;
-    const recognition = new Recognition();
-    recognition.lang = 'pt-BR';
-    recognition.interimResults = true;
-    recognition.continuous = false; // uma frase por sessão; reabrimos nós
-    recognition.maxAlternatives = 1;
-    recognition.onstart = () => { recognitionActiveRef.current = true; };
-    recognition.onresult = (event) => {
-      const { finalText, interimText } = extractTranscript(event);
-      const current = voiceRef.current.status;
-      if (current === VOICE_STATUS.SPEAKING) {
-        // Ouvido de interrupção: ignora o eco da própria voz sintetizada.
-        if (finalText && !isLikelyEcho(finalText, spokenTextRef.current)) {
-          dispatchVoiceRef.current?.({ type: 'FINAL', text: finalText });
-        } else if (interimText && isBargeIn(interimText, spokenTextRef.current)) {
-          dispatchVoiceRef.current?.({ type: 'BARGE_IN' });
-          dispatchVoiceRef.current?.({ type: 'INTERIM', text: interimText });
-        }
-        return;
-      }
-      if (current !== VOICE_STATUS.LISTENING) return;
-      if (finalText) dispatchVoiceRef.current?.({ type: 'FINAL', text: finalText });
-      else if (interimText) dispatchVoiceRef.current?.({ type: 'INTERIM', text: interimText });
-    };
-    recognition.onerror = (event) => {
-      const kind = classifyRecognitionError(event);
-      if (['not-allowed', 'service-not-allowed', 'audio-capture', 'language-not-supported'].includes(kind)) {
-        toast.error(recognitionErrorMessage(event));
-      }
-      dispatchVoiceRef.current?.({ type: 'RECOGNITION_ERROR', error: event });
-    };
-    recognition.onend = () => {
-      recognitionActiveRef.current = false;
-      recognitionEndedAtRef.current = Date.now();
-      if (recognitionRef.current === recognition) recognitionRef.current = null;
-      dispatchVoiceRef.current?.({ type: 'RECOGNITION_ENDED' });
-    };
-    recognitionRef.current = recognition;
-    try {
-      recognitionActiveRef.current = true;
-      recognition.start();
-    } catch {
-      recognitionActiveRef.current = false;
-    }
-  }, []);
-
-  // Enfileira uma frase no TTS sem cancelar as anteriores: é assim que a
-  // resposta do streaming é falada frase a frase, com baixa latência.
-  // SPEECH_ENDED só dispara quando a fila esvazia E o stream terminou.
-  const enqueueSentence = useCallback((sentence) => {
-    const spoken = String(sentence || '').trim();
-    if (!spoken || !voiceCaps.synthesis) return;
-    const utterance = new SpeechSynthesisUtterance(spoken);
-    utterance.lang = 'pt-BR';
-    const voicePtBr = pickPtBrVoice(window.speechSynthesis.getVoices?.() || []);
-    if (voicePtBr) utterance.voice = voicePtBr;
-    utterance.rate = 1.02;
-    spokenTextRef.current = `${spokenTextRef.current} ${spoken}`.trim();
-    const id = utteranceIdRef.current;
-    speechQueueRef.current += 1;
-    const finish = () => {
-      if (utteranceIdRef.current !== id) return; // interrompida (barge-in/X)
-      speechQueueRef.current = Math.max(0, speechQueueRef.current - 1);
-      const stream = streamSpeechRef.current;
-      if (speechQueueRef.current === 0 && (!stream || stream.finished)) {
-        spokenTextRef.current = '';
-        dispatchVoiceRef.current?.({ type: 'SPEECH_ENDED' });
-      }
-    };
-    utterance.onend = finish;
-    utterance.onerror = finish;
-    window.speechSynthesis.speak(utterance);
-  }, [voiceCaps.synthesis]);
-
-  const speakText = useCallback((text) => {
-    const spoken = summarizeForSpeech(text);
-    if (!spoken || !voiceCaps.synthesis) {
-      if (spoken && !voiceCaps.synthesis && !synthesisWarnedRef.current) {
-        synthesisWarnedRef.current = true;
-        toast.info('Este navegador não lê respostas em voz alta; a resposta está na tela.');
-      }
-      dispatchVoiceRef.current?.({ type: 'SPEECH_ENDED' });
-      return;
-    }
-    // Primeira frase do streaming já entra na fila; as seguintes são
-    // enfileiradas pelo tryStreamChat. Fora do streaming, fala o resumo.
-    enqueueSentence(spoken);
-  }, [voiceCaps.synthesis, enqueueSentence]);
-
-  const dispatchVoice = useCallback((action) => {
-    const { state: next, effects } = voiceReducer(voiceRef.current, action);
-    voiceRef.current = next;
-    setVoice(next);
-    for (const effect of effects) {
-      if (effect.type === 'start-recognition') startRecognition();
-      else if (effect.type === 'stop-recognition') stopRecognition();
-      else if (effect.type === 'cancel-speech') cancelSpeech();
-      else if (effect.type === 'speak') speakText(effect.text);
-      else if (effect.type === 'send') {
-        (async () => {
-          // Barge-in durante o streaming anterior: espera ele terminar
-          // para não perder o comando falado por cima.
-          for (let i = 0; i < 240 && sendingRef.current; i += 1) {
-            await new Promise(r => setTimeout(r, 500));
-          }
-          streamSpeechRef.current = { buffer: '', spoken: 0, finished: false, cancelled: false };
-          const result = sendRef.current ? await sendRef.current(effect.text) : null;
-          const stream = streamSpeechRef.current;
-          if (result?.content) {
-            const pending = (result.actions || []).some(a => a.status === 'pending');
-            if (stream && stream.spoken > 0 && !stream.cancelled) {
-              // Já falou frase a frase durante o streaming.
-              if (pending) enqueueSentence('Há uma ação aguardando sua confirmação na tela.');
-              stream.finished = true;
-              if (speechQueueRef.current === 0) {
-                dispatchVoiceRef.current?.({ type: 'SPEECH_ENDED' });
-              }
-            } else {
-              if (stream) stream.finished = true;
-              dispatchVoiceRef.current?.({
-                type: 'RESPONSE',
-                // Aviso primeiro: não some no resumo de respostas longas.
-                text: pending
-                  ? `Há uma ação aguardando sua confirmação na tela. ${result.content}`
-                  : result.content,
-              });
-            }
-          } else {
-            if (stream) stream.finished = true;
-            dispatchVoiceRef.current?.({ type: 'SEND_FAILED' });
-          }
-        })();
-      }
-    }
-  }, [startRecognition, stopRecognition, cancelSpeech, speakText, enqueueSentence]);
-
-  useEffect(() => { dispatchVoiceRef.current = dispatchVoice; }, [dispatchVoice]);
-
-  // Pré-carrega a lista de vozes (alguns navegadores só a populam depois).
-  useEffect(() => {
-    if (!voiceCaps.synthesis) return undefined;
-    window.speechSynthesis.getVoices?.();
-    const onVoices = () => window.speechSynthesis.getVoices?.();
-    window.speechSynthesis.addEventListener?.('voiceschanged', onVoices);
-    return () => window.speechSynthesis.removeEventListener?.('voiceschanged', onVoices);
-  }, [voiceCaps.synthesis]);
-
-  useEffect(() => () => {
-    if (restartTimerRef.current) clearTimeout(restartTimerRef.current);
-    try { recognitionRef.current?.abort(); } catch { /* já parado */ }
-    try { window.speechSynthesis?.cancel(); } catch { /* sem síntese */ }
-  }, []);
-
-  // Microfone abre a tela cheia de voz e já entra ouvindo (contínua por
-  // padrão, sem botão de conversa contínua). Sem suporte, o overlay
-  // mostra o fallback claro. Só o X encerra.
-  const toggleVoice = () => {
-    setVoiceOpen(true);
-    if (!voiceCaps.recognition) return;
-    if (voiceRef.current.status === VOICE_STATUS.IDLE
-      || voiceRef.current.status === VOICE_STATUS.ERROR) {
-      dispatchVoice({ type: 'ACTIVATE' });
-    }
-  };
-
-  const closeVoice = () => {
-    dispatchVoice({ type: 'DEACTIVATE' });
-    setVoiceOpen(false);
-  };
+  // --- Chamada de voz global ----------------------------------------------
+  // O motor de voz (microfone, TTS, barge-in, envio da fala) vive no
+  // MiCallProvider, fora das rotas: a chamada continua ao sair desta tela
+  // (vira miniplayer) e só termina no botão de encerrar. Aqui só lemos o
+  // estado e registramos a conversa ativa (efeitos mais abaixo).
+  const voice = call.voice;
+  const voiceCaps = call.caps;
+  const voiceOpen = call.callOpen;
+  const toggleVoice = () => call.startCall(); // inicia ou expande a chamada global
+  const activeIdRef = useRef(null);
+  activeIdRef.current = activeId;
 
   const MAX_ATTACHMENTS = 10;
   const uploadFiles = async (files) => {
@@ -1831,9 +1561,12 @@ export default function MiPage() {
 
   const decideAgentSafety = async (taskId, decision) => {
     try {
-      await axios.post(`${API}/mi-local-agent/tasks/${taskId}/safety-decision`, null, {
+      const editedText = decision === 'approve' ? whatsappEditedTexts.get(taskId) : undefined;
+      await axios.post(`${API}/mi-local-agent/tasks/${taskId}/safety-decision`,
+        editedText !== undefined ? { edited_text: editedText } : null, {
         ...auth(), params: { decision }
       });
+      whatsappEditedTexts.delete(taskId);
       toast.success(decision === "approve" ? "Etapa autorizada. O agente retomará a tarefa." : "Etapa negada. A tarefa foi pausada.");
       refreshAgent(); refreshTasks();
     } catch (e) {
@@ -1898,6 +1631,61 @@ export default function MiPage() {
   };
 
   useEffect(() => { loadConvs(); }, [loadConvs]);
+
+  // --- Sincronização com a chamada global ---------------------------------
+  // Ao abrir a MI, adota a conversa da chamada/última conversa do provedor
+  // (as mensagens faladas fora daqui já estão no histórico do servidor).
+  const adoptedRef = useRef(false);
+  const convTouchedRef = useRef(false); // usuário já escolheu/criou conversa
+  useEffect(() => {
+    // O provedor carrega a última conversa após o login; adota quando ela
+    // chega, desde que o usuário ainda não tenha mexido nas conversas.
+    if (adoptedRef.current || convTouchedRef.current) return;
+    const cid = call.conversationId;
+    if (!cid || activeIdRef.current) return;
+    adoptedRef.current = true;
+    setActiveId(cid);
+    axios.get(`${API}/mi/conversations/${cid}/messages`, auth())
+      .then(res => setMessages(res.data))
+      .catch(() => { // conversa persistida não existe mais: começa limpo
+        setActiveId(null);
+        call.registerConversation(null);
+      });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [call.conversationId]);
+
+  // Registra a conversa ativa no provedor (a chamada usa a mesma conversa;
+  // null = conversa nova). A primeira passagem é a montagem/adoção acima.
+  const firstRegisterRef = useRef(true);
+  useEffect(() => {
+    if (firstRegisterRef.current) { firstRegisterRef.current = false; return; }
+    call.registerConversation(activeId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeId]);
+
+  // Mensagens da chamada entram no histórico em tempo real enquanto esta
+  // tela está montada (sem duplicar: dedup por id).
+  useEffect(() => call.subscribeMessages(({ message, conversationId: cid }) => {
+    const current = activeIdRef.current;
+    if (cid && current && String(cid) !== String(current)) return; // outra conversa aberta
+    if (cid && !current) setActiveId(cid);
+    setMessages(prev => (prev.some(m => m.id === message.id) ? prev : [...prev, message]));
+    if (message.role === 'assistant') loadConvs();
+  }), [call, loadConvs]);
+
+  // Contexto recente da tela de chamada = fim do histórico desta conversa.
+  useEffect(() => {
+    if (activeId && call.conversationId && String(activeId) === String(call.conversationId)) {
+      call.seedCallMessages(messages);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [messages, activeId]);
+
+  // Envio digitado em andamento: a fala (barge-in) espera, sem duplicar.
+  useEffect(() => {
+    call.setTypedBusy(sending);
+    return () => call.setTypedBusy(false);
+  }, [call, sending]);
 
   const localTaskIdsKey = [...new Set(messages.flatMap(m => (m.actions || []).map(a => a.task_id).filter(Boolean)))].join("|");
   useEffect(() => {
@@ -1964,8 +1752,9 @@ export default function MiPage() {
   }, [sending, progressRunId, auth]);
 
   const selectConv = async (id) => {
-    dispatchVoice({ type: 'DEACTIVATE' });
-    setVoiceOpen(false);
+    convTouchedRef.current = true;
+    call.endCall();
+    call.registerConversation(id);
     setProgress(null);
     setProgressRunId(null);
     setActiveId(id);
@@ -1973,23 +1762,23 @@ export default function MiPage() {
     catch { toast.error('Erro ao carregar conversa'); }
   };
 
-  const newConv = () => { dispatchVoice({ type: 'DEACTIVATE' }); setVoiceOpen(false); setActiveId(null); setMessages([]); setProgress(null); setProgressRunId(null); };
+  const newConv = () => { convTouchedRef.current = true; call.endCall(); call.registerConversation(null); setActiveId(null); setMessages([]); setProgress(null); setProgressRunId(null); };
 
   const deleteConv = async (id) => {
     await axios.delete(`${API}/mi/conversations/${id}`, auth()).catch(() => {});
+    if (call.conversationId && String(id) === String(call.conversationId)) call.registerConversation(null);
     if (id === activeId) newConv();
     loadConvs();
   };
 
   const send = async (text) => {
+    convTouchedRef.current = true;
     const msg = (text ?? input).trim();
-    if ((!msg && attachments.length === 0) || sending) return null;
-    // Envio digitado/sugerido encerra o modo voz (não fala por cima). O
-    // envio vindo da voz chega com status "thinking" e não é afetado.
-    if (voiceRef.current.status === VOICE_STATUS.LISTENING
-      || voiceRef.current.status === VOICE_STATUS.SPEAKING) {
-      dispatchVoice({ type: 'DEACTIVATE' });
-      setVoiceOpen(false);
+    if ((!msg && attachments.length === 0) || sending || call.voiceSending) return null;
+    // Envio digitado/sugerido encerra a chamada de voz (não fala por cima).
+    if (voice.status === VOICE_STATUS.LISTENING
+      || voice.status === VOICE_STATUS.SPEAKING) {
+      call.endCall();
     }
     setInput('');
     const atts = attachments;
@@ -1999,7 +1788,6 @@ export default function MiPage() {
     setProgress({ id: requestId, status: 'running', stage: 'received', label: 'Solicitação recebida', events: [{ stage: 'received', label: 'Solicitação recebida', detail: 'A MI recebeu sua mensagem.', at: new Date().toISOString() }] });
     setMessages(prev => [...prev, { id: `tmp-${Date.now()}`, role: 'user', content: msg || `(${atts.length} arquivo(s) anexado(s))`, attachments: atts }]);
     setSending(true);
-    sendingRef.current = true;
     setStreamText('');
     try {
       // Streaming completo: todas as rotas (simples, dados/ferramentas,
@@ -2020,11 +1808,38 @@ export default function MiPage() {
       return null;
     } finally {
       setSending(false);
-      sendingRef.current = false;
       setProgressRunId(null);
       setStreamText('');
       refreshTasks();
     }
+  };
+
+  // Acompanha uma execução pelo servidor até terminar (pausa enquanto a tela está oculta).
+  const recoverRun = async (requestId) => {
+    const started = Date.now();
+    while (Date.now() - started < 15 * 60 * 1000) {
+      if (document.hidden) {
+        await new Promise(r => { const on = () => { document.removeEventListener('visibilitychange', on); r(); }; document.addEventListener('visibilitychange', on); });
+      }
+      try {
+        const { data: p } = await axios.get(`${API}/mi/progress/${requestId}`, auth());
+        if (p?.status === 'completed' && p.conversation_id) {
+          const { data: list } = await axios.get(`${API}/mi/conversations/${p.conversation_id}/messages`, auth());
+          // Pronto s\u00f3 quando a resposta j\u00e1 foi gravada depois da pergunta.
+          const last = list[list.length - 1];
+          if (last?.role === 'assistant') return { conversation_id: p.conversation_id, message: last };
+        }
+        if (p?.status === 'error' || p?.status === 'cancelled') {
+          const err = new Error(p.label || 'A MI não conseguiu concluir.');
+          err.final = true;
+          throw err;
+        }
+      } catch (e) {
+        if (e?.final) throw e;
+      }
+      await new Promise(r => setTimeout(r, 2000));
+    }
+    throw new Error('A MI ainda está trabalhando — o resultado aparece no chat e por notificação.');
   };
 
   const tryStreamChat = async (msg, requestId, atts = []) => {
@@ -2043,8 +1858,12 @@ export default function MiPage() {
     let buffer = '';
     let completed = null;
     let failed = null;
+    let broken = false;
     for (;;) {
-      const { done, value } = await reader.read();
+      let chunkRead;
+      // Celular em segundo plano / rede caiu: a execução continua no servidor.
+      try { chunkRead = await reader.read(); } catch { broken = true; break; }
+      const { done, value } = chunkRead;
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
       const chunks = buffer.split('\n\n');
@@ -2057,55 +1876,28 @@ export default function MiPage() {
         const event = eventLine ? eventLine.slice(6).trim() : '';
         if (event === 'text.delta') {
           setStreamText(prev => prev + (data.text || ''));
-          // Voz: fala frase a frase conforme o texto chega (baixa
-          // latência), sem esperar a resposta inteira.
-          const stream = streamSpeechRef.current;
-          const voiceStatus = voiceRef.current.status;
-          if (stream && !stream.cancelled && voiceCaps.synthesis
-            && (voiceStatus === VOICE_STATUS.THINKING
-              || voiceStatus === VOICE_STATUS.SPEAKING)) {
-            stream.buffer += data.text || '';
-            const { sentences, rest } = splitSpeechSentences(stream.buffer);
-            stream.buffer = rest;
-            sentences.forEach(sentence => {
-              stream.spoken += 1;
-              if (stream.spoken === 1) {
-                // Primeira frase: entra em "falando" e arma o ouvido de
-                // barge-in (reconhecimento durante a fala).
-                dispatchVoiceRef.current?.({ type: 'RESPONSE', text: sentence });
-              } else {
-                enqueueSentence(sentence);
-              }
-            });
-          }
         }
         else if (event === 'status' || event === 'tool.started' || event === 'tool.finished') {
           const label = data.label || (event === 'tool.started' ? `Consultando ${data.name || 'o sistema'}…` : null);
           if (label) setProgress(prev => ({ ...(prev || {}), id: requestId, status: 'running', label,
             events: [...(prev?.events || []), { stage: event, label, detail: data.detail || '', at: new Date().toISOString() }].slice(-40) }));
         }
-        else if (event === 'run.completed') {
-          completed = data;
-          const stream = streamSpeechRef.current;
-          if (stream && !stream.cancelled && stream.spoken > 0) {
-            const { sentences } = splitSpeechSentences(stream.buffer, { flush: true });
-            stream.buffer = '';
-            sentences.forEach(sentence => { stream.spoken += 1; enqueueSentence(sentence); });
-          }
-        }
+        else if (event === 'run.completed') completed = data;
         else if (event === 'run.failed') failed = data.cancelled ? 'Solicitação cancelada.' : (data.detail || 'Erro ao falar com a Mi');
       }
     }
     if (failed) throw new Error(failed);
-    if (!completed) throw new Error('Erro ao falar com a Mi');
+    if (!completed) {
+      // Conexão caiu antes do fim (aba em segundo plano, troca de rede): retoma pelo servidor,
+      // sem reenviar o pedido e sem duplicar execução.
+      setProgress(prev => ({ ...(prev || {}), id: requestId, status: 'running', label: broken ? 'Reconectando… a MI continua trabalhando' : 'Aguardando a MI concluir…' }));
+      completed = await recoverRun(requestId);
+    }
     setActiveId(completed.conversation_id);
-    setMessages(prev => [...prev, completed.message]);
+    setMessages(prev => (prev.some(m => m.id === completed.message?.id) ? prev : [...prev, completed.message]));
     setProgress({ id: requestId, status: 'completed', events: [] });
     return { content: completed.message?.content || '', actions: completed.message?.actions || [] };
   };
-
-  // O efeito "send" da voz sempre chama a versão mais recente do envio.
-  sendRef.current = send;
 
   const bgSummary = summarizeTasks(bgTasks);
   const approvalsCount = (agentStatus?.pending_approvals || []).length;
@@ -2128,9 +1920,7 @@ export default function MiPage() {
             <button onClick={() => setHistOpen(o => !o)} aria-expanded={histOpen}
               className="flex items-center gap-1.5 text-xs font-medium px-2 py-1.5 rounded-md border border-gray-200" style={{ color: NAVY }}
               data-testid="mi-history-toggle-btn"><PanelLeft size={14} /> <span className="hidden sm:inline">Conversas</span> ({convs.length})</button>
-            <span className="hidden lg:block text-xs text-gray-500 truncate">
-              Histórico é a área principal; ferramentas ficam recolhidas ao lado.
-            </span>
+            <span className="flex-1" />
             <div className="ml-auto flex items-center gap-2">
               {(bgSummary.active > 0 || approvalsCount > 0) && (
                 <button onClick={() => setToolsOpen(true)}
@@ -2157,11 +1947,11 @@ export default function MiPage() {
                     onSuggested={(prompt) => send(prompt)}
                     onOpenMemory={() => setToolsOpen(true)} />
                 ))}
-                {sending && (
+                {(sending || call.voiceSending) && (
                   <div className="flex gap-3" data-testid="mi-thinking">
                     <div className="w-8 h-8 rounded-full flex items-center justify-center text-white text-xs font-bold shrink-0" style={{ background: RED }}>Mi</div>
                     <div className="max-w-[80%] rounded-2xl px-4 py-3 bg-white border border-gray-200 rounded-bl-sm text-gray-800">
-                      {streamText ? <MessageBody content={streamText} /> : (
+                      {(streamText || call.streamText) ? <MessageBody content={streamText || call.streamText} /> : (
                         <p className="flex items-center gap-2 text-sm text-gray-500"><Loader2 size={15} className="animate-spin" style={{ color: RED }} /> Pensando…</p>
                       )}
                       {progress && <ProgressTimeline progress={progress} compact collapsed />}
@@ -2169,7 +1959,7 @@ export default function MiPage() {
                         Pode fechar a tela: continua em segundo plano e avisa no chat e por notificação.
                       </p>
                       <button type="button" data-testid="mi-cancel-btn"
-                        onClick={() => fetch(`${API}/mi/chat/stream/${progressRunId}/cancel`, { method: 'POST', headers: { Authorization: `Bearer ${token}` } }).catch(() => {})}
+                        onClick={() => (sending ? fetch(`${API}/mi/chat/stream/${progressRunId}/cancel`, { method: 'POST', headers: { Authorization: `Bearer ${token}` } }).catch(() => {}) : call.cancelVoiceSend())}
                         className="mt-1 text-xs font-medium text-gray-500 hover:text-red-600">Cancelar</button>
                     </div>
                   </div>
@@ -2227,7 +2017,8 @@ export default function MiPage() {
                 onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } }}
                 onPaste={e => { const f = e.clipboardData?.files; if (f?.length) { e.preventDefault(); uploadFiles(f); } }}
                 rows={1}
-                placeholder="Pergunte à Mi ou anexe até 10 arquivos (PDF, DOCX, XLSX, CSV, imagem...)"
+                placeholder="Pergunte à Mi…"
+                title="Anexe até 10 arquivos (PDF, DOCX, XLSX, CSV, imagem)"
                 className="flex-1 min-w-0 resize-none outline-none text-sm max-h-40 py-1.5 bg-transparent"
                 data-testid="mi-input"
               />
@@ -2249,10 +2040,12 @@ export default function MiPage() {
                 <Send size={16} />
               </button>
             </div>
-            <div className="max-w-3xl mx-auto mt-1.5 text-[11px] text-gray-500" data-testid="mi-voice-status">
-              {voiceCaps.recognition
-                ? 'Toque no microfone para conversar por voz: contínua, pode interromper falando por cima, encerre no X.'
-                : 'Voz não suportada neste navegador — use o Chrome ou o Edge para falar com a MI. O chat por texto funciona normalmente.'}
+            <div className="max-w-3xl mx-auto mt-1.5 text-[11px] text-gray-400 hidden sm:block" data-testid="mi-voice-status">
+              {!voiceCaps.recognition
+                ? 'Voz não suportada neste navegador — use o Chrome ou o Edge para falar com a MI. O chat por texto funciona normalmente.'
+                : voiceOpen
+                  ? `${VOICE_STATUS_LABEL[voice.status] || ''}${voice.interimTranscript ? ` “${voice.interimTranscript}”` : ''} — a chamada continua mesmo saindo desta tela; encerre no botão de desligar.`
+                  : 'Microfone abre uma chamada de voz com a MI — fale por cima para interromper.'}
             </div>
           </form>
         </section>
@@ -2266,11 +2059,6 @@ export default function MiPage() {
             onRefreshTasks={refreshTasks} />
         )}
       </div>
-      {voiceOpen && (
-        <VoiceOverlay voice={voice} caps={voiceCaps} messages={messages}
-          onClose={closeVoice}
-          onRetry={() => dispatchVoice({ type: 'ACTIVATE' })} />
-      )}
       {vaultOpen && (
         <VaultPanel auth={auth} onClose={() => setVaultOpen(false)}
           onContinueTask={continueAgentTask} onFinishTask={finishAgentTask} onRefreshAgent={refreshAgent} />

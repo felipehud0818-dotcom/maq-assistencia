@@ -180,8 +180,11 @@ def summarize(a: dict) -> str:
         if action == "enviar":
             attach = (f" com o anexo {spec['attachment_name']}"
                       if spec.get("attachment_name") else "")
+            group = (" (GRUPO — todos os participantes verão; só "
+                     "confirme se foi isso que você pediu)"
+                     if spec.get("confirm_group") else "")
             return (f"Enviar pelo WhatsApp Web para "
-                    f"{mi_whatsapp.recipient_label(spec)}{attach}: "
+                    f"{mi_whatsapp.recipient_label(spec)}{group}{attach}: "
                     f"\"{spec.get('text') or ''}\" "
                     "(o envio ainda pede aprovação com o texto exato)")
         return ("WhatsApp Web (PC local): "
@@ -295,7 +298,7 @@ async def execute(db, a: dict, payload: dict = None):
         tid = await mi_local_agent.queue_whatsapp_task(
             mongo_db, payload, spec,
             conversation_id=a.get("conversation_id"))
-        if await mi_local_agent_device_online(mongo_db, payload):
+        if await mi_local_agent.mi_local_agent_device_online(mongo_db, payload):
             text = (f"Tarefa {tid} do WhatsApp Web enviada para o "
                     "agente local. Ela começará agora na janela da MI.")
         else:
@@ -575,7 +578,6 @@ def _edit_docx(data: bytes, replacements: list) -> tuple:
 
 
 def _docx_to_pdf(data: bytes) -> bytes:
-    import os
     import subprocess
     import tempfile
     with tempfile.TemporaryDirectory() as d:

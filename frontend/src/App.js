@@ -1,6 +1,7 @@
 import React from 'react';
 import { BrowserRouter, Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import { AuthProvider, useAuth } from './context/AuthContext';
+import { MiCallProvider } from './context/MiCallContext';
 import { Toaster } from './components/ui/sonner';
 import LoginPage from './pages/LoginPage';
 import ServiceOrdersPage from './pages/ServiceOrdersPage';
@@ -208,7 +209,11 @@ function App() {
   return (
     <BrowserRouter>
       <AuthProvider>
-        <AppRoutes />
+        {/* Chamada de voz global da MI: fora das rotas, sobrevive à
+            navegação entre páginas (miniplayer) até o usuário encerrar. */}
+        <MiCallProvider>
+          <AppRoutes />
+        </MiCallProvider>
         <Toaster position="top-right" richColors />
       </AuthProvider>
     </BrowserRouter>

@@ -1489,6 +1489,7 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
         # Model turns per request: invalid actions, stage advances and
         # incomplete responses are handled here, in the same window,
         # without killing the task or costing an agent roundtrip.
+        pending_call_id = None
         for _turn in range(10):
             try:
                 if retry_inputs is not None:
@@ -1771,6 +1772,25 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
                 await tasks.update_one({"id": task_id}, {
                     "$inc": {"whatsapp_sends": 1},
                     "$push": {"whatsapp_audit": audit}})
+        if whatsapp.is_whatsapp_task(task) and \
+                whatsapp.is_approved_send(action, observation, wa_spec):
+            # Envio já aprovado no cartão (usuário pode ter editado o
+            # texto): a guarda conferiu o texto digitado com o hash
+            # aprovado, então não pede cartão de novo (nem o genérico
+            # de ação sensível do botão Enviar). O hash é de USO ÚNICO:
+            # consome aqui no despacho e conta o envio (a auditoria da
+            # aprovação/edição já foi registrada no safety-decision);
+            # repetir o mesmo texto pede aprovação nova.
+            approval_reason = None
+            consumed = {**wa_spec, "approved_text_sha256": "",
+                        "approved_text_edited": False}
+            await tasks.update_one({"id": task_id}, {
+                "$inc": {"whatsapp_sends": 1},
+                "$set": {"whatsapp": consumed}})
+            wa_spec = consumed
+            task = {**task, "whatsapp": consumed,
+                    "whatsapp_sends":
+                        int(task.get("whatsapp_sends") or 0) + 1}
         signature = orch.action_signature(
             {k: v for k, v in action.items() if k != "call_id"}, fingerprint)
         signatures = (task.get("action_signatures") or []) + [signature]
@@ -1855,7 +1875,23 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
                 "call_id": action.get("call_id"), "action": action}
 
     @router.post("/tasks/{task_id}/safety-decision")
-    async def safety_decision(task_id: str, decision: str, payload: dict = Depends(require_admin)):
+    async def safety_decision(task_id: str, decision: str,
+                              body: dict = None,
+                              payload: dict = Depends(require_admin)):
+        """Aprova/nega a etapa pendente.
+
+        Contrato do corpo opcional (frontend): ao aprovar um envio do
+        WhatsApp, ``{"edited_text": "..."}`` aprova com o texto
+        editado pelo usuário no cartão — esse vira o texto exato
+        aprovado (hash registrado no spec pelo backend), a ação
+        híbrida pendente com o texto antigo é descartada
+        (``hybrid_action: null`` na resposta) e a MI digita o texto
+        aprovado na janela aberta, com a guarda conferindo o hash.
+        Sem corpo/``edited_text`` aprova o texto original como antes.
+        ``edited_text`` vazio ou >4000: 400 claro, sem aprovar (a
+        tarefa continua aguardando decisão). Na recusa o corpo é
+        ignorado: nada é enviado.
+        """
         task = await tasks.find_one({"id": task_id, "user_email": payload["email"],
                                      "status": "awaiting_safety_approval"}, {"_id": 0})
         if not task:
@@ -1866,6 +1902,21 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
                          if (c or {}).get("code") == "whatsapp_send"), None)
         if decision not in ("approve", "deny"):
             raise HTTPException(status_code=400, detail="Decisão inválida.")
+        # Edição antes de aprovar: valida ANTES de registrar qualquer
+        # decisão, para erro não aprovar nem consumir o cartão.
+        edited_spec = None
+        if decision == "approve" and isinstance(body, dict) and \
+                body.get("edited_text") is not None:
+            if not wa_check:
+                raise HTTPException(
+                    status_code=400,
+                    detail="edited_text só vale ao aprovar um envio "
+                           "do WhatsApp Web.")
+            try:
+                edited_spec = whatsapp.apply_approved_edit(
+                    task.get("whatsapp") or {}, body.get("edited_text"))
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
         if task.get("run_id") and task.get("run_approval_id"):
             try:
                 await _orchestrator(mongo_db).decide_approval(
@@ -1937,37 +1988,70 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
             return {"ok": True, "status": "paused"}
         wa_audit = None
         if wa_check:
+            # Com edição, a auditoria é do texto APROVADO (editado),
+            # registrando só que houve edição, sem guardar a conversa.
             wa_audit = whatsapp.audit_record(
-                task.get("whatsapp") or {},
+                edited_spec or task.get("whatsapp") or {},
                 approved_by=payload["email"],
-                via=(wa_check.get("whatsapp") or {}).get("via") or "")
+                via=(wa_check.get("whatsapp") or {}).get("via") or "",
+                edited=bool(edited_spec
+                            and edited_spec.get("approved_text_edited")))
             wa_audit["at"] = _iso()
+        approved_checks = checks
+        if edited_spec is not None:
+            # O cartão aprovado passa a mostrar o texto exato editado.
+            approved_checks = [
+                whatsapp.send_approval_check(
+                    edited_spec,
+                    via=(wa_check.get("whatsapp") or {}).get("via") or "")
+                if (c or {}).get("code") == "whatsapp_send" else c
+                for c in checks]
         approve_update = {"$push": {"log": {
             "text": ("Uso da credencial do cofre aprovado; o executor preencherá o login na janela aberta."
                      if is_vault else
+                     "Envio pelo WhatsApp aprovado com o texto editado pelo usuário no cartão; a ação pendente com o texto antigo foi descartada e a MI digitará o texto exato aprovado na janela aberta, enviando uma única vez."
+                     if edited_spec is not None else
                      "Envio pelo WhatsApp aprovado; o agente enviará uma única vez na janela aberta e confirmará na tela."
                      if wa_check else
                      "A etapa de segurança foi aprovada pelo administrador. O agente retomará na mesma janela aberta."),
             "kind": "approval", "at": _iso(),
         }}, "$set": {
-            "status": "running", "approved_safety_checks": checks,
+            "status": "running", "approved_safety_checks": approved_checks,
             "pending_safety_checks": [], "safety_approved": True,
             "safety_denied": False, "resume_requested": False,
             "vault_fill_approved": bool(is_vault),
             "vault_approved_by": payload["email"] if is_vault else None,
-            "hybrid_action_approved": bool(task.get("pending_hybrid_action")),
+            # Com edição não há ação pendente aprovada para executar:
+            # ela tinha o texto antigo e foi descartada.
+            "hybrid_action_approved": bool(
+                task.get("pending_hybrid_action"))
+            and edited_spec is None,
             "lease_expires_at": _wait_lease_until(approval_wait_seconds()),
             "updated_at": _iso(),
         }}
+        if edited_spec is not None:
+            approve_update["$set"]["whatsapp"] = edited_spec
+            approve_update["$set"]["pending_hybrid_action"] = None
         if wa_audit is not None:
-            approve_update["$inc"] = {"whatsapp_sends": 1}
             approve_update["$push"]["whatsapp_audit"] = wa_audit
+            if edited_spec is None:
+                approve_update["$inc"] = {"whatsapp_sends": 1}
+            # Com edição o envio ainda não saiu: a contagem acontece
+            # no despacho conferido pelo hash (observe-hybrid), para
+            # a confirmação na tela não disparar antes de enviar.
         await tasks.update_one({"id": task_id}, approve_update)
         await _run_sync(mongo_db, task, "resumed")
         return {"ok": True, "status": "approved", "call_id": task.get("pending_call_id"),
                 "actions": task.get("pending_actions") or [],
-                "hybrid_action": task.get("pending_hybrid_action"),
-                "vault_fill": bool(is_vault)}
+                "hybrid_action": None if edited_spec is not None
+                else task.get("pending_hybrid_action"),
+                "vault_fill": bool(is_vault),
+                "whatsapp_send": bool(wa_check),
+                "text_edited": bool(
+                    edited_spec
+                    and edited_spec.get("approved_text_edited")),
+                "edited_text_applied": edited_spec is not None,
+                "sent": False if edited_spec is not None else None}
 
     @router.post("/login-session")
     async def create_login_session(body: dict, payload: dict = Depends(require_admin)):
@@ -2782,6 +2866,9 @@ async def queue_whatsapp_task(mongo_db, payload: dict, spec: dict,
         # chat/modelo nunca liga auto_approved sozinho.
         spec = {**spec, "auto_approved": False, "auto_kind": "",
                 "outbox_id": ""}
+    else:
+        # Automático (primeiro contato) nunca envia em grupo.
+        spec = {**spec, "confirm_group": False}
     user_email = (payload or {}).get("email")
     device = await mongo_db["mi_local_devices"].find_one(
         {"user_email": user_email, "active": True},

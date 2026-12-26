@@ -301,7 +301,7 @@ def compact_observation(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     for element in (raw.get("elements") or [])[:MAX_ELEMENTS]:
         if not isinstance(element, dict):
             continue
-        elements.append({
+        compact_element = {
             "ref": str(element.get("ref") or "")[:16],
             "role": str(element.get("role") or "")[:32],
             "name": str(element.get("name") or "")[:160],
@@ -310,7 +310,12 @@ def compact_observation(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
             "enabled": bool(element.get("enabled", True)),
             "checked": element.get("checked"),
             "options": [str(o)[:80] for o in (element.get("options") or [])[:30]],
-        })
+        }
+        # WhatsApp Web: a guarda de grupo precisa saber se a conversa
+        # aberta é grupo; preserva só o indicador estruturado.
+        if element.get("is_group"):
+            compact_element["is_group"] = True
+        elements.append(compact_element)
     tables = []
     for table in (raw.get("tables") or [])[:6]:
         if not isinstance(table, dict):
@@ -337,6 +342,19 @@ def compact_observation(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
                  for t in (raw.get("tabs") or [])[:20] if isinstance(t, dict)],
         "dialogs": [str(d)[:300] for d in (raw.get("dialogs") or [])[:5]],
     }
+    # WhatsApp Web: preserva (limitado) se a conversa aberta é grupo,
+    # para a guarda bloquear envio em grupo sem confirmação do usuário.
+    if raw.get("is_group"):
+        observation["is_group"] = True
+    for key in ("current_chat", "current_conversation", "conversa_atual"):
+        current = raw.get(key)
+        if isinstance(current, dict) and (
+                current.get("is_group") or current.get("name")):
+            observation[key] = {
+                "name": str(current.get("name") or "")[:120],
+                "is_group": bool(current.get("is_group")),
+            }
+            break
     # Hard cap: tables/tabs/dialogs are shed too, not only text/elements
     # (a dense Telecontrol grid could otherwise reach ~200k chars and
     # blow the model output budget, causing "incomplete" responses).

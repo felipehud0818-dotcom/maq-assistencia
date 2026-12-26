@@ -228,13 +228,21 @@ console.log(JSON.stringify(out));
         self.assertFalse(out["caps"]["supported"])
 
     def test_mi_page_voice_wiring_present(self):
+        # Chamada global: motor no provedor (App, fora das rotas),
+        # tela em VoiceCall, entrada na MiPage pelo microfone.
         page = (REPO / "frontend" / "src" / "pages" / "MiPage.js") \
             .read_text(encoding="utf-8")
-        for needle in ("mi-voice-btn", "mi-voice-overlay",
-                       "mi-voice-close-btn", "miVoice",
-                       "tryStreamChat", "SpeechSynthesisUtterance",
-                       "recognition.lang = 'pt-BR'"):
+        ctx = (REPO / "frontend" / "src" / "context" / "MiCallContext.js") \
+            .read_text(encoding="utf-8")
+        call = (REPO / "frontend" / "src" / "components" / "mi"
+                / "VoiceCall.js").read_text(encoding="utf-8")
+        for needle in ("mi-voice-btn", "useMiCall", "tryStreamChat"):
             self.assertIn(needle, page)
+        for needle in ("miVoice", "SpeechSynthesisUtterance",
+                       "recognition.lang = 'pt-BR'"):
+            self.assertIn(needle, ctx)
+        for needle in ("mi-voice-overlay", "mi-voice-close-btn"):
+            self.assertIn(needle, call)
         # Voz contínua é o padrão: sem botão/checkbox de conversa contínua.
         self.assertNotIn("mi-voice-continuous", page)
         self.assertNotIn("SET_CONTINUOUS", page)
