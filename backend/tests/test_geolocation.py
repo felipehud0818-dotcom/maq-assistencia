@@ -196,3 +196,65 @@ def test_scraper_city_capture_helpers():
     assert ts.parse_city_state("Belo Horizonte - MG") == ("Belo Horizonte", "MG")
     assert ts.parse_city_state("Contagem/MG") == ("Contagem", "MG")
     assert ts.parse_city_state("não capturado") == ("", "")
+
+
+# ─── Caso real OS 73452069 (Felipe, 25/12/2026) ─────────────────────────────
+# Cadastro: "Avenida Airton Sena, 186, Cidade Nova, Igarape". No Google Maps
+# o ponto está certo ("Av. Ayrton Senna, 186 - Cidade Nova, Igarapé - MG"),
+# mas o roteiro mostrava só tooltip "localização não validada", sem ação.
+OS_73452069 = {"os_number": "73452069", "address": "Avenida Airton Sena", "number": "186",
+               "neighborhood": "Cidade Nova", "city": "Igarape", "state": "MG", "cep": ""}
+
+
+def _google_igarape(ltype="RANGE_INTERPOLATED", number="186", neigh="Cidade Nova",
+                    street="Avenida Ayrton Senna", partial=True):
+    comps = [{"long_name": street, "types": ["route"]},
+             {"long_name": neigh, "types": ["sublocality_level_1"]},
+             {"long_name": "Igarapé", "types": ["administrative_area_level_2"]},
+             {"long_name": "Minas Gerais", "short_name": "MG",
+              "types": ["administrative_area_level_1"]},
+             {"long_name": "32900-000", "types": ["postal_code"]}]
+    if number:
+        comps.insert(0, {"long_name": number, "types": ["street_number"]})
+    return {"geometry": {"location": {"lat": -20.0706, "lng": -44.3003}, "location_type": ltype},
+            "formatted_address": "Av. Ayrton Senna, 186 - Cidade Nova, Igarapé - MG, 32900-000, Brasil",
+            "partial_match": partial, "address_components": comps}
+
+
+def test_os_73452069_airton_sena_igarape_approves():
+    parts = rm._address_parts(OS_73452069)
+    for ltype in ("ROOFTOP", "RANGE_INTERPOLATED", "GEOMETRIC_CENTER"):
+        r = rm._evaluate(parts, _google_igarape(ltype=ltype))
+        assert r["status"] == "approved", (ltype, r)
+    # Número só no endereço formatado (faixa interpolada sem street_number).
+    r = rm._evaluate(parts, _google_igarape(number=""))
+    assert r["status"] == "approved", r
+    # Bairro divergente não bloqueia ROOFTOP forte; interpolado sem CEP e
+    # com bairro divergente fica em revisão com motivo específico.
+    assert rm._evaluate(parts, _google_igarape(ltype="ROOFTOP", neigh="Centro"))["status"] == "approved"
+    r = rm._evaluate(parts, _google_igarape(neigh="Centro"))
+    assert r["status"] == "review" and "bairro_divergente" in r["reasons"]
+    detail = [d for d in r["reason_details"] if d["code"] == "bairro_divergente"][0]
+    assert detail["expected"] == "Cidade Nova" and detail["got"] == "Centro"
+
+
+def test_street_spelling_canonicalization_is_safe():
+    assert rm._street_ratio("Avenida Airton Sena", "Avenida Ayrton Senna") == 1.0
+    assert rm._street_ratio("Rua Felipe dos Santos", "Rua Felipe dos Santos") == 1.0
+    # Rua diferente de verdade continua divergente (não aprova homônima errada).
+    parts = rm._address_parts(OS_73452069)
+    r = rm._evaluate(parts, _google_igarape(street="Avenida das Palmeiras"))
+    assert r["status"] == "blocked" and "logradouro_divergente" in r["reasons"]
+    r = rm._evaluate(parts, _google_igarape(number="999"))
+    assert r["status"] == "blocked" and "numero_divergente" in r["reasons"]
+    detail = [d for d in r["reason_details"] if d["code"] == "numero_divergente"][0]
+    assert detail["expected"] == "186" and detail["got"] == "999"
+
+
+def test_geometric_center_without_evidence_reviews_not_blocks():
+    parts = rm._address_parts({**OS, "cep": ""})
+    r = rm._evaluate(parts, _google(ltype="GEOMETRIC_CENTER", cep="30000000", neigh="Centro"))
+    assert r["status"] == "review" and "precisao_aproximada" in r["reasons"]
+    # Com bairro conferindo, evidência forte aprova.
+    r = rm._evaluate(parts, _google(ltype="GEOMETRIC_CENTER", cep="30000000"))
+    assert r["status"] == "approved", r

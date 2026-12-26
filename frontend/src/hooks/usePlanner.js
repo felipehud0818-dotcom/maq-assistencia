@@ -117,7 +117,7 @@ export function usePlanner(base, { routeId, routeName, orders, onPersistOrders, 
         const v = persisted ? persisted[String(o.os_number)] : o.stop_status;
         return v === "completed" || v === "skipped" ? "concluida" : "pendente";
       };
-      const fromRoute = orders.map((o) => osToStop({ ...o, ...(byNum[String(o.os_number)] || {}) }, { order: o, status: osStatus(o) }))
+      const fromRoute = orders.map((o) => osToStop({ ...o, ...(byNum[String(o.os_number)] || {}) }, { order: { ...o, ...(byNum[String(o.os_number)] || {}) }, status: osStatus(o) }))
         .filter((s) => !removed.has(s.id));
       const extras = (local.current.extras || []).filter((e) => !fromRoute.some((s) => s.id === e.id));
       const all = [...fromRoute, ...extras].map((s) => (s.os_number ? s : { ...s, status: st[s.id] || s.status }));
@@ -182,7 +182,7 @@ export function usePlanner(base, { routeId, routeName, orders, onPersistOrders, 
   const noop = useCallback(async () => [], []);
   // Atualiza a localização de uma parada depois de recalculada/validada no backend.
   const updateStopGeo = useCallback((id, g) => {
-    setStops((prev) => prev.map((s) => (s.id === id ? { ...s, lat: g.lat, lng: g.lng, precision: g.precision, order: { ...s.order, geo_status: g.status, reasons: g.reasons || [] } } : s)));
+    setStops((prev) => prev.map((s) => (s.id === id ? { ...s, lat: g.lat, lng: g.lng, precision: g.precision, order: { ...s.order, geo_status: g.status, reasons: g.reasons || [], reason_details: g.reason_details || [] } } : s)));
   }, []);
   return {
     stops, returnToBase, name: routeName, setName: () => {}, itinerary: { id: routeId }, routes, selectedRoute, setSelectedRoute,

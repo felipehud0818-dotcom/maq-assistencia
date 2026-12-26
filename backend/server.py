@@ -1571,18 +1571,13 @@ async def get_service_orders(
             query["os_number"] = {"$in": priority_os_numbers}
     
     if search:
-        # Optimized: use direct Supabase REST with or() for fast search
-        # Instead of the adapter's slow $or conversion, build a direct REST query
-        search_clean = search.replace("'", "''").replace("%", "\\%")
-        search_pattern = f"*{search_clean}*"
-        or_fields = [
-            "os_number", "customer_name", "product", "neighborhood", "address",
-            "city", "phone1", "phone2", "brand", "model", "serial_number",
-            "reported_defect", "technician", "status", "service_type", "email",
-            "observations", "cep", "reference_point", "number", "batch"
-        ]
-        or_clause = ",".join(f"{f}.ilike.{search_pattern}" for f in or_fields)
-        query["_raw_or"] = or_clause
+        # Busca tolerante (os_search): candidatos amplos no banco por
+        # padrões sem acento/grafia canônica/pontas do termo; a precisão
+        # final (acentos, grafia, termos fora de ordem, ranking) é do
+        # score em código. A frase inteira em ilike não achava "igarape"
+        # em "Igarapé" nem "airton sena" em "Ayrton Senna".
+        import os_search
+        query["_raw_or"] = os_search.candidate_or_clause(search)
     
     # Clamp limit: por padrão 30 (economia de egress); mas o modal de
     # Roteirização (que passa `exclude_status`) precisa carregar TODAS as
@@ -1609,90 +1604,18 @@ async def get_service_orders(
         "created_at": 1, "updated_at": 1,
     }
     
-    total = await db.service_orders.count_documents(query)
-
     if search:
-        # Fetch more results for in-memory ranking (up to 200), then paginate
-        fetch_limit = min(total, 200)
-        all_results = await db.service_orders.find(query, list_fields).sort("created_at", -1).skip(0).limit(fetch_limit).to_list(fetch_limit)
-        
-        # Rank results by relevance
-        search_lower = search.lower().strip()
-        search_terms = search_lower.split()
-        
-        def calc_score(order):
-            score = 0
-            # Higher-priority fields the user usually searches by.
-            primary_fields = ["os_number", "customer_name", "phone1"]
-            # Lower-priority person field — searching "felipe" rarely means
-            # "show me OSs whose TECHNICIAN is Felipe"; it means "Felipe-the-
-            # customer". Keep technician matchable but ranked below customer.
-            person_fields = ["technician"]
-            secondary_fields = ["address", "neighborhood", "city", "product", "brand", "model"]
-
-            def word_match(value, term):
-                """Whole-word boundary match (e.g. 'felipe' in 'Felipe Hudson')."""
-                return any(w == term for w in value.split())
-
-            for field in primary_fields:
-                val = str(order.get(field, "") or "").lower()
-                if val == search_lower:
-                    score += 1500  # Exact match
-                elif word_match(val, search_lower):
-                    score += 1000  # Term matches a full word (e.g. first name)
-                elif val.startswith(search_lower):
-                    score += 600
-                elif search_lower in val:
-                    score += 250
-                if len(search_terms) > 1:
-                    matching_terms = sum(1 for t in search_terms if t in val)
-                    if matching_terms == len(search_terms):
-                        score += 800
-                    elif matching_terms > 0:
-                        score += matching_terms * 100
-
-            for field in person_fields:
-                val = str(order.get(field, "") or "").lower()
-                if val == search_lower:
-                    score += 400  # Technician exact match — useful but lower
-                elif word_match(val, search_lower):
-                    score += 300
-                elif val.startswith(search_lower):
-                    score += 150
-                elif search_lower in val:
-                    score += 50
-
-            for field in secondary_fields:
-                val = str(order.get(field, "") or "").lower()
-                if val == search_lower:
-                    score += 300
-                elif val.startswith(search_lower):
-                    score += 150
-                elif search_lower in val:
-                    score += 50
-                if len(search_terms) > 1:
-                    matching_terms = sum(1 for t in search_terms if t in val)
-                    if matching_terms == len(search_terms):
-                        score += 250
-                    elif matching_terms > 0:
-                        score += matching_terms * 30
-
-            return score
-        
-        for o in all_results:
-            o["_relevance"] = calc_score(o)
-        
-        # Sort by relevance DESC, then by recency DESC as tiebreaker.
-        # Python sort is stable: pre-sorting by created_at desc means that
-        # when relevance ties, the newer OS comes first (user expectation).
-        all_results.sort(key=lambda o: (o.get("created_at") or o.get("registration_date") or ""), reverse=True)
-        all_results.sort(key=lambda o: o.get("_relevance", 0), reverse=True)
-        
-        # Remove internal score field and paginate
-        orders = all_results[skip:skip + limit]
-        for o in orders:
-            o.pop("_relevance", None)
+        import os_search
+        # Candidatos filtrados (status/fonte/marca/data/prioridade já na
+        # query), pré-ordenados por recência; score filtra e ranqueia.
+        fetch_limit = 2000
+        candidates = await db.service_orders.find(query, list_fields).sort("created_at", -1).skip(0).limit(fetch_limit).to_list(fetch_limit)
+        candidates.sort(key=lambda o: (o.get("created_at") or o.get("registration_date") or ""), reverse=True)
+        ranked = os_search.rank_orders(candidates, search)
+        total = len(ranked)
+        orders = ranked[skip:skip + limit]
     else:
+        total = await db.service_orders.count_documents(query)
         orders = await db.service_orders.find(query, list_fields).sort("created_at", -1).skip(skip).limit(limit).to_list(limit)
     
     # Merge priority and print_count metadata from MongoDB
@@ -1747,17 +1670,21 @@ async def search_clients(q: str, _: dict = Depends(verify_token)):
     """Search existing clients by name, phone, or address for auto-fill."""
     if not q or len(q) < 2:
         return {"clients": []}
-    # Search via Supabase REST with OR conditions
-    search_pattern = f"*{q}*"
+    # Mesma busca tolerante da lista de OSs: candidatos amplos no banco,
+    # precisão (acento/grafia/ordem) pelo score em código.
+    import os_search
+    or_clause = os_search.candidate_or_clause(
+        q, fields=["customer_name", "phone1", "phone2", "landline", "address",
+                   "neighborhood", "city", "email"])
     async with httpx.AsyncClient() as c:
         r = await c.get(
-            f"{supabase_url}/rest/v1/service_orders?select=customer_name,phone1,phone2,landline,email,address,number,complement,neighborhood,city,state,cep,reference_point&or=(customer_name.ilike.{search_pattern},phone1.ilike.{search_pattern},phone2.ilike.{search_pattern},address.ilike.{search_pattern},email.ilike.{search_pattern})&limit=100",
+            f"{supabase_url}/rest/v1/service_orders?select=customer_name,phone1,phone2,landline,email,address,number,complement,neighborhood,city,state,cep,reference_point&or=({or_clause})&limit=200",
             headers={"apikey": supabase_key, "Authorization": f"Bearer {supabase_key}"},
             timeout=15
         )
     if r.status_code != 200:
         return {"clients": []}
-    rows = r.json()
+    rows = os_search.rank_orders(r.json(), q)
     # Group by customer_name + phone1 + address (de-duplicate)
     seen = {}
     for row in rows:
@@ -1766,7 +1693,7 @@ async def search_clients(q: str, _: dict = Depends(verify_token)):
             seen[key] = {**row, "os_count": 1}
         else:
             seen[key]["os_count"] += 1
-    clients = sorted(seen.values(), key=lambda x: x.get("customer_name", ""))[:10]
+    clients = list(seen.values())[:10]  # já ranqueado por relevância
     return {"clients": clients}
 
 @api_router.get("/service-orders/statuses")

@@ -26,7 +26,7 @@ import {
 } from 'lucide-react';
 import { RouteSuggestionsKanban } from '../components/planner/RouteSuggestionsKanban';
 import { RouteOsSearch } from '../components/planner/RouteOsSearch';
-import { geoReasonText, geoBlockedMessage } from '../lib/geoReasons';
+import { geoReasonFullText, geoBlockedMessage } from '../lib/geoReasons';
 
 const BACKEND_URL = process.env.REACT_APP_BACKEND_URL || '';
 const API = `${BACKEND_URL}/api`;
@@ -649,7 +649,7 @@ const RouteMapDialog = ({ open, onClose, orders, routeName, token, routeId, user
       const { data } = await axios.post(`${API}/routes/geocode`, { os_numbers: [String(o.os_number)] }, authCfg);
       const it = (data.results || [])[0];
       if (it?.status === 'approved') toast.success(`OS ${o.os_number}: localização validada.`);
-      else toast.error(`OS ${o.os_number}: ${geoReasonText(it?.reasons)}. Corrija o endereço na OS e recalcule.`, { duration: 8000 });
+      else toast.error(`OS ${o.os_number}: ${geoReasonFullText(it?.reasons, it?.reason_details)}. Corrija o endereço na OS e toque no aviso para validar de novo.`, { duration: 8000 });
       await loadRouteState();
     } catch (e) { toast.error(e?.response?.data?.detail || 'Não foi possível recalcular'); } finally { setRecalcOs(null); }
   // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1573,13 +1573,20 @@ const RouteMapDialog = ({ open, onClose, orders, routeName, token, routeId, user
     const fetchRoute = async () => {
       try {
         const auth = token ? { headers: { Authorization: `Bearer ${token}` } } : {};
-        // OSs sem coordenada: tenta localizar de novo (só aceita ponto exato do endereço).
-        const missing = sorted.filter(o => !hasCoords(o)).map(o => o.os_number);
+        // OSs sem ponto aprovado: revalida ao abrir (tentativa antiga ou endereço corrigido não fica presa).
+        const missing = sorted.filter(o => !approvedPoint(o)).map(o => o.os_number);
         if (missing.length) {
           try {
             const g = await axios.post(`${API}/routes/geocode`, { os_numbers: missing }, auth);
             const found = Object.fromEntries((g.data.results || []).filter(r => r.cached).map(r => [r.os_number, r]));
             sorted.forEach((o, i) => { if (found[o.os_number]) sorted[i] = { ...o, lat: found[o.os_number].lat, lng: found[o.os_number].lng }; });
+            // Motivo atualizado da tentativa automática, para o aviso clicável
+            // mostrar o campo que divergiu sem precisar tocar primeiro.
+            setServerGeo(prev => ({ ...prev, ...Object.fromEntries((g.data.results || []).map(r => [String(r.os_number), {
+              ...(prev[String(r.os_number)] || {}), os_number: String(r.os_number),
+              lat: r.lat, lng: r.lng, geo_status: r.status, reasons: r.reasons || [],
+              reason_details: r.reason_details || [], nav_allowed: r.status === 'approved',
+            }])) }));
           } catch (_) { /* segue com o endereço */ }
         }
         const BASE_WP = { lat: BASE_LAT, lng: BASE_LNG };
@@ -1812,14 +1819,16 @@ const RouteMapDialog = ({ open, onClose, orders, routeName, token, routeId, user
                         </button>
                         <a href={buildStopNavUrl(o)} target="_blank" rel="noopener noreferrer" className={`${BTN} bg-white border border-blue-300 text-blue-700`} data-testid={`map-gmaps-${o.os_number}`}>Maps</a>
                         <a href={buildStopWazeUrl(o)} target="_blank" rel="noopener noreferrer" className={`${BTN} bg-sky-500 text-white`} data-testid={`map-waze-${o.os_number}`}>Waze</a>
-                        {!approvedPoint(o) && (<>
-                          <span className={`${BTN} bg-amber-100 text-amber-800 border border-amber-300`} data-testid={`map-geo-pending-${o.os_number}`} title="O Maps abre a busca pelo endereço escrito. Para validar: corrija rua/número/bairro/cidade/CEP na OS e toque em Recalcular, ou peça ao admin para confirmar o pino na tela de revisão de localização.">
-                            Localização não validada ({geoReasonText(serverGeo[String(o.os_number)]?.reasons)}) — Maps abre pelo endereço escrito
-                          </span>
-                          <button onClick={() => recalcGeo(o)} disabled={recalcOs === o.os_number} className={`${BTN} bg-white border border-amber-400 text-amber-800 hover:bg-amber-50`} data-testid={`map-recalc-geo-${o.os_number}`}>
-                            {recalcOs === o.os_number ? 'Recalculando…' : 'Validar agora'}
+                        {!approvedPoint(o) && (
+                          <button type="button" onClick={() => recalcGeo(o)} disabled={recalcOs === o.os_number}
+                            className={`${BTN} bg-amber-100 text-amber-800 border border-amber-300 hover:bg-amber-200 text-left whitespace-normal h-auto py-1`}
+                            data-testid={`map-geo-pending-${o.os_number}`}
+                            title="Toque para validar agora. O Maps abre a busca pelo endereço escrito enquanto não valida.">
+                            {recalcOs === o.os_number
+                              ? 'Validando localização…'
+                              : `Localização não validada (${geoReasonFullText(serverGeo[String(o.os_number)]?.reasons, serverGeo[String(o.os_number)]?.reason_details)}) — toque para validar agora`}
                           </button>
-                        </>)}
+                        )}
                         {/* Compartilhar localização — SEMPRE visível: usuário pode
                            gerar o link antes mesmo de iniciar navegação e
                            enviar ao cliente por WhatsApp (Uber-like). */}

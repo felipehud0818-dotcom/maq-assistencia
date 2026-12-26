@@ -188,6 +188,20 @@ def _street_core(s) -> str:
     return " ".join(t for t in toks if t not in _STOPWORDS)
 
 
+def _canon_street(s) -> str:
+    """Grafia canônica do logradouro para comparação: 'Airton Sena' e
+    'Ayrton Senna' são a mesma rua (y→i, letra dobrada colapsa, ph→f).
+    Sem isso, nome de pessoa grafado diferente no cadastro vs Google
+    derrubava a similaridade e a OS correta ficava em revisão."""
+    core = _street_core(s)
+    core = core.replace("ph", "f").replace("y", "i")
+    return re.sub(r"(.)\1+", r"\1", core)
+
+
+def _street_ratio(a, b) -> float:
+    return difflib.SequenceMatcher(None, _canon_street(a), _canon_street(b)).ratio()
+
+
 def _similar(a, b) -> bool:
     a, b = _norm(a), _norm(b)
     if not a or not b:
@@ -345,6 +359,7 @@ def _geo_doc(result: dict, source: str, user_id: Optional[str] = None) -> dict:
         "formatted_address": result.get("formatted_address"),
         "address_hash": result.get("address_hash"),
         "reasons": result.get("reasons") or [],
+        "reason_details": result.get("reason_details") or [],
         "verified_at": _now(),
         "verified_by": user_id,
         "accuracy_meters": result.get("accuracy_meters"),  # só com medição real (GPS do aparelho)
@@ -464,6 +479,7 @@ async def _sync_orders_coords(db, orders: list, with_complement: bool = False) -
         current = so is not None and g.get("address_hash") == _address_hash(_address_parts(so))
         order["geo_status"] = "approved" if coords else (g.get("status", "pending") if current else "pending")
         order["geo_reasons"] = [] if coords or not current else (g.get("reasons") or [])
+        order["geo_reason_details"] = [] if coords or not current else (g.get("reason_details") or [])
         if with_complement and so is not None:
             order["complement"] = so.get("complement") or ""
     return orders
@@ -842,7 +858,12 @@ def _fail_set(addr_hash: str, result: dict):
 
 
 def _evaluate(parts: dict, res: dict) -> dict:
-    """Compara o resultado do Google com o endereço pedido. Retorna approved/review/blocked."""
+    """Compara o resultado do Google com o endereço pedido. Retorna approved/review/blocked.
+
+    Além dos códigos em `reasons`, devolve `reason_details` com campo e
+    valores cadastro vs Google, para a tela explicar em linguagem simples
+    qual campo divergiu (nunca beco sem saída só com tooltip).
+    """
     comps = res.get("address_components") or []
 
     def comp(*types, short=False):
@@ -861,97 +882,121 @@ def _evaluate(parts: dict, res: dict) -> dict:
         "state": comp("administrative_area_level_1", short=True).upper(),
         "cep": _digits(comp("postal_code")),
     }
+    # Número em faixa/interpolado às vezes vem sem componente street_number,
+    # mas aparece no endereço formatado ("Av. Ayrton Senna, 186 - Cidade
+    # Nova, Igarapé - MG"). Sem esse resgate, endereço certo caía em
+    # numero_nao_identificado para sempre.
+    if not got["number"] and res.get("formatted_address"):
+        m = re.search(r",\s*(\d{1,6}[A-Za-z]?)\s*(?:[-,]|$)", res["formatted_address"])
+        if m:
+            got["number"] = m.group(1)
     cities = {_norm(c.get("long_name")) for c in comps
               if {"administrative_area_level_2", "locality"} & set(c.get("types", []))}
     got["city"] = comp("administrative_area_level_2", "locality")
 
-    block, review = [], []
+    block, review, details = [], [], []
+
+    def add(bucket, code, field, expected, found):
+        if code not in bucket:
+            bucket.append(code)
+        details.append({"code": code, "field": field,
+                        "expected": str(expected or ""), "got": str(found or "")})
 
     if not _valid_br(loc.get("lat"), loc.get("lng")):
-        block.append("coordenada_invalida")
+        add(block, "coordenada_invalida", "coordenada", "", f"{loc.get('lat')},{loc.get('lng')}")
     # Cidade/UF cadastradas divergentes bloqueiam. Ausentes (ex.: scraper
     # não capturou a cidade) não bloqueiam: a aprovação passa a exigir
     # evidência equivalente mais abaixo (bairro, CEP ou UF conferindo).
-    if parts["city"] and _norm(parts["city"]) not in cities:
-        block.append("cidade_divergente")
-    if parts["state"] and got["state"] != parts["state"]:
-        block.append("uf_divergente")
-    if ltype not in ("ROOFTOP", "RANGE_INTERPOLATED"):
-        block.append("precisao_aproximada")
+    city_ok = bool(parts["city"]) and _norm(parts["city"]) in cities
+    if parts["city"] and not city_ok:
+        add(block, "cidade_divergente", "cidade", parts["city"], got["city"])
+    state_ok = bool(parts["state"]) and got["state"] == parts["state"]
+    if parts["state"] and not state_ok:
+        add(block, "uf_divergente", "uf", parts["state"], got["state"])
+    # APPROXIMATE é centro de cidade/bairro: nunca aprova. GEOMETRIC_CENTER
+    # e RANGE_INTERPOLATED são avaliados pela evidência abaixo — bloquear
+    # de cara deixava endereço certo (avenida, número interpolado) em
+    # revisão eterna mesmo com o ponto correto no Google Maps.
+    if ltype not in ("ROOFTOP", "RANGE_INTERPOLATED", "GEOMETRIC_CENTER"):
+        add(block, "precisao_aproximada", "precisao", "ponto exato do imóvel", ltype or "desconhecida")
 
+    number_ok = bool(got["number"]) and _num(got["number"]) == _num(parts["number"])
     if not got["number"]:
-        block.append("numero_nao_identificado")
-    elif _num(got["number"]) != _num(parts["number"]):
-        block.append("numero_divergente")
+        add(block, "numero_nao_identificado", "numero", parts["number"], "")
+    elif not number_ok:
+        add(block, "numero_divergente", "numero", parts["number"], got["number"])
 
+    street_ratio = _street_ratio(parts["street"], got["street"]) if got["street"] else 0.0
     if not got["street"]:
-        block.append("logradouro_nao_identificado")
-    else:
-        ratio = difflib.SequenceMatcher(None, _street_core(parts["street"]), _street_core(got["street"])).ratio()
-        if ratio < 0.6:
-            block.append("logradouro_divergente")
-        elif ratio < 0.85:
-            review.append("logradouro_parcial")
+        add(block, "logradouro_nao_identificado", "logradouro", parts["street"], "")
+    elif street_ratio < 0.6:
+        add(block, "logradouro_divergente", "logradouro", parts["street"], got["street"])
+    elif street_ratio < 0.85:
+        add(review, "logradouro_parcial", "logradouro", parts["street"], got["street"])
 
-    
     # CEP / bairro
     cep_ok = False
-
     requested_cep = _digits(parts.get("cep"))
     returned_cep = _digits(got.get("cep"))
-
     if requested_cep:
         if not returned_cep:
-            review.append("cep_nao_retornado")
+            add(review, "cep_nao_retornado", "cep", requested_cep, "")
         elif requested_cep == returned_cep:
             cep_ok = True
         else:
-            review.append("cep_divergente")
+            add(review, "cep_divergente", "cep", requested_cep, returned_cep)
 
-    neigh_known = bool(
-        parts["neighborhood"] and got["neighborhood"]
-    )
-
-    neigh_ok = (
-        neigh_known
-        and _similar(
-            parts["neighborhood"],
-            got["neighborhood"]
-        )
-    )
-
-    if not cep_ok:
-        if neigh_known and not neigh_ok:
-            review.append("bairro_divergente")
-        elif not neigh_ok and "cep_nao_retornado" not in review:
-            review.append("sem_confirmacao_cep_ou_bairro")
-
-    if neigh_known and not neigh_ok and "bairro_divergente" not in review:
-        review.append("bairro_divergente")
-
+    neigh_known = bool(parts["neighborhood"] and got["neighborhood"])
+    neigh_ok = neigh_known and _similar(parts["neighborhood"], got["neighborhood"])
+    if neigh_known and not neigh_ok and not cep_ok:
+        add(review, "bairro_divergente", "bairro", parts["neighborhood"], got["neighborhood"])
+    elif not cep_ok and not neigh_ok and "cep_nao_retornado" not in review:
+        add(review, "sem_confirmacao_cep_ou_bairro", "bairro", parts["neighborhood"], got["neighborhood"])
 
     if res.get("partial_match"):
-        review.append("correspondencia_parcial")
-    if ltype == "RANGE_INTERPOLATED" and not cep_ok:
-        review.append("numero_interpolado_sem_cep")
+        add(review, "correspondencia_parcial", "endereco",
+            ", ".join(x for x in [f"{parts['street']} {parts['number']}".strip(),
+                                  parts["neighborhood"], parts["city"]] if x),
+            res.get("formatted_address"))
 
-    # Correspondência forte: ROOFTOP com rua, número, cidade e UF exatos.
-    # Bairro/CEP divergentes ou partial_match, sozinhos, não seguram a
-    # validação: o Telecontrol nem sempre traz CEP e o nome do bairro no
-    # Google (sublocality) diverge do cadastro com frequência — era isso
-    # que deixava OSs corretas em "review" para sempre.
+    # Evidência forte: rua (grafia canônica) + número + cidade conferindo.
+    strong = street_ratio >= 0.85 and number_ok and city_ok and (state_ok or not parts["state"])
     _soft = {"bairro_divergente", "cep_divergente", "cep_nao_retornado",
              "sem_confirmacao_cep_ou_bairro", "correspondencia_parcial"}
-    if not block and ltype == "ROOFTOP" and review and set(review) <= _soft:
-        review = []
+    if not block and strong:
+        if ltype == "ROOFTOP":
+            # Bairro/CEP divergentes ou partial_match, sozinhos, não seguram:
+            # o Telecontrol nem sempre traz CEP e o bairro do Google diverge.
+            review = [r for r in review if r not in _soft]
+        elif ltype == "RANGE_INTERPOLATED":
+            # Número interpolado na faixa da rua: aprova com CEP ou bairro
+            # conferindo, ou sem CEP cadastrado e sem bairro divergente
+            # (caso OS 73452069: Av. Airton Sena 186, Cidade Nova, Igarapé).
+            if cep_ok or neigh_ok or (not requested_cep and not (neigh_known and not neigh_ok)):
+                review = [r for r in review if r not in _soft]
+            else:
+                add(review, "numero_interpolado_sem_cep", "numero", parts["number"], got["number"])
+        elif ltype == "GEOMETRIC_CENTER":
+            # Centro geométrico do logradouro/quadra: só aprova com CEP ou
+            # bairro confirmando; senão revisão com motivo acionável.
+            if cep_ok or neigh_ok:
+                review = [r for r in review if r not in _soft]
+            else:
+                add(review, "precisao_aproximada", "precisao", "ponto exato do imóvel", ltype)
+    elif ltype == "RANGE_INTERPOLATED" and not cep_ok and not block:
+        add(review, "numero_interpolado_sem_cep", "numero", parts["number"], got["number"])
+    elif ltype == "GEOMETRIC_CENTER" and not block:
+        add(review, "precisao_aproximada", "precisao", "ponto exato do imóvel", ltype)
 
     # Sem cidade cadastrada, rua+número exatos não bastam (rua homônima em
     # outra cidade): exige ROOFTOP e pelo menos uma evidência de localidade
     # conferindo com o resultado — bairro, CEP ou UF cadastrada.
     if not parts["city"] and not block:
-        evidence = neigh_ok or cep_ok or (bool(parts["state"]) and got["state"] == parts["state"])
+        evidence = neigh_ok or cep_ok or state_ok
         if ltype != "ROOFTOP" or not evidence:
-            review.append("cidade_nao_capturada_sem_evidencia")
+            add(review, "cidade_nao_capturada_sem_evidencia", "cidade", "", got["city"])
+    reasons = block + review
+    details = [d for d in details if d["code"] in reasons]
     status = "blocked" if block else ("review" if review else "approved")
     return {
         "status": status,
@@ -959,7 +1004,8 @@ def _evaluate(parts: dict, res: dict) -> dict:
         "precision": ltype,
         "formatted_address": res.get("formatted_address"),
         "place_id": res.get("place_id"),
-        "reasons": block + review,
+        "reasons": reasons,
+        "reason_details": details,
         "got": got,
         "detected_city": got["city"] or None,
         "detected_state": got["state"] or None,
@@ -1133,6 +1179,7 @@ async def get_cached_coords(req: GeocodeRequest, payload: dict = Depends(verify_
             res = await _geocode_os(db, o, use_cache=False)
         item["status"] = res["status"]
         item["reasons"] = res.get("reasons") or []
+        item["reason_details"] = res.get("reason_details") or []
         item["precision"] = _legacy_precision(res)
         if res["status"] == "approved":
             item.update(lat=res["lat"], lng=res["lng"], cached=True)

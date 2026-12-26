@@ -358,14 +358,25 @@ async def _os_stop(o: dict) -> dict:
     o = {k: v for k, v in o.items() if k not in ("_id", "geolocation")} | {"geolocation": o.get("geolocation")}
     coords = _validated_coords(o)
     if not coords:
-        res = await _geocode_os(get_db(), o)
+        # Revalida ao abrir quando a última tentativa é antiga (>1h) ou o
+        # endereço mudou desde ela: falha em cache não prende a OS.
+        from datetime import datetime, timezone, timedelta
+        from routes_module import _address_parts, _address_hash
+        geo = o.get("geolocation") or {}
+        stale = geo.get("address_hash") != _address_hash(_address_parts(o))
+        try:
+            verified = datetime.fromisoformat(str(geo.get("verified_at")).replace("Z", "+00:00"))
+            stale = stale or verified < datetime.now(timezone.utc) - timedelta(hours=1)
+        except (TypeError, ValueError):
+            stale = True
+        res = await _geocode_os(get_db(), o, use_cache=not stale)
         await _persist_geolocation(get_db(), o["os_number"], res, res.get("source") or "google_geocoding")
         if res["status"] == "approved":
             coords = (res["lat"], res["lng"])
         else:
             o.pop("geolocation", None)
             return {**o, "lat": None, "lng": None, "precision": res["status"], "geo_status": res["status"],
-                    "reasons": res.get("reasons") or []}
+                    "reasons": res.get("reasons") or [], "reason_details": res.get("reason_details") or []}
     o.pop("geolocation", None)
     return {**o, "lat": coords[0], "lng": coords[1], "precision": "exact", "geo_status": "approved"}
 

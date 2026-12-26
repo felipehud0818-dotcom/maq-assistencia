@@ -16,7 +16,7 @@ import { NavigationHUD } from "@/components/nav/NavigationHUD";
 import { usePlanner } from "@/hooks/usePlanner";
 import { useNavigationSession } from "@/hooks/useNavigationSession";
 import { usePip } from "@/hooks/usePip";
-import { geoReasonText } from "@/lib/geoReasons";
+import { geoReasonFullText } from "@/lib/geoReasons";
 import "@/rotaflow.css";
 
 // Mapa do roteiro = RotaFlow (Mapaflow) + recursos do sistema (Ver OS, Maps/Waze, Enviar Maps, compartilhar local, rastreio do admin).
@@ -226,8 +226,8 @@ function Workspace({ config, routeId, routeName, orders, onPersistOrders, onView
         planner.updateStopGeo(s.id, { ...it, precision: "exact" });
         toast.success(`OS ${s.os_number}: localização validada.`);
       } else {
-        planner.updateStopGeo(s.id, { lat: null, lng: null, precision: it?.status, status: it?.status, reasons: it?.reasons });
-        toast.error(`OS ${s.os_number}: ${geoReasonText(it?.reasons)}. Corrija o endereço na OS e recalcule.`, { duration: 8000 });
+        planner.updateStopGeo(s.id, { lat: null, lng: null, precision: it?.status, status: it?.status, reasons: it?.reasons, reason_details: it?.reason_details });
+        toast.error(`OS ${s.os_number}: ${geoReasonFullText(it?.reasons, it?.reason_details)}. Corrija o endereço na OS e toque no aviso para validar de novo.`, { duration: 8000 });
       }
     } catch (e) { toast.error(apiError(e)); } finally { setRecalc(null); }
   };
@@ -374,10 +374,15 @@ function Workspace({ config, routeId, routeName, orders, onPersistOrders, onView
       {s.os_number && !isAdmin && <button onClick={() => share(s)} className="rf-btn-ghost h-10 rounded-xl text-xs" data-testid="stop-share-location-button"><Share2 className="h-4 w-4" />Compartilhar local</button>}
       <a href={mapsUrl(s)} target="_blank" rel="noreferrer" className="rf-btn-ghost h-10 rounded-xl text-xs" data-testid="stop-gmaps-button"><MapIcon className="h-4 w-4" />Google Maps</a>
       <a href={wazeUrl(s)} target="_blank" rel="noreferrer" className="rf-btn-ghost h-10 rounded-xl text-xs" data-testid="stop-waze-button"><Navigation className="h-4 w-4" />Waze</a>
-      {s.lat == null && (<>
-        <p className="col-span-2 text-xs text-amber-300" data-testid="stop-geo-pending">Localização não validada ({geoReasonText(s.order?.reasons)}). O Maps abre pelo endereço escrito; para validar, corrija o endereço na OS e toque em Validar agora.</p>
-        {s.os_number && <button onClick={() => recalcGeo(s)} disabled={recalc === s.id} className="rf-btn-ghost col-span-2 h-10 rounded-xl text-xs" data-testid="stop-recalc-geo-button"><MapIcon className="h-4 w-4" />{recalc === s.id ? "Validando…" : "Validar agora"}</button>}
-      </>)}
+      {s.lat == null && s.os_number && (
+        <button type="button" onClick={() => recalcGeo(s)} disabled={recalc === s.id}
+          className="col-span-2 text-left text-xs text-amber-300 border border-amber-400/40 rounded-xl px-3 py-2 hover:bg-amber-400/10"
+          data-testid="stop-geo-pending" title="Toque para validar agora. O Maps abre pelo endereço escrito enquanto não valida.">
+          {recalc === s.id
+            ? "Validando localização…"
+            : `Localização não validada (${geoReasonFullText(s.order?.reasons, s.order?.reason_details)}). Toque aqui para validar agora; o Maps abre pelo endereço escrito enquanto isso.`}
+        </button>
+      )}
     </div>
   );
 

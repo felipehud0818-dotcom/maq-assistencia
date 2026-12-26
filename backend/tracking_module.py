@@ -196,7 +196,7 @@ async def get_route_state(route_id: str, payload: dict = Depends(verify_token)):
               "version": (per.get(str(o["os_number"])) or {}).get("version", 0),
               "updated_at": (per.get(str(o["os_number"])) or {}).get("updated_at"),
               "lat": o.get("lat"), "lng": o.get("lng"), "geo_status": o.get("geo_status"),
-              "reasons": o.get("geo_reasons") or [],
+              "reasons": o.get("geo_reasons") or [], "reason_details": o.get("geo_reason_details") or [],
               "nav_allowed": o.get("geo_status") == "approved"} for o in orders if o.get("os_number")]
     return {"route_id": route_id, "sequence": seq, "statuses": statuses, "stops": stops,
             "next": stop_state.pick_next_stop(seq, statuses)}

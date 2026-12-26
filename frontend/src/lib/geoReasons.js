@@ -36,3 +36,27 @@ export const geoReasonText = (reasons) => {
 
 export const geoBlockedMessage = (osNumbers) =>
   `OS ${osNumbers.join(", ")} sem localiza\u00e7\u00e3o validada. Verifique e corrija o endere\u00e7o na OS e toque em "Recalcular localiza\u00e7\u00e3o".`;
+
+const FIELDS = {
+  cidade: "cidade", uf: "estado (UF)", numero: "número", logradouro: "rua",
+  bairro: "bairro", cep: "CEP", precisao: "precisão do ponto", endereco: "endereço",
+  coordenada: "coordenada",
+};
+
+// Motivo específico: qual campo divergiu, cadastro vs Google.
+// Ex.: "bairro: cadastro “Cidade Nova”, Google “Centro”".
+export const geoReasonDetailText = (details) => {
+  const parts = (details || []).map((d) => {
+    const field = FIELDS[d.field] || d.field || "endereço";
+    if (d.expected && d.got) return `${field}: cadastro “${d.expected}”, Google “${d.got}”`;
+    if (d.expected) return `${field}: cadastro “${d.expected}”, Google não retornou`;
+    if (d.got) return `${field}: Google retornou “${d.got}”`;
+    return REASONS[d.code] || field;
+  });
+  return [...new Set(parts)].join("; ");
+};
+
+export const geoReasonFullText = (reasons, details) => {
+  const detail = geoReasonDetailText(details);
+  return detail || geoReasonText(reasons);
+};
