@@ -11,7 +11,7 @@ anel de voz reativo; 3D falando fica como evolução após rigging.
 | Variável | Valor | Obrigatória |
 |---|---|---|
 | `ELEVENLABS_API_KEY` | chave da conta ElevenLabs | sim, para a voz dela |
-| `ELEVENLABS_VOICE_ID` | `q0vgg5DmHqcp0MWgaYsu` (padrão no código) | não |
+| `ELEVENLABS_VOICE_ID` | `q0vgg5DmHqcpOMWgaYsu` (padrão no código) | não |
 | `ELEVENLABS_MODEL` | `eleven_flash_v2_5` (padrão; rápido, pt-BR) | não |
 | `MI_VOICE_ELEVENLABS_ENABLED` | `true` (padrão) / `false` desliga | não |
 

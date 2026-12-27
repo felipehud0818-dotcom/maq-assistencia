@@ -19,7 +19,7 @@ from collections import OrderedDict
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_VOICE_ID = "q0vgg5DmHqcp0MWgaYsu"  # voz da MI (ID não é segredo)
+DEFAULT_VOICE_ID = "q0vgg5DmHqcpOMWgaYsu"  # voz da MI (ID não é segredo)
 DEFAULT_MODEL = "eleven_flash_v2_5"  # rápido, multilíngue (pt-BR)
 API_BASE = "https://api.elevenlabs.io/v1"
 MAX_TEXT_CHARS = 600

@@ -73,7 +73,7 @@ def _collect(text, status=200, body=b""):
 def test_status_sem_expor_chave():
     status = vt.voice_status()
     assert status["elevenlabs_configured"] is True
-    assert status["voice_id"] == "q0vgg5DmHqcp0MWgaYsu"
+    assert status["voice_id"] == "q0vgg5DmHqcpOMWgaYsu"
     assert "chave-de-teste" not in str(status)
 
 
@@ -100,7 +100,7 @@ def test_streaming_e_cache_de_frase_repetida():
     assert len(_Client.calls) == 1  # segunda veio do cache
     method, url, payload, headers = _Client.calls[0]
     assert method == "POST"
-    assert "q0vgg5DmHqcp0MWgaYsu/stream" in url
+    assert "q0vgg5DmHqcpOMWgaYsu/stream" in url
     assert payload["model_id"] == "eleven_flash_v2_5"
     assert payload["language_code"] == "pt"
     assert headers["xi-api-key"] == "chave-de-teste"
