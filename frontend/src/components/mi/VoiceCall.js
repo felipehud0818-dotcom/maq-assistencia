@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Loader2, Maximize2, Mic, Minimize2, PhoneOff, Volume2 } from 'lucide-react';
+import { Loader2, Maximize2, MessageSquarePlus, Mic, Minimize2, PhoneOff, Volume2 } from 'lucide-react';
 import { VOICE_STATUS } from '../../lib/miVoice';
 import { MiAvatar } from './MiAvatar';
 
@@ -16,7 +16,7 @@ const LABEL = {
   [VOICE_STATUS.LISTENING]: 'Ouvindo',
   [VOICE_STATUS.THINKING]: 'Pensando',
   [VOICE_STATUS.SPEAKING]: 'Falando',
-  [VOICE_STATUS.ERROR]: 'Microfone indisponível',
+  [VOICE_STATUS.ERROR]: 'Chamada pausada',
 };
 const statusLabel = (s) => LABEL[s] || 'Conectando';
 
@@ -114,7 +114,7 @@ const MiniCall = ({ voice, caps, timer, onExpand, onEnd, inPip, onDragStart, aud
 
 export const VoiceCall = ({
   voice, caps, messages, minimized, startedAt, audioLevel = 0,
-  voiceProvider, voiceReason, onMinimize, onExpand, onClose, onRetry, onPipClose,
+  voiceReason, onMinimize, onExpand, onClose, onRetry, onNewConversation, onPipClose,
 }) => {
   const pipOpened = useRef(false);
   const pip = useDocumentPip();
@@ -195,11 +195,21 @@ export const VoiceCall = ({
           <span className="sr-only">MI</span>
           <span className="tabular-nums" data-testid="mi-call-timer">{timer}</span>
         </div>
-        {caps.recognition && (
-          <button type="button" onClick={minimize} aria-label="Minimizar chamada"
-            className="flex h-10 w-10 items-center justify-center rounded-full bg-white/10 transition-colors hover:bg-white/20"
-            data-testid="mi-call-minimize-btn"><Minimize2 size={18} /></button>
-        )}
+        <div className="flex items-center gap-2">
+          {caps.recognition && onNewConversation && (
+            <button type="button" onClick={onNewConversation} aria-label="Nova conversa"
+              title="Nova conversa"
+              className="flex h-10 items-center gap-1.5 rounded-full bg-white/10 px-3 text-sm transition-colors hover:bg-white/20"
+              data-testid="mi-call-new-conversation-btn">
+              <MessageSquarePlus size={16} /> Nova conversa
+            </button>
+          )}
+          {caps.recognition && (
+            <button type="button" onClick={minimize} aria-label="Minimizar chamada"
+              className="flex h-10 w-10 items-center justify-center rounded-full bg-white/10 transition-colors hover:bg-white/20"
+              data-testid="mi-call-minimize-btn"><Minimize2 size={18} /></button>
+          )}
+        </div>
       </div>
 
       <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-6 px-6 text-center">
@@ -216,9 +226,9 @@ export const VoiceCall = ({
               <p className="text-sm text-neutral-400">
                 {voice.status === VOICE_STATUS.SPEAKING ? 'Fale por cima para interromper' : 'A chamada continua até você encerrar'}
               </p>
-              {voiceProvider === 'browser' && voiceReason && (
+              {voiceReason && (
                 <p className="mx-auto max-w-md text-xs leading-relaxed text-amber-200/90" data-testid="mi-voice-reason">
-                  Voz do navegador: {voiceReason.message}
+                  Voz da MI pausada: {voiceReason.message} A frase não foi pulada — toque em Tentar de novo.
                 </p>
               )}
             </div>

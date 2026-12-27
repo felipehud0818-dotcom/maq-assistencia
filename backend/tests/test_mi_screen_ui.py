@@ -77,6 +77,149 @@ console.log(JSON.stringify(out));
         self.assertEqual(len(out["flush"]["sentences"]), 2)
         self.assertEqual(out["decimal"]["sentences"], [])
 
+    def test_voice_queue_retry_no_skip_no_fallback_watchdog(self):
+        # ElevenLabs obrigatória: retry na mesma frase, ordem garantida,
+        # pré-busca, pausa com a frase na fila e watchdog de estado.
+        voice = (REPO / "frontend" / "src" / "lib" / "miVoice.js").as_uri()
+        out = self.run_js("""
+import { createVoiceState, voiceReducer, createSpeechQueue,
+  isRetryableVoiceError, voiceRetryDelayMs, voiceWatchdogAction,
+  VOICE_WATCHDOG } from %s;
+const out = {};
+const noSleep = async () => {};
+const err = (code) => Object.assign(new Error(code), { code });
+
+// 1) Falha transitória tenta a MESMA frase de novo; nada é pulado e a
+// ordem de reprodução é a ordem de entrada.
+{
+  const attempts = {}; const played = []; const fetched = [];
+  const queue = createSpeechQueue({
+    sleep: noSleep,
+    fetchAudio: async (text) => {
+      fetched.push(text);
+      attempts[text] = (attempts[text] || 0) + 1;
+      if (text === 'segunda' && attempts[text] < 3) throw err('network');
+      return 'audio:' + text;
+    },
+    playAudio: async (audio) => { played.push(audio); },
+  });
+  queue.enqueue('primeira'); queue.enqueue('segunda'); queue.enqueue('terceira');
+  await new Promise((r) => setTimeout(r, 50));
+  out.retryPlayed = played;
+  out.retryAttempts = attempts['segunda'];
+  out.retryPending = queue.pendingTexts();
+}
+
+// 2) Pré-busca: o áudio da próxima é buscado enquanto a atual toca.
+{
+  const events = [];
+  let releaseFirst;
+  const queue = createSpeechQueue({
+    sleep: noSleep,
+    fetchAudio: async (text) => { events.push('fetch:' + text); return text; },
+    playAudio: async (audio) => {
+      events.push('play:start:' + audio);
+      if (audio === 'um') await new Promise((r) => { releaseFirst = r; });
+      events.push('play:end:' + audio);
+    },
+  });
+  queue.enqueue('um'); queue.enqueue('dois');
+  await new Promise((r) => setTimeout(r, 20));
+  out.prefetchBeforeRelease = [...events];
+  releaseFirst();
+  await new Promise((r) => setTimeout(r, 20));
+  out.prefetchEvents = events;
+}
+
+// 3) Falha definitiva pausa SEM pular a frase; resume retoma a mesma.
+{
+  let fail = true; const played = []; let pausedWith = null;
+  const queue = createSpeechQueue({
+    sleep: noSleep,
+    fetchAudio: async (text) => {
+      if (fail && text === 'frase presa') throw err('quota_exceeded');
+      return 'audio:' + text;
+    },
+    playAudio: async (audio) => { played.push(audio); },
+    onError: (error, item) => { pausedWith = [error.code, item.text]; },
+  });
+  queue.enqueue('frase presa'); queue.enqueue('depois dela');
+  await new Promise((r) => setTimeout(r, 30));
+  out.pausedWith = pausedWith;
+  out.pausedPending = queue.pendingTexts();
+  out.pausedPlayed = [...played];
+  fail = false;
+  out.resumed = queue.resume();
+  await new Promise((r) => setTimeout(r, 30));
+  out.afterResumePlayed = played;
+  out.afterResumePending = queue.pendingTexts();
+}
+
+// 4) Transitório que não recupera também pausa com a frase na fila
+// (teto de tentativas), nunca descarta.
+{
+  let tries = 0; let pausedCode = null;
+  const queue = createSpeechQueue({
+    sleep: noSleep, maxAttempts: 3,
+    fetchAudio: async () => { tries += 1; throw err('timeout'); },
+    playAudio: async () => {},
+    onError: (error) => { pausedCode = error.code; },
+  });
+  queue.enqueue('nunca some');
+  await new Promise((r) => setTimeout(r, 30));
+  out.exhausted = [tries, pausedCode, queue.pendingTexts()];
+}
+
+// 5) Classificação de retry e backoff crescente com teto.
+out.retryable = ['network', 'timeout', 'rate_limited', 'provider_error']
+  .map((code) => isRetryableVoiceError(err(code)));
+out.definitive = ['missing_api_key', 'key_rejected', 'quota_exceeded',
+  'voice_not_found', 'disabled'].map((code) => isRetryableVoiceError(err(code)));
+out.delays = [1, 2, 3, 9].map((a) => voiceRetryDelayMs(a, 500));
+
+// 6) Reducer: VOICE_ERROR pausa; SPEECH_RESUMED volta a falar.
+let st = createVoiceState();
+st = voiceReducer(st, { type: 'ACTIVATE' }).state;
+st = voiceReducer(st, { type: 'FINAL', text: 'oi' }).state;
+st = voiceReducer(st, { type: 'RESPONSE', text: 'Olá.' }).state;
+const paused = voiceReducer(st, { type: 'VOICE_ERROR', error: 'quota_exceeded' });
+out.voiceError = [paused.state.status, paused.state.error,
+  paused.effects.map((e) => e.type)];
+const resumed = voiceReducer(paused.state, { type: 'SPEECH_RESUMED' });
+out.speechResumed = [resumed.state.status, resumed.state.error];
+
+// 7) Watchdog: pensando parado volta a ouvir; demais estados, não.
+out.watchdog = [
+  voiceWatchdogAction('thinking', VOICE_WATCHDOG.thinkingMs)?.type || null,
+  voiceWatchdogAction('thinking', 1000),
+  voiceWatchdogAction('listening', VOICE_WATCHDOG.thinkingMs * 2),
+  voiceWatchdogAction('speaking', VOICE_WATCHDOG.thinkingMs * 2),
+];
+console.log(JSON.stringify(out));
+""" % json.dumps(voice))
+        self.assertEqual(out["retryPlayed"],
+                         ["audio:primeira", "audio:segunda", "audio:terceira"])
+        self.assertEqual(out["retryAttempts"], 3)
+        self.assertEqual(out["retryPending"], [])
+        self.assertIn("fetch:dois", out["prefetchBeforeRelease"])
+        self.assertNotIn("play:end:um", out["prefetchBeforeRelease"])
+        self.assertEqual(out["pausedWith"], ["quota_exceeded", "frase presa"])
+        self.assertEqual(out["pausedPending"], ["frase presa", "depois dela"])
+        self.assertEqual(out["pausedPlayed"], [])
+        self.assertTrue(out["resumed"])
+        self.assertEqual(out["afterResumePlayed"],
+                         ["audio:frase presa", "audio:depois dela"])
+        self.assertEqual(out["afterResumePending"], [])
+        self.assertEqual(out["exhausted"], [3, "timeout", ["nunca some"]])
+        self.assertEqual(out["retryable"], [True, True, True, True])
+        self.assertEqual(out["definitive"], [False] * 5)
+        self.assertEqual(out["delays"], [500, 1000, 2000, 8000])
+        self.assertEqual(out["voiceError"],
+                         ["error", "quota_exceeded", ["stop-recognition"]])
+        self.assertEqual(out["speechResumed"], ["speaking", None])
+        self.assertEqual(out["watchdog"],
+                         ["SEND_FAILED", None, None, None])
+
     def test_screen_helpers(self):
         screen = (REPO / "frontend" / "src" / "lib" / "miScreen.js").as_uri()
         out = self.run_js("""
@@ -198,10 +341,27 @@ class TestMiScreenWiring(unittest.TestCase):
                        "enqueueSentence(sentence)",
                        "streamSpeechRef"):
             self.assertIn(marker, ctx)
-        # Chamada escura, sem fundo azul; motivo exato do fallback.
+        # Chamada escura, sem fundo azul; motivo exato da pausa.
         self.assertNotIn("#0a1f8f", call)
         self.assertIn("voiceReason.message", call)
         self.assertIn("parseVoiceError", ctx)
+        # ElevenLabs obrigatória: nada de voz do navegador na chamada.
+        self.assertNotIn("speakBrowser", ctx)
+        self.assertNotIn("speechSynthesis", ctx)
+        self.assertNotIn("Voz do navegador", call)
+        self.assertIn("createSpeechQueue", ctx)
+        self.assertIn("VOICE_ERROR", ctx)
+        # Conversa nova automática: sem reusar a última conversa
+        # persistida; vínculo é a conversa aberta (null = chat novo) e
+        # há botão de nova conversa dentro da chamada.
+        self.assertNotIn("mi:lastConversationId", ctx)
+        self.assertNotIn("localStorage", ctx)
+        self.assertIn("registeredIdRef", ctx)
+        self.assertIn("startNewConversation", ctx)
+        self.assertIn('data-testid="mi-call-new-conversation-btn"', call)
+        self.assertIn("conversation-reset", PAGE)
+        # Watchdog: nenhum estado espera para sempre.
+        self.assertIn("voiceWatchdogAction", ctx)
         # Avatar flutuante no chat (cabeçalho e estado vazio), sem
         # rótulo de texto "Mi" como avatar.
         for marker in ('data-testid="mi-header-avatar-btn"',

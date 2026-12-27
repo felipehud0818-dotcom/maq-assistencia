@@ -404,7 +404,10 @@ def test_global_call_mounted_outside_routes_and_fab_anywhere():
     assert "mi-call-fab" in fab
     ctx = _frontend("context/MiCallContext.js")
     assert "/login" in ctx  # nunca em login/públicas
-    assert "mi:lastConversationId" in ctx  # mesma conversa fora da MI
+    # Vínculo é a conversa aberta registrada pela tela da MI (chat novo
+    # começa contexto novo); nada de última conversa persistida.
+    assert "registeredIdRef" in ctx
+    assert "mi:lastConversationId" not in ctx
     assert "DEACTIVATE" in ctx  # logout/troca de usuário encerra
     page = _frontend("pages/MiPage.js")
     assert "useMiCall" in page  # MiPage usa o provedor, sem motor próprio

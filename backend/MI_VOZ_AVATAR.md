@@ -29,9 +29,15 @@ ou `GET /api/mi/voice/status` (autenticado, sem expor a chave).
 - Interromper falando por cima (barge-in) ou encerrar corta o áudio na
   hora. Navegar pelo sistema minimiza para o miniplayer com o avatar;
   a chamada não interrompe.
-- Sem chave, sem crédito ou com falha da ElevenLabs: a mesma frase é
-  falada com a voz do navegador e a tela avisa uma vez. A chamada nunca
-  quebra por causa da voz.
+- Na chamada a voz é sempre a da MI (ElevenLabs): sem pular frase e sem
+  cair para a voz do navegador. Falha transitória (rede, timeout,
+  limite) tenta de novo com backoff na mesma frase, com pré-busca da
+  próxima enquanto a atual toca. Falha definitiva (chave, crédito,
+  voice ID) pausa a chamada mostrando o motivo exato; a frase fica na
+  fila e o "Tentar de novo" retoma a mesma frase.
+- A chamada é amarrada à conversa aberta na tela da MI: iniciar a voz
+  num chat novo começa contexto novo automaticamente. Dentro da
+  chamada há botão "Nova conversa" para recomeçar sem encerrar.
 
 ## Custo
 

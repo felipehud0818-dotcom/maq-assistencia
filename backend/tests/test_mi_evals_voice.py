@@ -238,9 +238,11 @@ console.log(JSON.stringify(out));
                 / "VoiceCall.js").read_text(encoding="utf-8")
         for needle in ("mi-voice-btn", "useMiCall", "tryStreamChat"):
             self.assertIn(needle, page)
-        for needle in ("miVoice", "SpeechSynthesisUtterance",
+        for needle in ("miVoice", "createSpeechQueue",
                        "recognition.lang = 'pt-BR'"):
             self.assertIn(needle, ctx)
+        # ElevenLabs obrigatória na chamada: sem voz do navegador.
+        self.assertNotIn("SpeechSynthesisUtterance", ctx)
         for needle in ("mi-voice-overlay", "mi-voice-close-btn"):
             self.assertIn(needle, call)
         # Voz contínua é o padrão: sem botão/checkbox de conversa contínua.

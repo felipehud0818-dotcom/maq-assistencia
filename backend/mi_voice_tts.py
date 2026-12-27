@@ -2,9 +2,11 @@
 
 A chave fica SÓ no servidor (``ELEVENLABS_API_KEY``); o navegador nunca
 a vê — ele pede o áudio ao endpoint autenticado da MI e toca o MP3 em
-streaming. Sem chave, sem crédito ou com falha da API, o serviço levanta
-``VoiceUnavailable`` com motivo claro e o frontend cai para a voz do
-navegador sem quebrar a chamada.
+streaming. Na chamada a voz é SEMPRE a da MI: sem pular frase e sem cair
+para a voz do navegador. Sem chave, sem crédito ou com falha da API, o
+serviço levanta ``VoiceUnavailable`` com motivo claro; o frontend tenta
+de novo com backoff na mesma frase e, na falha definitiva, pausa a
+chamada mostrando o motivo.
 
 Cache em memória de frases repetidas (confirmações "Entendi. Vou...",
 avisos de conclusão) economiza crédito e corta latência. Nada de chave
@@ -47,7 +49,7 @@ REASON_MESSAGES = {
         "Voice ID da MI não encontrado na ElevenLabs; confira o "
         "ELEVENLABS_VOICE_ID."),
     "invalid_request": "ElevenLabs recusou o pedido de voz (configuração inválida).",
-    "provider_error": "ElevenLabs respondeu com erro; usando a voz do navegador.",
+    "provider_error": "ElevenLabs respondeu com erro.",
     "timeout": "ElevenLabs demorou demais para responder (timeout).",
     "network": "Falha de rede entre o servidor e a ElevenLabs.",
 }
@@ -68,7 +70,7 @@ def _clear_error() -> None:
 
 
 class VoiceUnavailable(Exception):
-    """Voz ElevenLabs indisponível; frontend usa a voz do navegador."""
+    """Voz ElevenLabs indisponível; a chamada pausa com o motivo."""
 
     def __init__(self, reason: str, status: int = 503, code: str = "provider_error"):
         super().__init__(reason)
@@ -84,7 +86,7 @@ class VoiceUnavailable(Exception):
     def detail(self) -> dict:
         """Detalhe seguro para a API: código + frase, sem segredo."""
         return {"code": self.code, "message": self.reason,
-                "provider": "browser_fallback"}
+                "provider": "elevenlabs"}
 
 
 def _env(name: str, default: str = "") -> str:
@@ -114,7 +116,7 @@ def voice_status() -> dict:
     else:
         code = None
     return {
-        "provider": "elevenlabs" if configured else "browser",
+        "provider": "elevenlabs",
         "elevenlabs_configured": configured,
         "enabled": cfg["enabled"],
         "voice_id": cfg["voice_id"],
@@ -162,8 +164,8 @@ async def synthesize_stream(text: str, *, client_factory=None):
 
     Levanta VoiceUnavailable antes do primeiro byte quando não dá para
     usar a ElevenLabs (sem chave, desligado, crédito, erro da API), para
-    o endpoint responder erro claro e o frontend cair para a voz do
-    navegador na mesma frase.
+    o endpoint responder erro claro e o frontend tentar a mesma frase de
+    novo ou pausar a chamada com o motivo.
     """
     cfg = voice_config()
     clean = normalize_text(text)
@@ -235,7 +237,7 @@ async def synthesize_stream(text: str, *, client_factory=None):
                         yield chunk
     except VoiceUnavailable:
         raise
-    except Exception as exc:  # rede/timeout: fallback, sem vazar detalhe
+    except Exception as exc:  # rede/timeout: motivo claro, sem vazar detalhe
         logger.warning("[MI voz] falha ElevenLabs: %s", type(exc).__name__)
         code = "timeout" if isinstance(exc, httpx.TimeoutException) else "network"
         raise VoiceUnavailable.from_code(code) from exc

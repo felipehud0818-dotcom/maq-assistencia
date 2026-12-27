@@ -1,4 +1,4 @@
-"""Voz da MI (ElevenLabs): streaming, cache, fallback e limites.
+"""Voz da MI (ElevenLabs): streaming, cache, motivos e limites.
 
 HTTP fake: nada chama a ElevenLabs real (sem chave neste ambiente).
 """
@@ -77,9 +77,11 @@ def test_status_sem_expor_chave():
     assert "chave-de-teste" not in str(status)
 
 
-def test_sem_chave_fallback_claro(monkeypatch):
+def test_sem_chave_motivo_claro_sem_fallback(monkeypatch):
     monkeypatch.delenv("ELEVENLABS_API_KEY")
-    assert vt.voice_status()["provider"] == "browser"
+    # Sem fallback: o provedor continua sendo a ElevenLabs.
+    assert vt.voice_status()["provider"] == "elevenlabs"
+    assert vt.voice_status()["elevenlabs_configured"] is False
     with pytest.raises(vt.VoiceUnavailable) as exc:
         _collect("Entendi. Vou executar.")
     assert exc.value.code == "missing_api_key"
@@ -87,7 +89,7 @@ def test_sem_chave_fallback_claro(monkeypatch):
     assert vt.voice_status()["reason_code"] == "missing_api_key"
 
 
-def test_desligado_fallback(monkeypatch):
+def test_desligado_motivo_claro(monkeypatch):
     monkeypatch.setenv("MI_VOICE_ELEVENLABS_ENABLED", "false")
     with pytest.raises(vt.VoiceUnavailable):
         _collect("Olá")
@@ -106,7 +108,7 @@ def test_streaming_e_cache_de_frase_repetida():
     assert headers["xi-api-key"] == "chave-de-teste"
 
 
-def test_erro_da_api_vira_fallback():
+def test_erro_da_api_vira_motivo_exato():
     with pytest.raises(vt.VoiceUnavailable):
         _collect("Frase qualquer", status=401)
     with pytest.raises(vt.VoiceUnavailable) as exc:
@@ -135,6 +137,7 @@ def test_motivos_exatos_sem_corpo_bruto():
         assert exc.value.code == code
         detail = exc.value.detail()
         assert detail["code"] == code
+        assert detail["provider"] == "elevenlabs"
         assert "segredo" not in str(detail)
         assert "boom interno" not in str(detail)
         assert vt.voice_status()["last_error"]["code"] == code

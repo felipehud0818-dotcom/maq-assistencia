@@ -2011,39 +2011,45 @@ export default function MiPage() {
   useEffect(() => { loadConvs(); }, [loadConvs]);
 
   // --- Sincronização com a chamada global ---------------------------------
-  // Ao abrir a MI, adota a conversa da chamada/última conversa do provedor
-  // (as mensagens faladas fora daqui já estão no histórico do servidor).
-  const adoptedRef = useRef(false);
+  // A chamada de voz é amarrada à conversa aberta nesta tela. Abrir a MI
+  // NÃO readota a última conversa: começa em chat novo, e iniciar a voz
+  // aqui começa contexto novo automaticamente. Só uma chamada já em
+  // andamento traz a conversa dela para a tela.
   const convTouchedRef = useRef(false); // usuário já escolheu/criou conversa
+  const callAdoptedRef = useRef(false);
   useEffect(() => {
-    // O provedor carrega a última conversa após o login; adota quando ela
-    // chega, desde que o usuário ainda não tenha mexido nas conversas.
-    if (adoptedRef.current || convTouchedRef.current) return;
+    if (callAdoptedRef.current || convTouchedRef.current) return;
+    if (!call.callOpen) return;
     const cid = call.conversationId;
+    callAdoptedRef.current = true;
     if (!cid || activeIdRef.current) return;
-    adoptedRef.current = true;
     setActiveId(cid);
     axios.get(`${API}/mi/conversations/${cid}/messages`, auth())
       .then(res => setMessages(res.data))
-      .catch(() => { // conversa persistida não existe mais: começa limpo
-        setActiveId(null);
-        call.registerConversation(null);
-      });
+      .catch(() => { setActiveId(null); });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [call.conversationId]);
+  }, [call.callOpen, call.conversationId]);
 
-  // Registra a conversa ativa no provedor (a chamada usa a mesma conversa;
-  // null = conversa nova). A primeira passagem é a montagem/adoção acima.
-  const firstRegisterRef = useRef(true);
+  // Registra a conversa ativa no provedor desde a montagem (null = chat
+  // novo), para a voz iniciar vinculada ao que está aberto. Com chamada
+  // em andamento, quem manda é o vínculo dela até a tela adotá-lo.
   useEffect(() => {
-    if (firstRegisterRef.current) { firstRegisterRef.current = false; return; }
+    if (call.callOpen && !callAdoptedRef.current) return;
     call.registerConversation(activeId);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeId]);
+  }, [activeId, call.callOpen]);
 
   // Mensagens da chamada entram no histórico em tempo real enquanto esta
   // tela está montada (sem duplicar: dedup por id).
-  useEffect(() => call.subscribeMessages(({ message, conversationId: cid }) => {
+  useEffect(() => call.subscribeMessages(({ type, message, conversationId: cid }) => {
+    if (type === 'conversation-reset') {
+      // Botão "nova conversa" da chamada: o chat aberto recomeça junto.
+      convTouchedRef.current = true;
+      setActiveId(null);
+      activeIdRef.current = null;
+      setMessages([]);
+      return;
+    }
     const current = activeIdRef.current;
     if (cid && current && String(cid) !== String(current)) return; // outra conversa aberta
     if (cid && !current) setActiveId(cid);
@@ -2057,7 +2063,7 @@ export default function MiPage() {
       call.seedCallMessages(messages);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [messages, activeId]);
+  }, [messages, activeId, call.callOpen]);
 
   // Frente 1: envio digitado NÃO bloqueia a fala (e vice-versa) — o
   // backend encaixa como steering, tarefa paralela ou resposta rápida.

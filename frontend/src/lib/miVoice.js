@@ -199,6 +199,30 @@ export function voiceReducer(state, action) {
       return { state: { ...s, status: VOICE_STATUS.IDLE, error: 'send-failed' }, effects: [] };
     }
 
+    case 'VOICE_ERROR': {
+      // ElevenLabs falhou de forma definitiva numa frase: a chamada PAUSA
+      // mostrando o motivo exato. Nunca troca para a voz do navegador e
+      // nunca pula a frase — ela fica na fila para "Tentar de novo".
+      if (s.status === VOICE_STATUS.IDLE) return { state: s, effects: [] };
+      return {
+        state: {
+          ...s, status: VOICE_STATUS.ERROR, interimTranscript: '',
+          error: String(action.error || 'provider_error'),
+        },
+        effects: fx(stopFx()),
+      };
+    }
+
+    case 'SPEECH_RESUMED': {
+      // Usuário tocou "Tentar de novo" após a pausa da ElevenLabs: volta
+      // a falar a MESMA frase que ficou na fila.
+      if (s.status !== VOICE_STATUS.ERROR) return { state: s, effects: [] };
+      return {
+        state: { ...s, status: VOICE_STATUS.SPEAKING, interimTranscript: '', error: null },
+        effects: fx(s.continuous ? startFx() : null),
+      };
+    }
+
     case 'SPEECH_ENDED': {
       if (s.status !== VOICE_STATUS.SPEAKING) return { state: s, effects: [] };
       if (s.continuous) {
@@ -436,4 +460,193 @@ export function parseVoiceError(detail, status) {
     code: status === 429 ? 'rate_limited' : 'provider_error',
     message: voiceReasonMessage(status === 429 ? 'rate_limited' : 'provider_error'),
   };
+}
+
+// --- ElevenLabs obrigatória na chamada --------------------------------------
+// Regra do Felipe: dentro da chamada a voz é SEMPRE a da MI (ElevenLabs).
+// Sem pular frase e sem cair para a voz do navegador. Falha transitória
+// (rede, timeout, limite, erro do provedor) tenta de novo com backoff na
+// MESMA frase; falha definitiva (chave, crédito, voice ID, desligado)
+// pausa a chamada com o motivo exato e a frase continua na fila para o
+// "Tentar de novo" manual.
+
+export const TTS_MAX_ATTEMPTS = 4;
+export const TTS_RETRY_BASE_MS = 500;
+export const TTS_RETRY_MAX_MS = 8000;
+
+const RETRYABLE_VOICE_CODES = new Set([
+  'rate_limited', 'timeout', 'network', 'provider_error',
+]);
+
+export function isRetryableVoiceError(error) {
+  const code = String(error?.code || '');
+  if (RETRYABLE_VOICE_CODES.has(code)) return true;
+  // Sem código (rede do navegador até o backend): transitório.
+  return !code;
+}
+
+export function voiceRetryDelayMs(attempt, baseMs = TTS_RETRY_BASE_MS) {
+  const exp = baseMs * (2 ** Math.max(0, attempt - 1));
+  return Math.min(TTS_RETRY_MAX_MS, exp);
+}
+
+// Fila ordenada de frases faladas: pré-busca o áudio da próxima frase
+// enquanto a atual toca (janela `prefetch`), toca sempre na ordem e
+// nunca descarta frase por falha — no erro definitivo ela pausa com a
+// frase na cabeça da fila e `resume()` tenta a mesma frase de novo.
+// `cancel()` é a única forma de esvaziar (barge-in/X/nova conversa).
+export function createSpeechQueue({
+  fetchAudio,
+  playAudio,
+  sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); }),
+  maxAttempts = TTS_MAX_ATTEMPTS,
+  retryBaseMs = TTS_RETRY_BASE_MS,
+  prefetch = 2,
+  onError = () => {},
+  onDrained = () => {},
+} = {}) {
+  let items = []; // {text, status, audio, error, attempts, fetchPromise}
+  let generation = 0;
+  let playing = false;
+  let pausedError = null;
+
+  const fetchWithRetry = async (item, gen) => {
+    for (;;) {
+      item.attempts += 1;
+      try {
+        const audio = await fetchAudio(item.text);
+        if (gen !== generation) return null;
+        item.audio = audio;
+        item.status = 'ready';
+        return audio;
+      } catch (error) {
+        if (gen !== generation) return null;
+        if (!isRetryableVoiceError(error) || item.attempts >= maxAttempts) {
+          item.status = 'error';
+          item.error = error;
+          throw error;
+        }
+        await sleep(voiceRetryDelayMs(item.attempts, retryBaseMs));
+        if (gen !== generation) return null;
+      }
+    }
+  };
+
+  const ensurePrefetch = () => {
+    const gen = generation;
+    let window = prefetch;
+    for (const item of items) {
+      if (window <= 0) break;
+      window -= 1;
+      if (item.status === 'queued') {
+        item.status = 'fetching';
+        item.fetchPromise = fetchWithRetry(item, gen);
+        // O erro é tratado no loop de reprodução; aqui só evita
+        // unhandled rejection da pré-busca.
+        item.fetchPromise.catch(() => {});
+      }
+    }
+  };
+
+  const pump = async () => {
+    if (playing || pausedError) return;
+    playing = true;
+    const gen = generation;
+    try {
+      while (items.length && gen === generation && !pausedError) {
+        ensurePrefetch();
+        const item = items[0];
+        try {
+          if (!item.audio) await item.fetchPromise;
+        } catch (error) {
+          if (gen !== generation) return;
+          // Frase fica na cabeça da fila: nada é pulado.
+          pausedError = error;
+          onError(error, item);
+          return;
+        }
+        if (gen !== generation) return;
+        try {
+          await playAudio(item.audio, item);
+        } catch (error) {
+          if (gen !== generation) return;
+          // Áudio não tocou (erro do elemento/autoplay): busca e tenta a
+          // mesma frase de novo, com o mesmo teto de tentativas.
+          item.audio = null;
+          item.status = 'queued';
+          if (item.attempts >= maxAttempts) {
+            item.status = 'error';
+            item.error = error;
+            pausedError = error;
+            onError(error, item);
+            return;
+          }
+          await sleep(voiceRetryDelayMs(item.attempts, retryBaseMs));
+          continue;
+        }
+        if (gen !== generation) return;
+        items.shift();
+        ensurePrefetch();
+      }
+      if (!items.length && gen === generation && !pausedError) onDrained();
+    } finally {
+      playing = false;
+    }
+  };
+
+  return {
+    enqueue(text) {
+      const clean = String(text || '').trim();
+      if (!clean) return;
+      items.push({
+        text: clean, status: 'queued', audio: null, error: null,
+        attempts: 0, fetchPromise: null,
+      });
+      ensurePrefetch();
+      pump();
+    },
+    // "Tentar de novo" após pausa: mesma frase, tentativas zeradas.
+    resume() {
+      if (!pausedError) return false;
+      pausedError = null;
+      const head = items[0];
+      if (head) {
+        head.status = 'queued';
+        head.audio = null;
+        head.error = null;
+        head.attempts = 0;
+        head.fetchPromise = null;
+      }
+      ensurePrefetch();
+      pump();
+      return true;
+    },
+    cancel() {
+      generation += 1;
+      items = [];
+      pausedError = null;
+      playing = false;
+    },
+    size: () => items.length,
+    pendingTexts: () => items.map((item) => item.text),
+    paused: () => Boolean(pausedError),
+    pausedError: () => pausedError,
+  };
+}
+
+// --- Watchdog da chamada: nenhum estado espera para sempre ------------------
+// Pensando sem nenhuma atividade do stream por muito tempo volta a ouvir
+// (a execução continua no servidor e o resultado entra no chat). Falando
+// é vigiado pela fila de áudio; ouvindo, pela sessão de reconhecimento.
+export const VOICE_WATCHDOG = {
+  thinkingMs: 120000,
+  listeningStaleMs: 45000,
+  recognitionRestartMs: 5000,
+};
+
+export function voiceWatchdogAction(status, elapsedMs) {
+  if (status === VOICE_STATUS.THINKING && elapsedMs >= VOICE_WATCHDOG.thinkingMs) {
+    return { type: 'SEND_FAILED' };
+  }
+  return null;
 }

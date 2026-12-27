@@ -10,9 +10,9 @@ import { MiCallFab } from '../components/mi/MiCallFab';
 import {
   VOICE_STATUS, createVoiceState, voiceReducer,
   voiceCapabilities, getRecognitionConstructor, extractTranscript,
-  isLikelyEcho, isBargeIn, summarizeForSpeech, pickPtBrVoice,
+  isLikelyEcho, isBargeIn, summarizeForSpeech,
   classifyRecognitionError, recognitionErrorMessage, splitSpeechSentences,
-  parseVoiceError,
+  parseVoiceError, createSpeechQueue, voiceWatchdogAction, VOICE_WATCHDOG,
 } from '../lib/miVoice';
 
 // Chamada de voz GLOBAL da MI.
@@ -27,17 +27,16 @@ import {
 // (permissão sob demanda) e nenhum áudio é gravado/enviado: só a
 // transcrição em texto segue pelo mesmo endpoint de streaming do chat.
 //
-// Conversa: o provedor guarda o conversationId (última conversa persistida
-// em localStorage, por usuário). A tela da MI registra a conversa ativa e
-// assina as mensagens da chamada para mostrá-las no histórico em tempo
-// real; chamada iniciada fora da MI usa a última conversa (ou cria uma
-// nova) e as mensagens ficam no histórico ao abrir a MI.
+// Conversa: a chamada é amarrada à conversa ABERTA na tela da MI, que a
+// registra aqui (inclusive null = chat novo). Iniciar a voz num chat novo
+// começa contexto novo automaticamente — nada de reusar a última conversa
+// para sempre. Fora da tela da MI, vale a última conversa registrada nesta
+// sessão (sem persistir entre aberturas do sistema).
 //
 // Logout ou troca de usuário encerra a chamada e limpa o estado; sem
 // usuário (ou sem acesso à MI) não há botão flutuante nem microfone.
 
 const API = `${process.env.REACT_APP_BACKEND_URL || ''}/api`;
-const STORAGE_PREFIX = 'mi:lastConversationId:';
 
 // Páginas públicas: nunca mostrar o botão de chamada nelas, mesmo logado.
 const PUBLIC_PATHS = ['/login', '/track/', '/sign/', '/os/', '/o/', '/os-view/', '/p/', '/produto/'];
@@ -71,8 +70,7 @@ export const MiCallProvider = ({ children }) => {
   const [voiceSending, setVoiceSending] = useState(false);
   const [streamText, setStreamText] = useState('');
   const [audioLevel, setAudioLevel] = useState(0); // nível da voz da MI (anel do avatar)
-  const [voiceProvider, setVoiceProvider] = useState('browser');
-  const [voiceReason, setVoiceReason] = useState(null); // {code,message} do fallback
+  const [voiceReason, setVoiceReason] = useState(null); // {code,message} da pausa da ElevenLabs
 
   const voiceRef = useRef(voice);
   const callOpenRef = useRef(false);
@@ -95,35 +93,39 @@ export const MiCallProvider = ({ children }) => {
   const currentRequestIdRef = useRef(null);
   const subscribersRef = useRef(new Set());
   const audioRef = useRef(null); // <audio> da voz ElevenLabs
-  const audioAbortRef = useRef(null);
-  const speechChainRef = useRef(Promise.resolve()); // fila ordenada de frases
+  const fetchAbortsRef = useRef(new Set()); // buscas TTS em andamento
+  const speechQueueObjRef = useRef(null); // fila de frases (ElevenLabs)
+  const currentPlayRef = useRef(null); // resolve da frase tocando (barge-in)
   const levelRafRef = useRef(null);
-  const elevenWarnedRef = useRef(false);
+  const registeredIdRef = useRef(null); // conversa aberta na tela da MI
+  const registeredKnownRef = useRef(false); // a tela da MI já registrou?
+  const callGenerationRef = useRef(0); // invalida envios de contexto antigo
+  const recognitionStartedAtRef = useRef(0);
+  const recognitionLastResultAtRef = useRef(0);
+  const recognitionErrorsRef = useRef(0);
+  const lastStreamActivityRef = useRef(0);
+  const statusSinceRef = useRef(Date.now());
 
   // --- Conversa -----------------------------------------------------------
-
-  const persistConversation = useCallback((id) => {
-    const key = userKeyRef.current;
-    if (!key) return;
-    try {
-      if (id) localStorage.setItem(`${STORAGE_PREFIX}${key}`, String(id));
-      else localStorage.removeItem(`${STORAGE_PREFIX}${key}`);
-    } catch { /* localStorage indisponível: segue só em memória */ }
-  }, []);
 
   const adoptConversation = useCallback((id) => {
     const next = id || null;
     conversationIdRef.current = next;
+    registeredIdRef.current = next;
+    registeredKnownRef.current = true;
     setConversationId(next);
-    persistConversation(next);
-  }, [persistConversation]);
+  }, []);
 
-  // A tela da MI registra a conversa ativa (inclusive null = conversa nova).
+  // A tela da MI registra a conversa ativa (inclusive null = conversa
+  // nova). Com a chamada fechada, o registro vira o vínculo da próxima
+  // chamada; com ela aberta, trocar de conversa não arrasta o histórico
+  // (a tela encerra a chamada ao trocar, e o próximo início vincula a
+  // conversa então aberta).
   const registerConversation = useCallback((id) => {
     const next = id || null;
-    const current = conversationIdRef.current;
-    if (String(next || '') === String(current || '')) return;
-    adoptConversation(next);
+    registeredIdRef.current = next;
+    registeredKnownRef.current = true;
+    if (!callOpenRef.current) adoptConversation(next);
   }, [adoptConversation]);
 
   const appendCallMessage = useCallback((message) => {
@@ -159,27 +161,31 @@ export const MiCallProvider = ({ children }) => {
   }, []);
 
   const cancelSpeech = useCallback(() => {
-    utteranceIdRef.current += 1; // invalida onend da fala interrompida
+    utteranceIdRef.current += 1; // invalida callbacks da fala interrompida
     speechQueueRef.current = 0;
     spokenTextRef.current = '';
     if (streamSpeechRef.current) streamSpeechRef.current.cancelled = true;
-    try { audioAbortRef.current?.abort(); } catch { /* já abortado */ }
+    speechQueueObjRef.current?.cancel();
+    fetchAbortsRef.current.forEach((c) => { try { c.abort(); } catch { /* já abortado */ } });
+    fetchAbortsRef.current.clear();
+    if (currentPlayRef.current) { currentPlayRef.current(); currentPlayRef.current = null; }
     if (audioRef.current) {
       try { audioRef.current.pause(); audioRef.current.removeAttribute('src'); } catch { /* ignore */ }
     }
     setAudioLevel(0);
-    try { window.speechSynthesis?.cancel(); } catch { /* sem síntese */ }
   }, []);
 
   const startRecognition = useCallback(() => {
     const status = voiceRef.current.status;
     if (status !== VOICE_STATUS.LISTENING && status !== VOICE_STATUS.SPEAKING) return;
     if (recognitionActiveRef.current) return;
-    // Evita loop apertado de reabertura após silêncio/erro do navegador.
+    // Evita loop apertado de reabertura após silêncio/erro do navegador;
+    // erros seguidos espaçam a reabertura (backoff até 5s).
+    const minGap = Math.min(5000, 350 * (2 ** recognitionErrorsRef.current));
     const sinceEnd = Date.now() - recognitionEndedAtRef.current;
-    if (recognitionEndedAtRef.current && sinceEnd < 350) {
+    if (recognitionEndedAtRef.current && sinceEnd < minGap) {
       if (restartTimerRef.current) clearTimeout(restartTimerRef.current);
-      restartTimerRef.current = setTimeout(() => startRecognition(), 350 - sinceEnd);
+      restartTimerRef.current = setTimeout(() => startRecognition(), minGap - sinceEnd);
       return;
     }
     const Recognition = getRecognitionConstructor(window);
@@ -189,8 +195,13 @@ export const MiCallProvider = ({ children }) => {
     recognition.interimResults = true;
     recognition.continuous = false; // uma frase por sessão; reabrimos nós
     recognition.maxAlternatives = 1;
-    recognition.onstart = () => { recognitionActiveRef.current = true; };
+    recognition.onstart = () => {
+      recognitionActiveRef.current = true;
+      recognitionStartedAtRef.current = Date.now();
+    };
     recognition.onresult = (event) => {
+      recognitionLastResultAtRef.current = Date.now();
+      recognitionErrorsRef.current = 0;
       const { finalText, interimText } = extractTranscript(event);
       const current = voiceRef.current.status;
       if (current === VOICE_STATUS.SPEAKING) {
@@ -208,6 +219,7 @@ export const MiCallProvider = ({ children }) => {
       else if (interimText) dispatchVoiceRef.current?.({ type: 'INTERIM', text: interimText });
     };
     recognition.onerror = (event) => {
+      recognitionErrorsRef.current += 1;
       const kind = classifyRecognitionError(event);
       if (['not-allowed', 'service-not-allowed', 'audio-capture', 'language-not-supported'].includes(kind)) {
         toast.error(recognitionErrorMessage(event));
@@ -229,28 +241,15 @@ export const MiCallProvider = ({ children }) => {
     }
   }, []);
 
-  // Fala uma frase com a voz do navegador (reserva).
-  const speakBrowser = useCallback((spoken, id, finish) => {
-    if (!caps.synthesis) { finish(); return; }
-    const utterance = new SpeechSynthesisUtterance(spoken);
-    utterance.lang = 'pt-BR';
-    const voicePtBr = pickPtBrVoice(window.speechSynthesis.getVoices?.() || []);
-    if (voicePtBr) utterance.voice = voicePtBr;
-    utterance.rate = 1.02;
-    utterance.onend = finish;
-    utterance.onerror = finish;
-    if (utteranceIdRef.current !== id) { finish(); return; }
-    window.speechSynthesis.speak(utterance);
-  }, [caps.synthesis]);
-
-  // Fala uma frase na voz da MI (ElevenLabs via backend; a chave nunca
-  // vem para o navegador). Sem chave/sem crédito/falha: mesma frase na
-  // voz do navegador, sem quebrar a chamada. O nível do áudio alimenta
-  // o anel do avatar.
-  const speakElevenLabs = useCallback(async (spoken, id, finish) => {
+  // Voz da MI na chamada é SEMPRE ElevenLabs (regra do Felipe): sem
+  // pular frase e sem cair para a voz do navegador. A fila busca o áudio
+  // da próxima frase enquanto a atual toca, tenta de novo com backoff na
+  // mesma frase em falha transitória e, na falha definitiva, pausa a
+  // chamada com o motivo exato — a frase fica na fila para o
+  // "Tentar de novo". A chave nunca vem para o navegador.
+  const fetchSentenceAudio = useCallback(async (spoken) => {
     const controller = new AbortController();
-    audioAbortRef.current = controller;
-    let objectUrl = null;
+    fetchAbortsRef.current.add(controller);
     try {
       const res = await fetch(`${API}/mi/voice/tts`, {
         method: 'POST',
@@ -266,64 +265,97 @@ export const MiCallProvider = ({ children }) => {
         err.code = parsed.code;
         throw err;
       }
-      const blob = await res.blob();
-      if (utteranceIdRef.current !== id) { finish(); return; }
-      objectUrl = URL.createObjectURL(blob);
-      const audio = audioRef.current || new Audio();
-      audioRef.current = audio;
-      audio.src = objectUrl;
-      setVoiceProvider('elevenlabs');
-      setVoiceReason(null);
-      await new Promise((resolve) => {
-        let settled = false;
-        const done = () => { if (!settled) { settled = true; resolve(); } };
-        audio.onended = done;
-        audio.onerror = done;
-        // Nível aproximado do áudio para o anel do avatar.
-        try {
-          const Ctx = window.AudioContext || window.webkitAudioContext;
-          if (Ctx && !audio._miAnalyser) {
-            const ctx = new Ctx();
-            const source = ctx.createMediaElementSource(audio);
-            const analyser = ctx.createAnalyser();
-            analyser.fftSize = 256;
-            source.connect(analyser); analyser.connect(ctx.destination);
-            audio._miAnalyser = analyser; audio._miCtx = ctx;
-          }
-          const analyser = audio._miAnalyser;
-          if (analyser) {
-            audio._miCtx?.resume?.();
-            const data = new Uint8Array(analyser.frequencyBinCount);
-            const tick = () => {
-              if (audio.paused || audio.ended) { setAudioLevel(0); return; }
-              analyser.getByteTimeDomainData(data);
-              let sum = 0;
-              for (let i = 0; i < data.length; i += 1) { const v = (data[i] - 128) / 128; sum += v * v; }
-              setAudioLevel(Math.min(1, Math.sqrt(sum / data.length) * 3));
-              levelRafRef.current = requestAnimationFrame(tick);
-            };
-            tick();
-          }
-        } catch { /* sem analisador: anel pulsa pelo estado */ }
-        audio.play().catch(done);
-      });
-      setAudioLevel(0);
-      finish();
+      return await res.blob();
     } catch (e) {
-      setAudioLevel(0);
-      if (utteranceIdRef.current !== id || e?.name === 'AbortError') { finish(); return; }
-      setVoiceProvider('browser');
-      const reason = { code: e.code || 'provider_error', message: e.message || 'Voz da MI indisponível no momento.' };
-      setVoiceReason(reason);
-      if (!elevenWarnedRef.current) {
-        elevenWarnedRef.current = true;
-        toast.info(`${reason.message} Usando a voz do navegador.`);
+      if (e?.name === 'AbortError') {
+        const err = new Error('Busca de voz interrompida.');
+        err.code = 'aborted';
+        throw err;
       }
-      speakBrowser(spoken, id, finish);
+      throw e;
     } finally {
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      fetchAbortsRef.current.delete(controller);
     }
-  }, [speakBrowser]);
+  }, []);
+
+  const playSentenceAudio = useCallback((blob) => new Promise((resolve, reject) => {
+    const objectUrl = URL.createObjectURL(blob);
+    const audio = audioRef.current || new Audio();
+    audioRef.current = audio;
+    audio.src = objectUrl;
+    let settled = false;
+    // Frase tem no máximo ~600 caracteres; se o áudio não termina, a
+    // fila busca e tenta a mesma frase de novo em vez de travar falando.
+    const timer = setTimeout(() => finish(new Error('O áudio da voz não terminou.')), 75000);
+    const finish = (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (currentPlayRef.current === finishOk) currentPlayRef.current = null;
+      setAudioLevel(0);
+      URL.revokeObjectURL(objectUrl);
+      if (error) reject(error); else resolve();
+    };
+    const finishOk = () => finish(null);
+    currentPlayRef.current = finishOk;
+    audio.onended = finishOk;
+    audio.onerror = () => finish(new Error('O áudio da voz falhou ao tocar.'));
+    // Nível aproximado do áudio para o anel do avatar.
+    try {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      if (Ctx && !audio._miAnalyser) {
+        const ctx = new Ctx();
+        const source = ctx.createMediaElementSource(audio);
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 256;
+        source.connect(analyser); analyser.connect(ctx.destination);
+        audio._miAnalyser = analyser; audio._miCtx = ctx;
+      }
+      const analyser = audio._miAnalyser;
+      if (analyser) {
+        audio._miCtx?.resume?.();
+        const data = new Uint8Array(analyser.frequencyBinCount);
+        const tick = () => {
+          if (settled || audio.paused || audio.ended) { setAudioLevel(0); return; }
+          analyser.getByteTimeDomainData(data);
+          let sum = 0;
+          for (let i = 0; i < data.length; i += 1) { const v = (data[i] - 128) / 128; sum += v * v; }
+          setAudioLevel(Math.min(1, Math.sqrt(sum / data.length) * 3));
+          levelRafRef.current = requestAnimationFrame(tick);
+        };
+        tick();
+      }
+    } catch { /* sem analisador: anel pulsa pelo estado */ }
+    audio.play().catch((e) => finish(e instanceof Error ? e : new Error('Não foi possível tocar a voz da MI.')));
+  }), []);
+
+  const getSpeechQueue = useCallback(() => {
+    if (!speechQueueObjRef.current) {
+      speechQueueObjRef.current = createSpeechQueue({
+        fetchAudio: fetchSentenceAudio,
+        playAudio: playSentenceAudio,
+        onError: (error) => {
+          // Pausa clara com o motivo exato; a frase continua na fila.
+          const reason = {
+            code: error?.code || 'provider_error',
+            message: error?.message || 'Voz da MI indisponível no momento.',
+          };
+          setVoiceReason(reason);
+          toast.error(`Voz da MI pausada: ${reason.message}`);
+          dispatchVoiceRef.current?.({ type: 'VOICE_ERROR', error: reason.code });
+        },
+        onDrained: () => {
+          speechQueueRef.current = 0;
+          const stream = streamSpeechRef.current;
+          if (!stream || stream.finished) {
+            spokenTextRef.current = '';
+            dispatchVoiceRef.current?.({ type: 'SPEECH_ENDED' });
+          }
+        },
+      });
+    }
+    return speechQueueObjRef.current;
+  }, [fetchSentenceAudio, playSentenceAudio]);
 
   // Enfileira uma frase sem cancelar as anteriores: é assim que a
   // resposta do streaming é falada frase a frase, com baixa latência.
@@ -332,23 +364,10 @@ export const MiCallProvider = ({ children }) => {
     const spoken = String(sentence || '').trim();
     if (!spoken) return;
     spokenTextRef.current = `${spokenTextRef.current} ${spoken}`.trim();
-    const id = utteranceIdRef.current;
-    speechQueueRef.current += 1;
-    const finish = () => {
-      if (utteranceIdRef.current !== id) return; // interrompida (barge-in/X)
-      speechQueueRef.current = Math.max(0, speechQueueRef.current - 1);
-      const stream = streamSpeechRef.current;
-      if (speechQueueRef.current === 0 && (!stream || stream.finished)) {
-        spokenTextRef.current = '';
-        dispatchVoiceRef.current?.({ type: 'SPEECH_ENDED' });
-      }
-    };
-    speechChainRef.current = speechChainRef.current
-      .then(() => (utteranceIdRef.current === id
-        ? speakElevenLabs(spoken, id, finish)
-        : finish()))
-      .catch(() => finish());
-  }, [speakElevenLabs]);
+    const queue = getSpeechQueue();
+    queue.enqueue(spoken);
+    speechQueueRef.current = queue.size();
+  }, [getSpeechQueue]);
 
   const speakText = useCallback((text) => {
     const spoken = summarizeForSpeech(text);
@@ -398,7 +417,12 @@ export const MiCallProvider = ({ children }) => {
     throw new Error('A MI ainda está trabalhando — o resultado aparece no chat e por notificação.');
   }, []);
 
-  const completeExchange = useCallback((completed) => {
+  const completeExchange = useCallback((completed, generation) => {
+    if (generation !== undefined && generation !== callGenerationRef.current) {
+      // Conversa nova/encerrada no meio: o resultado fica no histórico
+      // da conversa antiga no servidor, sem arrastar o contexto atual.
+      return { content: '', actions: [] };
+    }
     if (completed?.conversation_id) adoptConversation(completed.conversation_id);
     if (completed?.message) {
       appendCallMessage(completed.message);
@@ -434,6 +458,7 @@ export const MiCallProvider = ({ children }) => {
       try { chunkRead = await reader.read(); } catch { break; }
       const { done, value } = chunkRead;
       if (done) break;
+      lastStreamActivityRef.current = Date.now();
       buffer += decoder.decode(value, { stream: true });
       const chunks = buffer.split('\n\n');
       buffer = chunks.pop() || '';
@@ -447,7 +472,7 @@ export const MiCallProvider = ({ children }) => {
           // Frente 1: confirmação de entendimento chega antes de
           // qualquer ferramenta — fala na hora e libera a conversa; a
           // tarefa segue em segundo plano e avisa ao terminar.
-          if (data.message) {
+          if (data.message && hooks.generation === callGenerationRef.current) {
             appendCallMessage(data.message);
             emitMessage(data.message,
               data.conversation_id || conversationIdRef.current);
@@ -495,8 +520,8 @@ export const MiCallProvider = ({ children }) => {
       // pedido e sem duplicar execução.
       completed = await recoverRun(requestId);
     }
-    return completeExchange(completed);
-  }, [caps.synthesis, enqueueSentence, recoverRun, completeExchange,
+    return completeExchange(completed, hooks.generation);
+  }, [enqueueSentence, recoverRun, completeExchange,
     appendCallMessage, emitMessage]);
 
   // Frente 1: falar de novo nunca espera a tarefa anterior (nem envio
@@ -506,6 +531,8 @@ export const MiCallProvider = ({ children }) => {
   const sendVoiceMessage = useCallback(async (text) => {
     const msg = String(text || '').trim();
     if (!msg) return null;
+    const generation = callGenerationRef.current;
+    lastStreamActivityRef.current = Date.now();
     const requestId = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
     currentRequestIdRef.current = requestId;
     sendingRef.current = true;
@@ -520,6 +547,7 @@ export const MiCallProvider = ({ children }) => {
       try {
         const streamed = await tryStreamVoiceChat(msg, requestId, {
           onConfirmation: (data) => {
+            if (generation !== callGenerationRef.current) return;
             detached = true;
             const stream = streamSpeechRef.current;
             if (stream) {
@@ -529,6 +557,7 @@ export const MiCallProvider = ({ children }) => {
             setVoiceSending(false);
             resolveEarly(data);
           },
+          generation,
         });
         const result = streamed || completeExchange(await (async () => {
           const res = await axios.post(`${API}/mi/chat`, {
@@ -537,7 +566,7 @@ export const MiCallProvider = ({ children }) => {
           }, { headers: { Authorization: `Bearer ${tokenRef.current}` } });
           return { conversation_id: res.data.conversation_id,
                    message: res.data.message };
-        })());
+        })(), generation);
         if (detached && result?.content && callOpenRef.current) {
           // Aviso de conclusão da tarefa em segundo plano.
           const pending = (result.actions || [])
@@ -578,7 +607,7 @@ export const MiCallProvider = ({ children }) => {
     ]);
     return first;
   }, [appendCallMessage, emitMessage, tryStreamVoiceChat, completeExchange,
-    caps.synthesis, enqueueSentence]);
+    enqueueSentence]);
 
   const dispatchVoice = useCallback((action) => {
     const { state: next, effects } = voiceReducer(voiceRef.current, action);
@@ -628,54 +657,89 @@ export const MiCallProvider = ({ children }) => {
 
   useEffect(() => { dispatchVoiceRef.current = dispatchVoice; }, [dispatchVoice]);
 
-  // Pré-carrega a lista de vozes (alguns navegadores só a populam depois).
-  // Não abre microfone: permissão só ao iniciar a chamada.
-  useEffect(() => {
-    if (!caps.synthesis) return undefined;
-    window.speechSynthesis.getVoices?.();
-    const onVoices = () => window.speechSynthesis.getVoices?.();
-    window.speechSynthesis.addEventListener?.('voiceschanged', onVoices);
-    return () => window.speechSynthesis.removeEventListener?.('voiceschanged', onVoices);
-  }, [caps.synthesis]);
-
   useEffect(() => () => {
     if (restartTimerRef.current) clearTimeout(restartTimerRef.current);
     try { recognitionRef.current?.abort(); } catch { /* já parado */ }
-    try { window.speechSynthesis?.cancel(); } catch { /* sem síntese */ }
   }, []);
 
   // --- Ciclo de vida da chamada -------------------------------------------
 
   const endCall = useCallback(() => {
     callOpenRef.current = false;
+    callGenerationRef.current += 1; // resultado tardio não reabre contexto
     dispatchVoiceRef.current?.({ type: 'DEACTIVATE' });
     setCallOpen(false);
     setMinimized(false);
     setStartedAt(null);
+    setCallMessages([]);
+    setStreamText('');
+    setVoiceReason(null);
   }, []);
 
-  // Inicia (ou expande) a chamada de qualquer tela. Sem suporte de
-  // reconhecimento, abre a tela cheia com o fallback claro, sem microfone.
+  // Inicia (ou expande) a chamada de qualquer tela, amarrada à conversa
+  // aberta na tela da MI: chat novo (null) começa contexto novo na hora,
+  // sem reusar conversa antiga. Sem suporte de reconhecimento, abre a
+  // tela cheia com o aviso claro, sem microfone.
   const canUseMiRef = useRef(false);
   canUseMiRef.current = canUseMi;
   const startCall = useCallback(() => {
     if (!userKeyRef.current || !canUseMiRef.current) return;
     if (!callOpenRef.current) {
       callOpenRef.current = true;
+      callGenerationRef.current += 1;
       setStartedAt(Date.now());
+      setCallMessages([]);
+      setStreamText('');
+      setVoiceReason(null);
+      if (registeredKnownRef.current) {
+        conversationIdRef.current = registeredIdRef.current;
+        setConversationId(registeredIdRef.current);
+      }
     }
     setCallOpen(true);
     setMinimized(false);
     if (!caps.recognition) return;
+    // Chamada pausada pela ElevenLabs: expandir não descarta a frase da
+    // fila; quem retoma é o "Tentar de novo" na tela da chamada.
+    if (speechQueueObjRef.current?.paused()) return;
     if (voiceRef.current.status === VOICE_STATUS.IDLE
       || voiceRef.current.status === VOICE_STATUS.ERROR) {
       dispatchVoiceRef.current?.({ type: 'ACTIVATE' });
     }
   }, [caps.recognition]);
 
+  // Botão "nova conversa" dentro da chamada: contexto novo na hora, sem
+  // encerrar a chamada. O reinício automático ao iniciar a voz num chat
+  // novo continua valendo; este botão é o atalho manual.
+  const startNewConversation = useCallback(() => {
+    callGenerationRef.current += 1;
+    cancelSpeech();
+    adoptConversation(null);
+    setCallMessages([]);
+    setStreamText('');
+    setVoiceReason(null);
+    subscribersRef.current.forEach((cb) => {
+      try { cb({ type: 'conversation-reset', conversationId: null }); } catch { /* ignore */ }
+    });
+    if (callOpenRef.current && caps.recognition) {
+      dispatchVoiceRef.current?.({ type: 'ACTIVATE' });
+    }
+  }, [adoptConversation, cancelSpeech, caps.recognition]);
+
   const minimizeCall = useCallback(() => setMinimized(true), []);
   const expandCall = useCallback(() => setMinimized(false), []);
-  const retryCall = useCallback(() => dispatchVoiceRef.current?.({ type: 'ACTIVATE' }), []);
+  // "Tentar de novo": se a ElevenLabs pausou a chamada, retoma a MESMA
+  // frase da fila; senão, reativa o microfone.
+  const retryCall = useCallback(() => {
+    const queue = speechQueueObjRef.current;
+    if (queue?.paused()) {
+      setVoiceReason(null);
+      dispatchVoiceRef.current?.({ type: 'SPEECH_RESUMED' });
+      queue.resume();
+      return;
+    }
+    dispatchVoiceRef.current?.({ type: 'ACTIVATE' });
+  }, []);
 
   const cancelVoiceSend = useCallback(() => {
     const requestId = currentRequestIdRef.current;
@@ -685,10 +749,48 @@ export const MiCallProvider = ({ children }) => {
     }).catch(() => {});
   }, []);
 
-  // A tela da MI avisa quando há envio digitado em andamento, para a fala
-  // (barge-in) esperar em vez de duplicar envio.
-  // Compatibilidade: envio digitado não bloqueia mais a fala.
+  // Compatibilidade: envio digitado não bloqueia a fala.
   const setTypedBusy = useCallback(() => { typedBusyRef.current = false; }, []);
+
+  // Watchdog: nenhum estado da chamada espera para sempre.
+  // - Pensando sem atividade do stream: volta a ouvir (a execução segue
+  //   no servidor e o resultado entra no chat).
+  // - Ouvindo/falando sem sessão de reconhecimento viva: reabre.
+  // - Sessão de reconhecimento pendurada sem resultado: reinicia.
+  useEffect(() => {
+    if (!callOpen) return undefined;
+    statusSinceRef.current = Date.now();
+    const timer = setInterval(() => {
+      const status = voiceRef.current.status;
+      const now = Date.now();
+      if (status === VOICE_STATUS.THINKING) {
+        const last = Math.max(lastStreamActivityRef.current, statusSinceRef.current);
+        const action = voiceWatchdogAction(status, now - last);
+        if (action) {
+          toast.info('A MI continua trabalhando em segundo plano; pode falar de novo.');
+          dispatchVoiceRef.current?.(action);
+        }
+        return;
+      }
+      if (status !== VOICE_STATUS.LISTENING && status !== VOICE_STATUS.SPEAKING) return;
+      if (!recognitionActiveRef.current) {
+        if (now - recognitionEndedAtRef.current >= VOICE_WATCHDOG.recognitionRestartMs) {
+          startRecognition();
+        }
+        return;
+      }
+      const lastHeard = Math.max(
+        recognitionStartedAtRef.current, recognitionLastResultAtRef.current);
+      if (status === VOICE_STATUS.LISTENING
+        && now - lastHeard >= VOICE_WATCHDOG.listeningStaleMs) {
+        try { recognitionRef.current?.abort(); } catch { /* já parado */ }
+        recognitionActiveRef.current = false;
+        recognitionEndedAtRef.current = now;
+        startRecognition();
+      }
+    }, 4000);
+    return () => clearInterval(timer);
+  }, [callOpen, voice.status, startRecognition]);
 
   // Sair da tela da MI com chamada ativa vira miniplayer automaticamente;
   // navegar entre páginas nunca encerra a chamada.
@@ -696,30 +798,19 @@ export const MiCallProvider = ({ children }) => {
     if (callOpen && location.pathname !== '/mi') setMinimized(true);
   }, [callOpen, location.pathname]);
 
-  // Login/logout/troca de usuário: encerra a chamada, limpa o estado e
-  // carrega a última conversa do novo usuário. Sem usuário, nada de
-  // microfone.
+  // Login/logout/troca de usuário: encerra a chamada e limpa tudo,
+  // inclusive o vínculo de conversa. Sem usuário, nada de microfone.
   useEffect(() => {
     const prevKey = userKeyRef.current;
     if (prevKey === userKey) return;
-    if (prevKey) {
-      endCall();
-      try { localStorage.removeItem(`${STORAGE_PREFIX}${prevKey}`); } catch { /* ignore */ }
-    }
+    if (prevKey) endCall();
     userKeyRef.current = userKey;
     setCallMessages([]);
     setStreamText('');
     conversationIdRef.current = null;
+    registeredIdRef.current = null;
+    registeredKnownRef.current = false;
     setConversationId(null);
-    if (userKey) {
-      try {
-        const saved = localStorage.getItem(`${STORAGE_PREFIX}${userKey}`);
-        if (saved) {
-          conversationIdRef.current = saved;
-          setConversationId(saved);
-        }
-      } catch { /* ignore */ }
-    }
   }, [userKey, endCall]);
 
   // Perdeu o acesso à MI com a chamada aberta: encerra (sem microfone).
@@ -739,10 +830,10 @@ export const MiCallProvider = ({ children }) => {
     voiceSending,
     streamText,
     audioLevel,
-    voiceProvider,
     voiceReason,
     startCall,
     endCall,
+    startNewConversation,
     expandCall,
     minimizeCall,
     registerConversation,
@@ -761,7 +852,6 @@ export const MiCallProvider = ({ children }) => {
           voice={voice}
           caps={caps}
           audioLevel={audioLevel}
-          voiceProvider={voiceProvider}
           voiceReason={voiceReason}
           messages={callMessages}
           minimized={minimized}
@@ -770,6 +860,7 @@ export const MiCallProvider = ({ children }) => {
           onExpand={expandCall}
           onClose={endCall}
           onRetry={retryCall}
+          onNewConversation={startNewConversation}
           onPipClose={() => {
             // Fechou a janela PiP pelo sistema: na tela da MI volta à tela
             // cheia; fora dela, segue no miniplayer dentro do sistema.
