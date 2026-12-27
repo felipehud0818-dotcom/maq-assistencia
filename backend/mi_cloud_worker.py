@@ -1052,6 +1052,17 @@ def main() -> int:
         except OSError:
             return 1
         return 0 if age < 60 else 1
+    # Boot: modelo/base URL efetivos (sem segredo) para conferir o Railway
+    # contra o Emergent (/api/version) quando a Meta API retorna erro.
+    _cfg = muse.provider_config()
+    logger.info(
+        "Meta Model API: modelo=%s (padrão=%s) base_url=%s (padrão=%s) "
+        "chave_configurada=%s",
+        _cfg["model"], _cfg["model_is_default"], _cfg["base_url"],
+        _cfg["base_url_is_default"], _cfg["api_key_configured"])
+    if not _cfg["api_key_configured"]:
+        logger.error("META_MUSE_API_KEY não definida neste ambiente; "
+                     "defina a mesma chave do Emergent.")
     if not mi_cloud.cloud_enabled():
         logger.error("MI_CLOUD_BROWSER_ENABLED não está ativo; worker não inicia. "
                      "O navegador em nuvem é opt-in e roda fora do tier web.")

@@ -583,6 +583,19 @@ async def api_version():
         "branch": branch,
         "mi_provider": "meta",
         "mi_model": (os.environ.get("META_MUSE_MODEL") or "muse-spark-1.3").strip(),
+        # Modelo/base URL efetivos para conferir Emergent vs Railway;
+        # só flags da chave, nunca o valor.
+        "mi_model_base_url": (os.environ.get("META_MUSE_BASE_URL")
+                              or "https://api.meta.ai/v1").strip().rstrip("/"),
+        "mi_model_api_key_configured": bool(
+            (os.environ.get("META_MUSE_API_KEY") or "").strip()),
+        "mi_model_is_default": (
+            (os.environ.get("META_MUSE_MODEL") or "muse-spark-1.3").strip()
+            == "muse-spark-1.3"),
+        "mi_model_base_url_is_default": (
+            (os.environ.get("META_MUSE_BASE_URL")
+             or "https://api.meta.ai/v1").strip().rstrip("/")
+            == "https://api.meta.ai/v1"),
         "mi_local_agent_routes": True,
         "mi_chat_streaming": True,
         "mi_persistent_browser": True,

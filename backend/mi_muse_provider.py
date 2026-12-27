@@ -10,6 +10,7 @@ import base64
 import json
 import logging
 import os
+import re
 from typing import Any, AsyncIterator, Dict, List, Optional
 
 import httpx
@@ -28,11 +29,178 @@ class MuseConfigurationError(RuntimeError):
 
 
 class MuseAPIError(RuntimeError):
-    pass
+    """Erro da Meta Model API com detalhe seguro e acionável (sem segredo)."""
+
+    def __init__(self, message: str, *, status_code: Optional[int] = None,
+                 code: Optional[str] = None, error_type: Optional[str] = None,
+                 kind: Optional[str] = None, model: Optional[str] = None,
+                 base_url: Optional[str] = None):
+        super().__init__(message)
+        self.status_code = status_code
+        self.code = code
+        self.error_type = error_type
+        self.kind = kind
+        self.model = model
+        self.base_url = base_url
 
 
 def _model() -> str:
     return (os.getenv("META_MUSE_MODEL") or DEFAULT_MODEL).strip()
+
+
+def effective_model() -> str:
+    return _model()
+
+
+def effective_base_url() -> str:
+    return (os.getenv("META_MUSE_BASE_URL") or DEFAULT_BASE_URL).strip().rstrip("/")
+
+
+def provider_config() -> Dict[str, Any]:
+    """Configuração efetiva do provedor, sem nenhum segredo.
+
+    Serve para conferir Railway vs Emergent no boot do worker e em
+    /api/version: modelo e base URL efetivos e só a flag da chave.
+    """
+    model = effective_model()
+    base_url = effective_base_url()
+    return {
+        "model": model,
+        "base_url": base_url,
+        "api_key_configured": bool((os.getenv("META_MUSE_API_KEY") or "").strip()),
+        "model_is_default": model == DEFAULT_MODEL,
+        "base_url_is_default": base_url == DEFAULT_BASE_URL,
+        "default_model": DEFAULT_MODEL,
+        "default_base_url": DEFAULT_BASE_URL,
+    }
+
+
+def _sanitize(text: Any, limit: int = 300) -> str:
+    value = str(text or "")
+    key = (os.getenv("META_MUSE_API_KEY") or "").strip()
+    if key:
+        value = value.replace(key, "[chave oculta]")
+    value = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._\-]{8,}", r"\1[oculto]", value)
+    value = re.sub(r"\b(?:sk|key)-[A-Za-z0-9_\-]{8,}\b", "[oculto]", value)
+    return " ".join(value.split())[:limit]
+
+
+def _error_fields(exc: Exception) -> Dict[str, Any]:
+    status = getattr(exc, "status_code", None)
+    response = getattr(exc, "response", None)
+    if status is None and response is not None:
+        status = getattr(response, "status_code", None)
+    body = getattr(exc, "body", None)
+    error = body.get("error") if isinstance(body, dict) else None
+    if not isinstance(error, dict):
+        error = {}
+    code = getattr(exc, "code", None) or error.get("code")
+    error_type = getattr(exc, "type", None) or error.get("type")
+    message = (getattr(exc, "message", None) or error.get("message")
+               or str(exc))
+    try:
+        status = int(status) if status is not None else None
+    except (TypeError, ValueError):
+        status = None
+    return {
+        "status_code": status,
+        "code": _sanitize(code, 80) or None,
+        "error_type": _sanitize(error_type, 80) or None,
+        "message": _sanitize(message),
+    }
+
+
+def _classify_error(fields: Dict[str, Any], model: str) -> str:
+    status = fields.get("status_code")
+    blob = " ".join(str(fields.get(k) or "") for k in
+                    ("code", "error_type", "message")).lower()
+    if status in (401, 403) or any(s in blob for s in (
+            "invalid_api_key", "authentication", "unauthorized",
+            "permission", "forbidden")):
+        return "key_rejected"
+    if any(s in blob for s in ("model_not_found", "model not found",
+                               "no such model", "unknown model",
+                               "does not exist")) or (
+            status == 404 and model.lower() in blob):
+        return "model_not_found"
+    if status == 404:
+        return "endpoint_not_found"
+    if status == 429 or "rate_limit" in blob or "quota" in blob:
+        return "rate_limited"
+    return "provider_error"
+
+
+def describe_api_error(exc: Exception, model: Optional[str] = None) -> MuseAPIError:
+    """Converte a exceção do SDK em erro nomeado, seguro e acionável."""
+    model = model or effective_model()
+    base_url = effective_base_url()
+    fields = _error_fields(exc)
+    kind = _classify_error(fields, model)
+    detail_bits = []
+    if fields["status_code"]:
+        detail_bits.append(f"HTTP {fields['status_code']}")
+    if fields["code"]:
+        detail_bits.append(f"código {fields['code']}")
+    if fields["error_type"]:
+        detail_bits.append(f"tipo {fields['error_type']}")
+    detail = ", ".join(detail_bits) or type(exc).__name__
+    api_message = fields["message"]
+    if kind == "model_not_found":
+        action = (f"o modelo '{model}' não foi encontrado para esta chave. "
+                  f"Confira META_MUSE_MODEL (padrão: {DEFAULT_MODEL}) e se a "
+                  "META_MUSE_API_KEY deste ambiente é a mesma do Emergent.")
+    elif kind == "key_rejected":
+        action = ("a chave foi recusada ou não tem acesso. Confira se a "
+                  "META_MUSE_API_KEY deste ambiente é idêntica à do Emergent "
+                  "e se ela tem acesso ao modelo.")
+    elif kind == "endpoint_not_found":
+        action = (f"o endpoint não foi encontrado em {base_url}. Remova "
+                  f"META_MUSE_BASE_URL se ela divergir de {DEFAULT_BASE_URL} "
+                  "e confira se a META_MUSE_API_KEY é a mesma do Emergent.")
+    elif kind == "rate_limited":
+        action = "limite de uso da API atingido; tente de novo em instantes."
+    else:
+        action = (f"modelo '{model}' em {base_url}. Confira "
+                  "META_MUSE_MODEL, META_MUSE_API_KEY (igual à do Emergent) "
+                  f"e remova META_MUSE_BASE_URL se divergir de {DEFAULT_BASE_URL}.")
+    message = f"Falha na Meta Model API ({detail}): {action}"
+    if api_message and api_message.lower() not in message.lower():
+        message += f" Detalhe da API: {api_message}"
+    return MuseAPIError(
+        _sanitize(message, 600), status_code=fields["status_code"],
+        code=fields["code"], error_type=fields["error_type"], kind=kind,
+        model=model, base_url=base_url)
+
+
+def _is_not_found(exc: Exception, model: str) -> bool:
+    fields = _error_fields(exc)
+    return fields["status_code"] == 404 or _classify_error(fields, model) in (
+        "model_not_found", "endpoint_not_found")
+
+
+async def _responses_create(client: Any, request: Dict[str, Any]) -> Any:
+    """Chama responses.create com fallback único de modelo em NotFound.
+
+    Se o modelo configurado retorna 404 e difere do padrão, tenta uma vez
+    com o padrão e registra. Se já é o padrão, o erro nomeado orienta
+    conferir a chave e a base URL.
+    """
+    model = str(request.get("model") or effective_model())
+    try:
+        return await client.responses.create(**request)
+    except (MuseConfigurationError, ValueError):
+        raise
+    except Exception as exc:
+        if model != DEFAULT_MODEL and _is_not_found(exc, model):
+            logger.warning(
+                "[MI Muse] Modelo '%s' retornou NotFound; tentando uma vez "
+                "com o padrão '%s'.", model, DEFAULT_MODEL)
+            retry = dict(request, model=DEFAULT_MODEL)
+            try:
+                return await client.responses.create(**retry)
+            except Exception as retry_exc:
+                raise describe_api_error(retry_exc, DEFAULT_MODEL) from retry_exc
+        raise describe_api_error(exc, model) from exc
 
 
 def validate_reasoning_effort(value: Optional[str]) -> Optional[str]:
@@ -52,7 +220,7 @@ def _client() -> AsyncOpenAI:
     api_key = (os.getenv("META_MUSE_API_KEY") or "").strip()
     if not api_key:
         raise MuseConfigurationError("Configure META_MUSE_API_KEY no ambiente do backend.")
-    base_url = (os.getenv("META_MUSE_BASE_URL") or DEFAULT_BASE_URL).rstrip("/")
+    base_url = effective_base_url()
     cache_key = (base_url, hashlib.sha256(api_key.encode()).hexdigest())
     client = _client_cache.get(cache_key)
     if client is None:
@@ -212,14 +380,8 @@ async def create_chat_response(
         request["previous_response_id"] = previous_response_id
 
     client = _client()
-    try:
-        response = await client.responses.create(**request)
-        return parse_response(response)
-    except (MuseConfigurationError, ValueError):
-        raise
-    except Exception as exc:
-        logger.exception("[MI Muse] Falha na conversa")
-        raise MuseAPIError(f"Falha na Meta Model API: {type(exc).__name__}") from exc
+    response = await _responses_create(client, request)
+    return parse_response(response)
 
 
 def function_call_output_inputs(tool_outputs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -292,26 +454,20 @@ async def start_computer_use(
     if not task or not task.strip():
         raise ValueError("A tarefa não pode estar vazia.")
     client = _client()
-    try:
-        response = await client.responses.create(
-            model=model or _model(),
-            instructions=instructions,
-            tools=[{"type": "computer"}],
-            reasoning={"effort": validate_reasoning_effort(reasoning_effort) or "medium"},
-            input=[{
-                "role": "user",
-                "content": [
-                    {"type": "input_text", "text": task.strip()},
-                    image_input(screenshot, mime_type),
-                ],
-            }],
-        )
-        return parse_response(response)
-    except (MuseConfigurationError, ValueError):
-        raise
-    except Exception as exc:
-        logger.exception("[MI Muse] Falha ao iniciar Computer Use")
-        raise MuseAPIError(f"Falha na Meta Model API: {type(exc).__name__}") from exc
+    response = await _responses_create(client, {
+        "model": model or _model(),
+        "instructions": instructions,
+        "tools": [{"type": "computer"}],
+        "reasoning": {"effort": validate_reasoning_effort(reasoning_effort) or "medium"},
+        "input": [{
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": task.strip()},
+                image_input(screenshot, mime_type),
+            ],
+        }],
+    })
+    return parse_response(response)
 
 
 async def continue_computer_use(
@@ -323,28 +479,22 @@ async def continue_computer_use(
     if not response_id or not call_id:
         raise ValueError("response_id e call_id são obrigatórios.")
     client = _client()
-    try:
-        response = await client.responses.create(
-            model=model or _model(),
-            previous_response_id=response_id,
-            tools=[{"type": "computer"}],
-            reasoning={"effort": validate_reasoning_effort(reasoning_effort) or "medium"},
-            input=[{
-                "type": "computer_call_output",
-                "call_id": call_id,
-                "acknowledged_safety_checks": acknowledged_safety_checks or [],
-                "output": {
-                    "type": "computer_screenshot",
-                    "image_url": image_data_url(screenshot, mime_type),
-                },
-            }],
-        )
-        return parse_response(response)
-    except (MuseConfigurationError, ValueError):
-        raise
-    except Exception as exc:
-        logger.exception("[MI Muse] Falha ao continuar Computer Use")
-        raise MuseAPIError(f"Falha na Meta Model API: {type(exc).__name__}") from exc
+    response = await _responses_create(client, {
+        "model": model or _model(),
+        "previous_response_id": response_id,
+        "tools": [{"type": "computer"}],
+        "reasoning": {"effort": validate_reasoning_effort(reasoning_effort) or "medium"},
+        "input": [{
+            "type": "computer_call_output",
+            "call_id": call_id,
+            "acknowledged_safety_checks": acknowledged_safety_checks or [],
+            "output": {
+                "type": "computer_screenshot",
+                "image_url": image_data_url(screenshot, mime_type),
+            },
+        }],
+    })
+    return parse_response(response)
 
 
 async def stream_chat_response(
@@ -408,7 +558,7 @@ async def stream_chat_response(
     emitted_calls = set()
     stream = None
     try:
-        stream = await client.responses.create(**request)
+        stream = await _responses_create(client, request)
         async for event in stream:
             data = _dump(event) if not isinstance(event, dict) else event
             event_type = data.get("type") or ""
@@ -447,7 +597,10 @@ async def stream_chat_response(
                 error = data.get("error")
                 detail = (error.get("message") if isinstance(error, dict) else error) \
                     or data.get("message") or "erro"
-                raise MuseAPIError(f"Falha na Meta Model API: {str(detail)[:200]}")
+                raise MuseAPIError(
+                    "Falha na Meta Model API: " + _sanitize(detail, 200),
+                    model=str(request.get("model") or effective_model()),
+                    base_url=effective_base_url())
             elif event_type in ("response.completed", "response.incomplete", "response.failed"):
                 final_response = data.get("response") or data
     except (MuseConfigurationError, ValueError, MuseAPIError):
@@ -456,7 +609,8 @@ async def stream_chat_response(
         raise
     except Exception as exc:
         logger.exception("[MI Muse] Falha no streaming")
-        raise MuseAPIError(f"Falha na Meta Model API: {type(exc).__name__}") from exc
+        raise describe_api_error(
+            exc, str(request.get("model") or effective_model())) from exc
     finally:
         # Release the HTTP stream on completion, error, cancellation and
         # aclose() alike; never let cleanup mask the original outcome.
