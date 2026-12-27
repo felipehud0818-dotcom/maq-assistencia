@@ -24,6 +24,23 @@ MAX_IMAGE_BYTES = 25 * 1024 * 1024
 REASONING_EFFORTS = {"none", "minimal", "low", "medium", "high", "xhigh", "max"}
 _client_cache: Dict[tuple, AsyncOpenAI] = {}
 
+# Proxy do modelo pelo backend (cérebro central, worker só executor):
+# no Railway a mesma chave/modelo/URL recebe 404 model_not_found (chave
+# restrita ao ambiente do Emergent), então o worker em modo API não
+# chama a Meta direto nem guarda a chave — pede ao backend, que chama
+# com a chave dele. Callable assíncrono: request dict -> resposta crua.
+_model_proxy = None
+
+
+def set_model_proxy(proxy) -> None:
+    """Liga/desliga o proxy do modelo (None volta ao modo direto)."""
+    global _model_proxy
+    _model_proxy = proxy
+
+
+def model_proxy_configured() -> bool:
+    return _model_proxy is not None
+
 
 class MuseConfigurationError(RuntimeError):
     pass
@@ -115,6 +132,7 @@ def provider_config() -> Dict[str, Any]:
         "api_key_length": fingerprint["length"],
         "model_is_default": model == DEFAULT_MODEL,
         "base_url_is_default": base_url == DEFAULT_BASE_URL,
+        "model_proxy": model_proxy_configured(),
         "default_model": DEFAULT_MODEL,
         "default_base_url": DEFAULT_BASE_URL,
         # Nomes (nunca valores) de variáveis OPENAI_* presentes: o SDK as
@@ -368,6 +386,34 @@ async def _responses_create(client: Any, request: Dict[str, Any]) -> Any:
         raise error from last_exc
 
 
+async def _create(request: Dict[str, Any]) -> Any:
+    """Cria a resposta via proxy do backend ou direto na Meta.
+
+    Com proxy (worker em nuvem), o pedido vai sem modelo/chave/URL: quem
+    fixa o modelo e usa a chave é o backend. Sem proxy, caminho direto
+    de sempre (chat, PC local, backend).
+    """
+    if _model_proxy is not None:
+        payload = {k: v for k, v in request.items()
+                   if k not in ("model", "api_key", "base_url", "stream")}
+        return await _model_proxy(payload)
+    return await _responses_create(_client(), request)
+
+
+async def create_response_raw(request: Dict[str, Any]) -> Dict[str, Any]:
+    """Backend: chama a Meta com a chave/modelo DELE e devolve a crua.
+
+    Usado pelo endpoint do proxy do worker. Nunca passa pelo proxy
+    (senão o backend chamaria a si mesmo) e ignora modelo/chave/URL que
+    viessem no pedido.
+    """
+    clean = {k: v for k, v in dict(request or {}).items()
+             if k not in ("model", "api_key", "base_url", "stream")}
+    clean["model"] = effective_model()
+    response = await _responses_create(_client(), clean)
+    return _dump(response)
+
+
 def validate_reasoning_effort(value: Optional[str]) -> Optional[str]:
     if value is None:
         return None
@@ -549,8 +595,7 @@ async def create_chat_response(
     if previous_response_id:
         request["previous_response_id"] = previous_response_id
 
-    client = _client()
-    response = await _responses_create(client, request)
+    response = await _create(request)
     return parse_response(response)
 
 
@@ -623,8 +668,7 @@ async def start_computer_use(
 ) -> Dict[str, Any]:
     if not task or not task.strip():
         raise ValueError("A tarefa não pode estar vazia.")
-    client = _client()
-    response = await _responses_create(client, {
+    response = await _create({
         "model": model or _model(),
         "instructions": instructions,
         "tools": [{"type": "computer"}],
@@ -648,8 +692,7 @@ async def continue_computer_use(
 ) -> Dict[str, Any]:
     if not response_id or not call_id:
         raise ValueError("response_id e call_id são obrigatórios.")
-    client = _client()
-    response = await _responses_create(client, {
+    response = await _create({
         "model": model or _model(),
         "previous_response_id": response_id,
         "tools": [{"type": "computer"}],

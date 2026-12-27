@@ -32,6 +32,15 @@ sem avisar.
   aprovação/login/MFA/CAPTCHA com checkpoint, registra downloads como
   artefatos e devolve o resultado no chat + push. Heartbeat a cada
   ~15s e comandos de "encerrar sessões/apagar perfil" incluídos.
+- **Modelo (cérebro central)**: no modo API o worker **não chama a
+  Meta direto nem guarda a chave** — pede ao backend
+  (`POST /api/mi/cloud-worker/model`, mesmo token), que chama com a
+  chave/modelo dele e devolve a resposta. Motivo provado em
+  27/12/2026: mesma chave/modelo/URL no Railway retornava 404
+  `model_not_found` (chave restrita ao ambiente do Emergent) enquanto
+  o chat funcionava. Apagar `META_MUSE_API_KEY`, `META_MUSE_MODEL` e
+  `META_MUSE_BASE_URL` do Railway. Modo direto só com
+  `MI_CLOUD_MODEL_DIRECT=true` explícito (ou modo Mongo direto).
 - **Como o worker fala com o backend (opção 2, padrão no Railway)**:
   por HTTPS autenticado (`/api/mi/cloud-worker/*`, segredo
   `MI_CLOUD_WORKER_TOKEN` igual nos dois lados), **sem acessar o
@@ -73,7 +82,8 @@ sem avisar.
 | `MI_CLOUD_BACKEND_URL` | URL pública do backend (ex.: `https://mastermaq-system.online`) | Modo API (opção 2): fila, heartbeat, checkpoint, aprovações, artefatos, perfil, agendamentos e cofre por HTTPS. |
 | `MI_CLOUD_WORKER_TOKEN` | **o mesmo** do backend | Autenticação do worker. Cole direto nos painéis, nunca pelo chat. |
 | `MONGO_URL` / `DB_NAME` | — | **Não definir no modo API.** Só no modo Mongo direto (banco acessível ao worker). |
-| `META_MUSE_API_KEY` / `META_MUSE_MODEL` | chave do provedor / modelo | Decisões do navegador. Nunca embutir no código/compose — só variável de ambiente do serviço. |
+| `META_MUSE_API_KEY` / `META_MUSE_MODEL` / `META_MUSE_BASE_URL` | — | **Não definir no modo API** (proxy pelo backend; apagar do Railway). Só no modo Mongo direto ou com `MI_CLOUD_MODEL_DIRECT=true`. |
+| `MI_CLOUD_MODEL_DIRECT` | — | Não definir (padrão: proxy). `true` força chamada direta à Meta com chave no worker. |
 | `MI_VAULT_KEY` | — | **Não definir no modo API** (fica só no backend). Só no modo Mongo direto. |
 | `MI_CLOUD_PROFILE_DIR` | `/data/mi-cloud-profiles` (volume persistente) | Perfis de quem autorizou sessão em nuvem. |
 | `MI_CLOUD_WORK_DIR` | `/data/mi-cloud-work` (volume) | Trabalho/downloads/perfil efêmero por tarefa. |
@@ -104,15 +114,17 @@ sem avisar.
      as variáveis: `MI_CLOUD_BROWSER_ENABLED=true`,
      `MI_CLOUD_BACKEND_URL=https://<backend publicado>`,
      `MI_CLOUD_WORKER_TOKEN=<o mesmo do Emergent>`,
-     `META_MUSE_API_KEY`, `META_MUSE_MODEL=muse-spark-1.3`,
      `MI_CLOUD_PROFILE_DIR=/data/mi-cloud-profiles`,
      `MI_CLOUD_WORK_DIR=/data/mi-cloud-work`,
-     `MI_CLOUD_MAX_CONCURRENT=2`. **Apagar** `MONGO_URL`, `DB_NAME` e
-     `MI_VAULT_KEY` do Railway se estiverem lá. Sem volume, o perfil
+     `MI_CLOUD_MAX_CONCURRENT=2`. **Apagar** `MONGO_URL`, `DB_NAME`,
+     `MI_VAULT_KEY` e `META_MUSE_API_KEY`/`META_MUSE_MODEL`/
+     `META_MUSE_BASE_URL` do Railway se estiverem lá (modelo via
+     proxy do backend, sem chave da Meta no worker). Sem volume, o perfil
      de quem autorizou some a cada restart (a MI pede login de novo;
      nada quebra). Ordem: republicar o backend primeiro, depois
      redeployar o worker — nos logs deve aparecer
-     "Worker em modo API".
+     "Worker em modo API" e "Modelo via proxy do backend (sem chave da
+     Meta neste ambiente)".
 3. **Conferir que subiu** (nesta ordem):
    - `GET /api/version` → `mi_cloud_browser_enabled: true`.
    - Na tela da MI (mesmo ambiente do backend configurado):

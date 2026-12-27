@@ -38,6 +38,7 @@ from typing import Any, Dict, List, Optional
 from fastapi import HTTPException, Request
 
 import mi_cloud
+import mi_muse_provider as muse_provider
 import mi_orchestrator as orch
 
 logger = logging.getLogger("mi_cloud_api")
@@ -58,6 +59,53 @@ _QUERY_OPERATORS = {"$in", "$nin", "$or", "$and", "$gt", "$gte", "$lt",
                     "$lte", "$ne", "$exists"}
 _UPDATE_OPERATORS = {"$set", "$push", "$inc", "$setOnInsert", "$unset"}
 _MAX_PAYLOAD_BYTES = 24 * 1024 * 1024  # artefato de até 10 MiB em base64
+_MAX_MODEL_PAYLOAD_BYTES = 12 * 1024 * 1024  # observação + ferramentas
+
+# Proxy do modelo: o worker manda o pedido, o backend chama a Meta com
+# a chave/modelo dele (cérebro central). Chave, modelo e URL nunca vêm
+# do worker — se vierem, são descartados.
+MODEL_REQUEST_KEYS = {
+    "instructions", "input", "tools", "tool_choice",
+    "parallel_tool_calls", "reasoning", "max_output_tokens",
+    "previous_response_id",
+}
+
+
+def model_direct_enabled() -> bool:
+    """Modo direto (chave no worker) só com opt-in explícito."""
+    return (os.getenv("MI_CLOUD_MODEL_DIRECT") or "").strip().lower() in (
+        "1", "true", "yes", "on")
+
+
+def sanitize_model_request(body: dict) -> Dict[str, Any]:
+    """Valida o pedido do worker; modelo fixo do backend, sem segredo."""
+    request = body.get("request") if isinstance(body, dict) else None
+    if not isinstance(request, dict) or not request:
+        raise ValueError("Pedido de modelo inválido.")
+    clean = {k: v for k, v in request.items() if k in MODEL_REQUEST_KEYS}
+    if not clean.get("input"):
+        raise ValueError("Pedido de modelo sem entrada.")
+    if not isinstance(clean["input"], list) or len(clean["input"]) > 200:
+        raise ValueError("Entrada do modelo inválida.")
+    tools = clean.get("tools")
+    if tools is not None and (not isinstance(tools, list)
+                              or len(tools) > 64):
+        raise ValueError("Ferramentas do modelo inválidas.")
+    reasoning = clean.get("reasoning")
+    if reasoning is not None:
+        effort = reasoning.get("effort") if isinstance(reasoning, dict) \
+            else None
+        muse_provider.validate_reasoning_effort(effort)
+        clean["reasoning"] = {"effort": effort} if effort else {}
+        if not clean["reasoning"]:
+            clean.pop("reasoning")
+    if clean.get("max_output_tokens") is not None:
+        clean["max_output_tokens"] = max(
+            256, min(int(clean["max_output_tokens"]), 32000))
+    if clean.get("previous_response_id") is not None:
+        clean["previous_response_id"] = str(
+            clean["previous_response_id"])[:200]
+    return clean
 
 _claim_lock = asyncio.Lock()
 _schedule_lock = asyncio.Lock()
@@ -320,9 +368,10 @@ def setup_cloud_worker_routes(api_router, mongo_db) -> None:
             raise HTTPException(status_code=401,
                                 detail="Token do worker inválido.")
 
-    async def _body(request: Request) -> dict:
+    async def _body(request: Request,
+                    max_bytes: int = _MAX_PAYLOAD_BYTES) -> dict:
         raw = await request.body()
-        if len(raw) > _MAX_PAYLOAD_BYTES:
+        if len(raw) > max_bytes:
             raise HTTPException(status_code=413, detail="Payload grande demais.")
         try:
             body = json.loads(raw or b"{}")
@@ -337,6 +386,43 @@ def setup_cloud_worker_routes(api_router, mongo_db) -> None:
         await mi_cloud.record_worker_heartbeat(
             mongo_db, str(body.get("worker_id") or "cloud-api")[:80])
         return {"ok": True, "worker_online": True}
+
+    @api_router.post("/mi/cloud-worker/model")
+    async def worker_model(request: Request):
+        """Proxy do modelo: backend chama a Meta, worker só executa.
+
+        Sem dedupe: chamada de modelo não é idempotente e a resposta
+        não fica gravada. Erro da Meta volta nomeado (status/código/
+        tipo), sem chave nem conteúdo do pedido no log.
+        """
+        _auth(request)
+        body = await _body(request, _MAX_MODEL_PAYLOAD_BYTES)
+        try:
+            model_request = sanitize_model_request(body)
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail={
+                "kind": "invalid_request", "message": str(exc)[:300]})
+        logger.info(
+            "Proxy do modelo: ferramentas=%s reasoning=%s "
+            "previous_response_id=%s max_output_tokens=%s",
+            len(model_request.get("tools") or []),
+            (model_request.get("reasoning") or {}).get("effort"),
+            bool(model_request.get("previous_response_id")),
+            model_request.get("max_output_tokens"))
+        try:
+            response = await muse_provider.create_response_raw(model_request)
+        except muse_provider.MuseConfigurationError as exc:
+            raise HTTPException(status_code=503, detail={
+                "kind": "configuration", "message": str(exc)[:300]})
+        except muse_provider.MuseAPIError as exc:
+            status = exc.status_code if exc.status_code and \
+                400 <= exc.status_code <= 599 else 502
+            raise HTTPException(status_code=status, detail={
+                "kind": exc.kind, "code": exc.code,
+                "error_type": exc.error_type,
+                "status_code": exc.status_code,
+                "message": str(exc)[:600]})
+        return {"response": response}
 
     @api_router.post("/mi/cloud-worker/claim")
     async def worker_claim(request: Request):
@@ -455,9 +541,11 @@ def setup_cloud_worker_routes(api_router, mongo_db) -> None:
 # ---------------------------------------------------------------------------
 
 class CloudWorkerApiError(RuntimeError):
-    def __init__(self, message: str, status: Optional[int] = None):
+    def __init__(self, message: str, status: Optional[int] = None,
+                 detail: Any = None):
         super().__init__(message)
         self.status = status
+        self.detail = detail
 
 
 class CloudWorkerApiClient:
@@ -491,39 +579,78 @@ class CloudWorkerApiClient:
         return self._client
 
     async def post(self, path: str, payload: Optional[dict] = None,
-                   *, idempotent: bool = True) -> dict:
+                   *, idempotent: bool = True,
+                   timeout: Optional[float] = None,
+                   retries: Optional[int] = None) -> dict:
         body = dict(payload or {})
         if idempotent and "op_id" not in body:
             body["op_id"] = str(uuid.uuid4())
+        attempts = max(1, int(retries)) if retries else self.retries
         last_error: Optional[Exception] = None
-        for attempt in range(self.retries):
+        for attempt in range(attempts):
             try:
-                response = await self._http().post(path, json=body)
+                response = await self._http().post(
+                    path, json=body,
+                    timeout=timeout if timeout else self.timeout)
             except Exception as exc:  # rede/timeout: tenta de novo
                 last_error = exc
             else:
                 if response.status_code < 400:
                     return response.json()
-                detail = ""
+                detail: Any = ""
                 try:
-                    detail = str(response.json().get("detail") or "")
+                    detail = response.json().get("detail") or ""
                 except Exception:
                     detail = response.text[:200]
+                detail_text = detail.get("message") \
+                    if isinstance(detail, dict) else str(detail)
                 if response.status_code not in (408, 425, 429) and \
                         response.status_code < 500:
                     raise CloudWorkerApiError(
-                        f"Backend recusou ({response.status_code}): {detail}",
-                        status=response.status_code)
+                        f"Backend recusou ({response.status_code}): "
+                        f"{detail_text}",
+                        status=response.status_code, detail=detail)
                 last_error = CloudWorkerApiError(
-                    f"Backend indisponível ({response.status_code}): {detail}",
-                    status=response.status_code)
-            if attempt + 1 < self.retries:
+                    f"Backend indisponível ({response.status_code}): "
+                    f"{detail_text}",
+                    status=response.status_code, detail=detail)
+            if attempt + 1 < attempts:
                 delay = min(8.0, 0.5 * (2 ** attempt)) * (0.5 + random.random())
                 await self._sleep(delay)
         raise CloudWorkerApiError(
-            f"Falha ao falar com o backend após {self.retries} tentativas: "
+            f"Falha ao falar com o backend após {attempts} tentativas: "
             f"{type(last_error).__name__}: {last_error}",
-            status=getattr(last_error, "status", None))
+            status=getattr(last_error, "status", None),
+            detail=getattr(last_error, "detail", None))
+
+    async def post_model(self, request: dict) -> dict:
+        """Proxy do modelo: pedido ao backend, resposta crua de volta.
+
+        Sem retry automático (chamada de modelo não é idempotente e
+        repetir duplicaria custo/efeito) e timeout longo, compatível
+        com tarefa demorada e com o fallback de formas no backend.
+        Erro da Meta volta como MuseAPIError nomeado, igual ao direto.
+        """
+        payload = {k: v for k, v in dict(request or {}).items()
+                   if k not in ("model", "api_key", "base_url", "stream")}
+        try:
+            result = await self.post(
+                "/mi/cloud-worker/model", {"request": payload},
+                idempotent=False, timeout=300.0, retries=1)
+        except CloudWorkerApiError as exc:
+            detail = exc.detail if isinstance(exc.detail, dict) else {}
+            raise muse_provider.MuseAPIError(
+                str(detail.get("message") or exc)[:600],
+                status_code=detail.get("status_code") or exc.status,
+                code=detail.get("code"),
+                error_type=detail.get("error_type"),
+                kind=detail.get("kind") or "proxy_error") from exc
+        response = result.get("response")
+        if not isinstance(response, dict):
+            raise muse_provider.MuseAPIError(
+                "Proxy do modelo devolveu resposta inválida.",
+                kind="proxy_error")
+        return response
 
 
 class _RemoteCursor:

@@ -73,6 +73,15 @@ class CloudWorker:
                  api_client=None):
         # Modo API: mongo_db é um RemoteDB (coleções via HTTPS).
         self.api_client = api_client
+        # Cérebro central: no modo API o modelo é chamado pelo backend
+        # (proxy autenticado), sem chave da Meta neste ambiente. Direto
+        # só com MI_CLOUD_MODEL_DIRECT=true explícito.
+        self.model_mode = "direct"
+        if api_client is not None and not mi_cloud_api.model_direct_enabled():
+            post_model = getattr(api_client, "post_model", None)
+            if post_model is not None:
+                muse.set_model_proxy(post_model)
+                self.model_mode = "proxy"
         self.mongo_db = mongo_db
         self.tasks = mongo_db["mi_edge_tasks"]
         self.orchestrator = orch.Orchestrator(
@@ -1052,31 +1061,39 @@ def main() -> int:
         except OSError:
             return 1
         return 0 if age < 60 else 1
-    # Boot: modelo/base URL efetivos (sem segredo) para conferir o Railway
-    # contra o Emergent (/api/version) quando a Meta API retorna erro.
-    _cfg = muse.provider_config()
     _commit = next(
         (os.environ.get(name, "").strip() for name in (
             "MI_BUILD_COMMIT", "RAILWAY_GIT_COMMIT_SHA", "GIT_COMMIT_SHA",
             "SOURCE_COMMIT", "RENDER_GIT_COMMIT")
          if os.environ.get(name, "").strip()), "unknown")
-    logger.info(
-        "Meta Model API: modelo=%s (padrão=%s) base_url=%s (padrão=%s) "
-        "chave_configurada=%s chave_impressao_digital=%s "
-        "chave_comprimento=%s variaveis_openai_presentes=%s commit=%s",
-        _cfg["model"], _cfg["model_is_default"], _cfg["base_url"],
-        _cfg["base_url_is_default"], _cfg["api_key_configured"],
-        _cfg.get("api_key_fingerprint"), _cfg.get("api_key_length"),
-        _cfg.get("openai_env_overrides") or [], _commit)
-    if not _cfg["api_key_configured"]:
-        logger.error("META_MUSE_API_KEY não definida neste ambiente; "
-                     "defina a mesma chave do Emergent.")
+    backend_url = mi_cloud_api.backend_url()
+    token = mi_cloud_api.worker_token()
+    api_mode = bool(backend_url and token)
+    proxy_mode = api_mode and not mi_cloud_api.model_direct_enabled()
+    if proxy_mode:
+        # Cérebro central: modelo chamado pelo backend, sem chave da
+        # Meta neste ambiente (apagar META_MUSE_* do Railway).
+        logger.info(
+            "Modelo via proxy do backend (sem chave da Meta neste "
+            "ambiente) commit=%s", _commit)
+    else:
+        _cfg = muse.provider_config()
+        logger.info(
+            "Meta Model API: modelo=%s (padrão=%s) base_url=%s (padrão=%s) "
+            "chave_configurada=%s chave_impressao_digital=%s "
+            "chave_comprimento=%s variaveis_openai_presentes=%s commit=%s",
+            _cfg["model"], _cfg["model_is_default"], _cfg["base_url"],
+            _cfg["base_url_is_default"], _cfg["api_key_configured"],
+            _cfg.get("api_key_fingerprint"), _cfg.get("api_key_length"),
+            _cfg.get("openai_env_overrides") or [], _commit)
+        if not _cfg["api_key_configured"]:
+            logger.error("META_MUSE_API_KEY não definida neste ambiente; "
+                         "defina a mesma chave do Emergent ou use o modo "
+                         "API com proxy (sem MI_CLOUD_MODEL_DIRECT).")
     if not mi_cloud.cloud_enabled():
         logger.error("MI_CLOUD_BROWSER_ENABLED não está ativo; worker não inicia. "
                      "O navegador em nuvem é opt-in e roda fora do tier web.")
         return 2
-    backend_url = mi_cloud_api.backend_url()
-    token = mi_cloud_api.worker_token()
     if backend_url or token:
         if not (backend_url and token):
             logger.error(
