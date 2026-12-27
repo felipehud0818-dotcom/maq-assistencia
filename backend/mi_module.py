@@ -26,9 +26,11 @@ import mi_config
 import mi_intent
 import mi_memory
 import mi_notifications
+import mi_parallel
 import mi_proactivity
 import mi_schedules
 import mi_tools
+import mi_voice_tts
 import mi_muse_provider as muse
 from mi_fast_path import FAST_INSTRUCTIONS, build_fast_instructions, is_fast_path_message
 from manuais_module import get_object, _convert_pptx_to_pdf
@@ -47,8 +49,8 @@ TOOLS_PROMPT = (
     "TAREFAS EM SITES EXTERNOS (Telecontrol Hisense/HQ, portais de fabricantes, qualquer site): use propor_acao com "
     "{\"type\":\"browser_task\",\"task\":\"descrição completa e objetiva do que fazer e do que trazer\",\"domains\":[\"dominio.com.br\"]} "
     "(Telecontrol Hisense/HQ: domains [\"posvenda.telecontrol.com.br\"]); "
-    "o agente local MI executa no Chrome do computador Windows pareado, sem extensão. Nunca diga que está 'sem permissão': "
-    "proponha a browser_task e explique que, ao confirmar o cartão, o agente local executa a tarefa; se não houver computador pareado, ela aguardará na fila. Se existir uma ação própria (ex.: sync_orders para "
+    "por padrão executa no navegador da MI em nuvem (segundo plano, mesmo com o PC desligado e pedindo pelo celular); o PC local só entra para WhatsApp Web (sempre local), Telecontrol sem sessão em nuvem autorizada, ou se o usuário pedir explicitamente o PC. Nunca diga que está 'sem permissão': "
+    "proponha a browser_task e explique que, ao confirmar o cartão, ela executa onde o cartão indica (navegador da MI ou seu PC); se o worker de nuvem estiver desligado, ela fica enfileirada com aviso do que falta configurar, nunca cai para o celular do usuário. Se existir uma ação própria (ex.: sync_orders para "
     "puxar ordens do Telecontrol por integração), prefira-a quando atender ao pedido."
 )
 OS_FIELDS = [
@@ -524,6 +526,29 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
     convs, msgs = mongo_db["mi_conversations"], mongo_db["mi_messages"]
     progress_col = mongo_db["mi_progress"]
     _stream_runs = {}  # run_id -> {"task": Task, "email": str} (streaming only)
+    # Frente 1: tarefas paralelas (limite/fila/steering/pausa). O
+    # registro vive no processo; cada tarefa é espelhada no Mongo
+    # (mi_chat_tasks) para o cartão sobreviver a fechar a tela/restart.
+    _tasks = mi_parallel.TaskRegistry()
+
+    async def _persist_task(snap):
+        if not snap:
+            return snap
+        try:
+            await mongo_db["mi_chat_tasks"].update_one(
+                {"id": snap["id"]}, {"$set": dict(snap)}, upsert=True)
+        except Exception:
+            logger.warning("[MI] não espelhou tarefa %s no Mongo",
+                           snap.get("id"))
+        return snap
+
+    async def _task_snapshot(task_id, email):
+        snap = _tasks.get(task_id)
+        if snap and snap.get("user_email") == email:
+            return snap
+        doc = await mongo_db["mi_chat_tasks"].find_one(
+            {"id": task_id, "user_email": email}, {"_id": 0})
+        return doc
 
     async def _emit_progress(run_id: str, email: str, cid: str, stage: str, label: str, detail: str = "", status: str = "running"):
         event = {"stage": stage, "label": label, "detail": detail[:240], "at": datetime.now(timezone.utc).isoformat()}
@@ -549,6 +574,7 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
             raise HTTPException(status_code=404, detail="Progresso não encontrado")
         return {"id": item["id"], "conversation_id": item.get("conversation_id"), "status": item.get("status"),
                 "stage": item.get("stage"), "label": item.get("label"), "events": item.get("events") or [],
+                "task": _tasks.get(run_id),
                 "updated_at": item.get("updated_at")}
 
     @api_router.get("/mi/conversations")
@@ -779,26 +805,79 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
 
     @api_router.get("/mi/cloud-profile")
     async def cloud_profile(payload: dict = Depends(require_admin)):
-        return {"cloud_enabled": mi_cloud.cloud_enabled(),
-                "session_opt_in": await mi_cloud.get_session_opt_in(mongo_db, payload["email"])}
+        """Status do navegador da MI: worker, opt-in e perfil (frentes 2/3)."""
+        return await mi_cloud.profile_status(mongo_db, payload["email"])
 
     @api_router.put("/mi/cloud-profile")
     async def update_cloud_profile(body: dict, payload: dict = Depends(require_admin)):
-        return await mi_cloud.set_session_opt_in(
+        """Autorizar/revogar sessão logada em nuvem (opt-in por usuário).
+
+        Desligado por padrão; revogar encerra sessões e apaga o perfil.
+        """
+        result = await mi_cloud.set_session_opt_in(
             mongo_db, payload["email"], bool(body.get("session_opt_in")))
+        result.update(await mi_cloud.profile_status(
+            mongo_db, payload["email"]))
+        return result
 
     @api_router.delete("/mi/cloud-profile/session")
     async def clear_cloud_session(payload: dict = Depends(require_admin)):
-        await mi_cloud.set_session_opt_in(mongo_db, payload["email"], False)
-        return {"ok": True, "session_opt_in": False}
+        """Encerrar sessões e apagar o perfil em nuvem (mantém o opt-in).
+
+        O comando vai para o worker, dono do volume de perfis; se ele
+        estiver desligado, fica pendente e visível no status.
+        """
+        cleared = await mi_cloud.request_profile_clear(
+            mongo_db, payload["email"])
+        status = await mi_cloud.profile_status(mongo_db, payload["email"])
+        return {"ok": True, "profile_clear": cleared, **status}
+
+    @api_router.get("/mi/voice/status")
+    async def mi_voice_status(_: dict = Depends(require_admin)):
+        """Voz da MI: ElevenLabs configurada ou fallback do navegador.
+
+        Nunca expõe a chave; o voice_id não é segredo.
+        """
+        return mi_voice_tts.voice_status()
+
+    @api_router.post("/mi/voice/tts")
+    async def mi_voice_tts_endpoint(body: dict,
+                                    _: dict = Depends(require_admin)):
+        """Uma frase na voz da MI (ElevenLabs), MP3 em streaming.
+
+        A chave fica só no servidor. Sem chave/sem crédito/falha, 503
+        com motivo claro e o frontend fala a mesma frase com a voz do
+        navegador, sem quebrar a chamada.
+        """
+        text = mi_voice_tts.normalize_text(body.get("text") or "")
+        if not text:
+            raise HTTPException(status_code=422, detail="texto vazio")
+        stream = mi_voice_tts.synthesize_stream(text)
+        try:
+            first = await stream.__anext__()
+        except mi_voice_tts.VoiceUnavailable as exc:
+            raise HTTPException(status_code=exc.status,
+                                detail=exc.reason) from exc
+        except StopAsyncIteration as exc:
+            raise HTTPException(status_code=503,
+                                detail="voz indisponível") from exc
+
+        async def gen():
+            yield first
+            async for chunk in stream:
+                yield chunk
+
+        return StreamingResponse(gen(), media_type="audio/mpeg",
+                                 headers={"Cache-Control": "no-store"})
 
     @api_router.get("/mi/capabilities")
     async def mi_capabilities_status(_: dict = Depends(require_admin)):
         return {
             "groups": sorted(mi_capabilities.CAPABILITY_TOOLS) + ["mastermaq"],
             "cloud_browser_enabled": mi_cloud.cloud_enabled(),
+            "cloud_worker": await mi_cloud.worker_status(mongo_db),
             "code_sandbox_enabled": mi_capabilities.sandbox_enabled(),
-            "voice": "browser_web_speech",
+            "voice": mi_voice_tts.voice_status(),
             "subagents": True,
             "streaming": "full",
         }
@@ -821,6 +900,12 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
             raise HTTPException(status_code=400, detail="Decisão inválida. Use confirm ou cancel.")
 
         action_filter = {"id": aid, "user_email": payload["email"], "status": "pending"}
+        existing = await mongo_db["mi_actions"].find_one(
+            action_filter, {"_id": 0, "run_id": 1, "task_id": 1,
+                            "task_title": 1})
+        owner_run = (existing or {}).get("run_id") or \
+            (existing or {}).get("task_id")
+        owner_title = (existing or {}).get("task_title")
         if decision == "cancel":
             canceled = await mongo_db["mi_actions"].update_one(
                 action_filter, {"$set": {"status": "canceled", "result": "Cancelada"}}
@@ -831,7 +916,12 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
                 {"actions.id": aid},
                 {"$set": {"actions.$.status": "canceled", "actions.$.result": "Cancelada"}},
             )
-            return {"status": "canceled", "result": "Cancelada"}
+            if owner_run:
+                await _persist_task(
+                    _tasks.update_approval(owner_run, aid, "canceled"))
+            return {"status": "canceled", "result": "Cancelada",
+                    "task_id": owner_run, "run_id": owner_run,
+                    "task_title": owner_title}
 
         claimed = await mongo_db["mi_actions"].update_one(
             action_filter,
@@ -863,7 +953,14 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
         except Exception as e:
             result, status = f"Erro: {e}", "error"
         await _set_action_status(aid, status, result, urls)
-        return {"status": status, "result": result, **urls}
+        owner_run = act.get("run_id") or act.get("task_id") or owner_run
+        if owner_run:
+            await _persist_task(
+                _tasks.update_approval(owner_run, aid, status))
+        return {"status": status, "result": result, **urls,
+                "task_id": urls.get("task_id") or owner_run,
+                "run_id": owner_run,
+                "task_title": act.get("task_title") or owner_title}
 
     @api_router.get("/mi/settings")
     async def get_mi_settings(_: dict = Depends(require_admin)):
@@ -907,7 +1004,14 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
             raise HTTPException(status_code=400, detail="Mensagem vazia")
         email = payload["email"]
         if body.conversation_id:
-            await _own_conv(body.conversation_id, email)
+            # Id novo gerado pelo cliente é aceito (envios paralelos na
+            # mesma conversa nova); conversa de outro usuário, não.
+            existing_conv = await convs.find_one(
+                {"id": body.conversation_id}, {"_id": 0, "user_email": 1})
+            if existing_conv and \
+                    existing_conv.get("user_email") != email:
+                raise HTTPException(status_code=404,
+                                    detail="Conversa não encontrada")
         run_id = (body.request_id or str(uuid.uuid4()))[:64]
         queue: asyncio.Queue = asyncio.Queue()
         state = {"detached": bool(getattr(body, "background", False)),
@@ -983,7 +1087,8 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
                 await _notify_background(result=result)
                 if not state["detached"]:
                     await queue.put(("run.completed", {
-                        "run_id": run_id,
+                        "run_id": run_id, "task_id": run_id,
+                        "task": result.get("task"),
                         "conversation_id": result["conversation_id"],
                         "title": result["title"],
                         "message": result["message"],
@@ -1062,8 +1167,11 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
             raise HTTPException(status_code=404, detail="Execução não encontrada")
         if entry["task"].done():
             return {"ok": True, "run_id": run_id, "status": "finished"}
+        await _persist_task(_tasks.finish(
+            run_id, "cancelled", "Finalizada por você"))
         entry["task"].cancel()
-        return {"ok": True, "run_id": run_id, "status": "cancelling"}
+        return {"ok": True, "run_id": run_id, "status": "cancelling",
+                "task_id": run_id}
 
     @api_router.post("/mi/chat/background")
     async def mi_chat_background(body: ChatBody, request: Request,
@@ -1079,37 +1187,128 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
         # Reusa o runner do streaming já desacoplado (detached): a
         # resposta SSE é descartada e a execução segue sozinha.
         await mi_chat_stream(body, request, payload)
+        _predicted = mi_cloud.predict_executor(
+            body.message or "", background=True,
+            session_opt_in=await mi_cloud.get_session_opt_in(
+                mongo_db, payload["email"]))
         return {"ok": True, "run_id": body.request_id[:64],
+                "task_id": body.request_id[:64],
+                "executor": _predicted["executor"],
+                "executor_label": mi_cloud.executor_label(
+                    _predicted["executor"]),
                 "status": "running", "background": True,
+                "limit": mi_parallel.max_parallel_tasks(),
                 "progress_url": f"/api/mi/progress/{body.request_id[:64]}",
                 "task_url": f"/api/mi/tasks/{body.request_id[:64]}",
                 "message": "Executando em segundo plano. Pode fechar o "
                            "app; aviso por push e no chat ao concluir ou "
                            "se precisar de aprovação."}
 
+    def _chat_task_row(snap):
+        return {
+            "id": snap["id"], "kind": "chat",
+            "title": snap.get("title"), "task": snap.get("task"),
+            "status": snap.get("status"), "stage": snap.get("stage"),
+            "label": snap.get("label"),
+            "summary": snap.get("title"),
+            # Frente 2: "cloud" (navegador da MI) ou "pc" (seu PC).
+            "executor": mi_cloud.card_executor(snap.get("executor")),
+            "executor_label": mi_cloud.executor_label(
+                snap.get("executor")),
+            "warning": snap.get("warning"),
+            "queued_reason": snap.get("queued_reason"),
+            "queue_position": snap.get("queue_position") or 0,
+            "conversation_id": snap.get("conversation_id"),
+            "run_id": snap.get("run_id") or snap["id"],
+            "confirmation": snap.get("confirmation"),
+            "checkpoint": snap.get("checkpoint"),
+            "approvals": snap.get("approvals") or [],
+            "steering": snap.get("steering") or [],
+            "steering_pending": snap.get("steering_pending") or 0,
+            "needs_approval": snap.get("status") == "awaiting_approval",
+            "waiting_user": snap.get("status") == "awaiting_approval",
+            "resumable": snap.get("status") == "paused",
+            "created_at": snap.get("created_at"),
+            "updated_at": snap.get("updated_at"),
+            "seq": snap.get("seq") or 0,
+        }
+
     @api_router.get("/mi/tasks")
     async def mi_tasks_list(payload: dict = Depends(require_admin)):
-        """Tarefas duráveis do usuário para a tela mobile."""
-        rows = await mongo_db["mi_edge_tasks"].find(
-            {"user_email": payload["email"],
+        """Cartões de tarefa do usuário: chat (paralelas/fila) + navegador.
+
+        Cada tarefa é um cartão próprio — título, status, etapa,
+        executor (nuvem/PC, frente 2), posição na fila e aprovações
+        ligadas ao id dela. Cancelar/finalizar uma não afeta as outras.
+        """
+        email = payload["email"]
+        chat_rows = {}
+        try:
+            stored = await mongo_db["mi_chat_tasks"].find(
+                {"user_email": email}, {"_id": 0}).sort(
+                    "updated_at", -1).to_list(50)
+        except Exception:
+            stored = []
+        for doc in stored:
+            chat_rows[doc["id"]] = _chat_task_row(doc)
+        for snap in _tasks.list_for_user(email):
+            chat_rows[snap["id"]] = _chat_task_row(snap)
+        rows = list(chat_rows.values())
+        edge = await mongo_db["mi_edge_tasks"].find(
+            {"user_email": email,
              "source": {"$in": ["local_agent", "cloud_agent"]}},
             {"_id": 0, "id": 1, "task": 1, "kind": 1, "status": 1,
              "summary": 1, "executor": 1, "target": 1, "pause_reason": 1,
+             "warning": 1, "queued_reason": 1,
              "resumable": 1, "run_id": 1, "conversation_id": 1,
              "created_at": 1, "updated_at": 1,
              "pending_safety_checks": 1}).sort(
                  "updated_at", -1).to_list(50)
-        for row in rows:
+        for row in edge:
+            row["executor"] = mi_cloud.card_executor(
+                row.get("executor")) or "pc"
+            row["executor_label"] = mi_cloud.executor_label(
+                row["executor"])
+            row["kind"] = row.get("kind") or "browser"
+            row["title"] = row.get("summary") or str(
+                row.get("task") or "Tarefa no navegador")[:80]
             row["task"] = str(row.get("task") or "")[:200]
+            row["queue_position"] = 1 if row.get("status") == "queued" else 0
+            row["approvals"] = row.get("pending_safety_checks") or []
             row["needs_approval"] = row.get("status") == \
                 "awaiting_safety_approval"
             row["waiting_user"] = row.get("status") == "waiting_user"
-        return {"tasks": rows}
+            rows.append(row)
+        rows.sort(key=lambda r: str(r.get("updated_at") or ""),
+                  reverse=True)
+        active = [r for r in rows if r.get("status") in
+                  mi_parallel.ACTIVE_STATUSES + ("executing",
+                                                 "awaiting_safety_approval",
+                                                 "waiting_user")]
+        return {"tasks": rows[:50],
+                "limit": mi_parallel.max_parallel_tasks(),
+                "running": sum(1 for r in active
+                               if r.get("status") == "running"),
+                "queued": sum(1 for r in active
+                              if r.get("status") == "queued")}
 
     @api_router.get("/mi/tasks/{task_id}")
     async def mi_task_status(task_id: str,
                              payload: dict = Depends(require_admin)):
-        """Status por id: tarefa de navegador OU run de chat mobile."""
+        """Status por id: tarefa de chat, de navegador ou run mobile."""
+        chat_snap = await _task_snapshot(task_id, payload["email"])
+        if chat_snap:
+            row = _chat_task_row(chat_snap)
+            row.update({
+                "background": True,
+                "actions": {
+                    "pause": f"/api/mi/tasks/{task_id}/pause",
+                    "resume": f"/api/mi/tasks/{task_id}/resume",
+                    "finish": f"/api/mi/tasks/{task_id}/finish",
+                    "cancel": f"/api/mi/tasks/{task_id}/finish",
+                },
+            })
+            return row
         task = await mongo_db["mi_edge_tasks"].find_one(
             {"id": task_id, "user_email": payload["email"]}, {"_id": 0})
         if task:
@@ -1119,7 +1318,12 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
                 "status": task.get("status"),
                 "summary": task.get("summary"),
                 "task": str(task.get("task") or "")[:500],
-                "executor": task.get("executor") or "local",
+                "executor": mi_cloud.card_executor(
+                    task.get("executor")) or "pc",
+                "executor_label": mi_cloud.executor_label(
+                    task.get("executor")),
+                "warning": task.get("warning"),
+                "queued_reason": task.get("queued_reason"),
                 "target": task.get("target") or "auto",
                 "events": log[-40:], "plan": task.get("plan"),
                 "checkpoint": task.get("checkpoint"),
@@ -1155,6 +1359,56 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
                     "updated_at": progress.get("updated_at")}
         raise HTTPException(status_code=404, detail="Tarefa não encontrada")
 
+    @api_router.post("/mi/tasks/{task_id}/pause")
+    async def mi_task_pause(task_id: str,
+                            payload: dict = Depends(require_admin)):
+        snap = _tasks.get(task_id)
+        if not snap or snap.get("user_email") != payload["email"]:
+            raise HTTPException(status_code=404,
+                                detail="Tarefa não encontrada")
+        paused = _tasks.pause(task_id)
+        if paused is None:
+            raise HTTPException(
+                status_code=409,
+                detail="Esta tarefa não está rodando para pausar.")
+        await _persist_task(paused)
+        return {"ok": True, "task": _chat_task_row(paused)}
+
+    @api_router.post("/mi/tasks/{task_id}/resume")
+    async def mi_task_resume(task_id: str,
+                             payload: dict = Depends(require_admin)):
+        snap = _tasks.get(task_id)
+        if not snap or snap.get("user_email") != payload["email"]:
+            raise HTTPException(status_code=404,
+                                detail="Tarefa não encontrada")
+        resumed = _tasks.resume(task_id)
+        if resumed is None:
+            raise HTTPException(
+                status_code=409,
+                detail="Esta tarefa não está pausada para continuar.")
+        await _persist_task(resumed)
+        return {"ok": True, "task": _chat_task_row(resumed)}
+
+    @api_router.post("/mi/tasks/{task_id}/finish")
+    async def mi_task_finish(task_id: str,
+                             payload: dict = Depends(require_admin)):
+        """Finaliza/cancela SÓ esta tarefa; as outras seguem rodando e
+        o navegador da MI nunca é fechado por isso."""
+        snap = _tasks.get(task_id)
+        if not snap or snap.get("user_email") != payload["email"]:
+            raise HTTPException(status_code=404,
+                                detail="Tarefa não encontrada")
+        finished = _tasks.finish(task_id, "cancelled",
+                                 "Finalizada por você")
+        await _persist_task(finished)
+        entry = _stream_runs.get(task_id)
+        runner = (entry or {}).get("task") or _tasks.asyncio_task(task_id)
+        if runner is not None and not runner.done():
+            runner.cancel()
+        return {"ok": True, "task": _chat_task_row(finished),
+                "message": "Tarefa finalizada. As outras continuam e o "
+                           "navegador da MI segue aberto."}
+
     async def _mi_chat_impl(body: ChatBody, request: Request, payload: dict,
                             emit=None, run_id=None):
         """Full MI chat logic shared by POST /mi/chat and the SSE stream.
@@ -1180,7 +1434,18 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
         email = payload["email"]
         now = datetime.now(timezone.utc).isoformat()
         if body.conversation_id:
-            conv = await _own_conv(body.conversation_id, email)
+            existing_conv = await convs.find_one(
+                {"id": body.conversation_id}, {"_id": 0})
+            if existing_conv and \
+                    existing_conv.get("user_email") != email:
+                raise HTTPException(status_code=404,
+                                    detail="Conversa não encontrada")
+            conv = existing_conv or {
+                "id": body.conversation_id, "user_email": email,
+                "title": text[:60], "created_at": now,
+                "updated_at": now}
+            if not existing_conv:
+                await convs.insert_one(dict(conv))
         else:
             conv = {"id": str(uuid.uuid4()), "user_email": email, "title": text[:60], "created_at": now, "updated_at": now}
             await convs.insert_one(dict(conv))
@@ -1190,10 +1455,41 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
 
         async def progress(stage, label, detail="", status="running"):
             await _emit_progress(run_id, email, cid, stage, label, detail, status=status)
+            snap = _tasks.update_stage(run_id, stage, label, detail)
+            if snap:
+                await _persist_task(snap)
             if emit is not None:
-                await emit("status", {"run_id": run_id, "stage": stage, "label": label,
+                await emit("status", {"run_id": run_id, "task_id": run_id,
+                                      "stage": stage, "label": label,
                                       "detail": detail, "status": status,
+                                      "queue_position": (snap or {}).get(
+                                          "queue_position") or 0,
+                                      "executor": (snap or {}).get(
+                                          "executor"),
                                       "collapsible": True})
+
+        async def _deterministic_reply(answer_text, action_cards=None,
+                                       kind=None, task_id=None,
+                                       task_title=None):
+            await progress("completed", "Resposta concluída", "",
+                           status="completed")
+            done_at = datetime.now(timezone.utc).isoformat()
+            reply_doc = {"id": str(uuid.uuid4()), "conversation_id": cid,
+                         "role": "assistant", "content": answer_text,
+                         "actions": action_cards or [], "progress": [],
+                         "created_at": done_at}
+            if kind:
+                reply_doc["kind"] = kind
+            if task_id:
+                reply_doc["task_id"] = task_id
+                reply_doc["run_id"] = task_id
+                reply_doc["task_title"] = task_title
+            await msgs.insert_one(dict(reply_doc))
+            await convs.update_one({"id": cid},
+                                   {"$set": {"updated_at": done_at}})
+            return {"conversation_id": cid, "title": conv["title"],
+                    "message": reply_doc, "usage": {},
+                    "task": _tasks.get(task_id) if task_id else None}
 
         async def _emit_new_artifacts():
             if emit is None:
@@ -1210,7 +1506,6 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
                     "artifact_id": meta.get("id"),
                     "file_name": meta.get("file_name"),
                     "url": meta.get("download_url")})
-        await progress("received", "Solicitação recebida", "A MI recebeu sua mensagem.")
 
         # Novos manuais já entram no upload; isto é só rede de segurança (10 min).
         if time.time() - _index_state["last_check"] > 600:
@@ -1222,6 +1517,138 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
             [m.get("content") or "" for m in reversed(history)
              if m.get("role") == "user"],
             has_attachment=bool(attachments))
+        # --- Frente 1: confirmação + encaixe com tarefas rodando -------
+        # Decisão ANTES de qualquer ferramenta/modelo/contexto pesado:
+        # pergunta simples responde direto; tarefa começa com a
+        # confirmação de entendimento (primeiro texto visível do
+        # streaming); pedido ambíguo pergunta só o que falta; com tarefa
+        # rodando, complemento vira steering nela (sem reiniciar),
+        # assunto novo vira tarefa paralela e pergunta rápida responde
+        # na hora sem interromper.
+        photo_ids = [a["photo_id"] for a in attachments
+                     if a.get("photo_id")]
+        await msgs.insert_one({
+            "id": str(uuid.uuid4()), "conversation_id": cid,
+            "role": "user", "content": text, "attachments": attachments,
+            "attachment_name": ", ".join(
+                a["name"] for a in attachments) or None,
+            "attachment_text": attachments[0].get("text")
+            if attachments else None,
+            "attachment_file_id": attachments[0].get("file_id")
+            if attachments else None,
+            "photo_ids": photo_ids, "created_at": now})
+        _hist_has_files = any(
+            m.get("attachments") or m.get("attachment_text")
+            or m.get("photo_ids") for m in history)
+        _hist_safe = all(
+            is_fast_path_message(m.get("content") or "")
+            for m in history if m.get("role") == "user")
+        _is_fast = bool(_hist_safe and not _hist_has_files
+                        and is_fast_path_message(
+                            text, has_attachment=bool(attachments),
+                            has_photos=bool(photo_ids)))
+        _active_tasks = _tasks.active_for_user(email, cid)
+        _followup = mi_parallel.classify_followup(
+            text, _active_tasks, intent,
+            has_attachment=bool(attachments), is_fast_path=_is_fast)
+        _request = mi_parallel.classify_request(
+            text, intent, has_attachment=bool(attachments),
+            is_fast_path=_is_fast)
+        task_snap = None
+        task_title_text = None
+        confirmation_doc = None
+        steering_initial = []
+        if _followup["decision"] == "steering":
+            _target = next(t for t in _active_tasks
+                           if t["id"] == _followup["task_id"])
+            await _persist_task(_tasks.add_steering(_target["id"], text))
+            _answer = mi_parallel.steering_confirmation(_target, text)
+            if emit is not None:
+                await emit("task.steering", {
+                    "run_id": run_id, "task_id": _target["id"],
+                    "task_title": _target.get("title"), "text": _answer,
+                    "conversation_id": cid})
+            return await _deterministic_reply(
+                _answer, kind="steering", task_id=_target["id"],
+                task_title=_target.get("title"))
+        if _followup["decision"] == "quick_answer" and \
+                _followup.get("reason") == "pergunta de andamento":
+            return await _deterministic_reply(
+                mi_parallel.status_answer(_active_tasks), kind="status")
+        if _request["kind"] == "ambiguous":
+            if emit is not None:
+                await emit("task.confirmation", {
+                    "run_id": run_id, "task_id": run_id,
+                    "title": _request["title"],
+                    "text": _request["clarification"],
+                    "conversation_id": cid, "status": "clarifying",
+                    "queue_position": 0, "executor": None})
+            return await _deterministic_reply(
+                _request["clarification"], kind="clarification")
+        if _request["kind"] == "task":
+            task_title_text = _request["title"]
+            _all_active = _tasks.active_for_user(email)
+            _running = sum(1 for t in _all_active
+                           if t["status"] == "running")
+            _queued = sum(1 for t in _all_active
+                          if t["status"] == "queued")
+            _position = _queued + 1 if _running >= \
+                mi_parallel.max_parallel_tasks() else 0
+            _predicted = mi_cloud.predict_executor(
+                text, intent=intent.get("intent") or "",
+                background=bool(getattr(body, "background", False)),
+                session_opt_in=await mi_cloud.get_session_opt_in(
+                    mongo_db, email))
+            _confirmation = mi_parallel.confirmation_text(
+                text, queued_position=_position) + \
+                mi_cloud.executor_confirmation_suffix(
+                    _predicted["executor"])
+            task_snap = _tasks.register(
+                task_id=run_id, user_email=email, conversation_id=cid,
+                title=task_title_text, confirmation=_confirmation,
+                executor=_predicted["executor"])
+            _tasks.attach_asyncio_task(run_id, asyncio.current_task())
+            await _persist_task(task_snap)
+            confirmation_doc = {
+                "id": str(uuid.uuid4()), "conversation_id": cid,
+                "role": "assistant", "content": _confirmation,
+                "actions": [], "progress": [], "kind": "confirmation",
+                "task_id": run_id, "run_id": run_id,
+                "task_title": task_title_text, "created_at": now}
+            await msgs.insert_one(dict(confirmation_doc))
+            if emit is not None:
+                # Primeiro texto visível do streaming, antes de qualquer
+                # status/ferramenta/modelo.
+                await emit("task.confirmation", {
+                    "run_id": run_id, "task_id": run_id,
+                    "title": task_title_text, "text": _confirmation,
+                    "message": confirmation_doc,
+                    "conversation_id": cid,
+                    "status": task_snap["status"],
+                    "queue_position": task_snap["queue_position"],
+                    "executor": task_snap.get("executor"),
+                    "executor_label": mi_cloud.executor_label(
+                        task_snap.get("executor"))})
+            if task_snap["status"] == "queued":
+                await progress(
+                    "queued",
+                    f"Na fila (posição {task_snap['queue_position']})",
+                    "Começa assim que uma tarefa terminar; pode mandar "
+                    "outra mensagem enquanto isso.")
+            try:
+                # Espera vaga na fila (limite por usuário) e consome
+                # complementos que chegaram enquanto esperava.
+                steering_initial = await _tasks.checkpoint(run_id)
+            except asyncio.CancelledError:
+                await _persist_task(_tasks.finish(
+                    run_id, "cancelled", "Finalizada por você"))
+                raise
+            task_snap = _tasks.get(run_id)
+            if task_snap and task_snap["status"] in \
+                    mi_parallel.TERMINAL_STATUSES:
+                raise asyncio.CancelledError()
+        await progress("received", "Solicitação recebida",
+                       "A MI recebeu sua mensagem.")
         is_admin = payload.get("role") == "admin"
         memory_service = mi_memory.MemoryService(
             mi_memory.MongoMemoryStore(mongo_db))
@@ -1240,26 +1667,6 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
             email, text, include_all=is_admin)
         memory_block = mi_memory.render_memory_block(memories)
         photo_ids = [a["photo_id"] for a in attachments if a.get("photo_id")]
-        await msgs.insert_one({"id": str(uuid.uuid4()), "conversation_id": cid, "role": "user", "content": text,
-                               "attachments": attachments,
-                               "attachment_name": ", ".join(a["name"] for a in attachments) or None,
-                               "attachment_text": attachments[0].get("text") if attachments else None,
-                               "attachment_file_id": attachments[0].get("file_id") if attachments else None,
-                               "photo_ids": photo_ids, "created_at": now})
-        async def _deterministic_reply(answer_text, action_cards=None):
-            await progress("completed", "Resposta concluída", "",
-                           status="completed")
-            done_at = datetime.now(timezone.utc).isoformat()
-            reply_doc = {"id": str(uuid.uuid4()), "conversation_id": cid,
-                         "role": "assistant", "content": answer_text,
-                         "actions": action_cards or [], "progress": [],
-                         "created_at": done_at}
-            await msgs.insert_one(dict(reply_doc))
-            await convs.update_one({"id": cid},
-                                   {"$set": {"updated_at": done_at}})
-            return {"conversation_id": cid, "title": conv["title"],
-                    "message": reply_doc, "usage": {}}
-
         if intent["intent"] == "memoria_listar" and not attachments:
             rows = await memory_service.list_visible(
                 email, include_all=is_admin)
@@ -1436,12 +1843,17 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
             + f"## Conversa anterior\n{hist_txt or '(início)'}\n\n"
             f"## Pergunta\n{text}"
         )
+        if steering_initial:
+            prompt += ("\n\n## Complementos enviados durante a tarefa "
+                       "(incluir sem reiniciar)\n"
+                       + "\n".join(f"- {t}" for t in steering_initial))
         answer = ""
         cfg = await mi_config.get_config(mongo_db)
         use_tools = cfg.tools_enabled and cfg.execution_mode == "tools"
         ctx = mi_tools.ToolContext(db=db, mongo_db=mongo_db, payload=payload, conversation_id=cid,
                                    finance_unlocked=await _finance_unlocked(request, email, payload))
         ctx.attachments = list(attachments)
+        ctx.parent_run_id = run_id
         _artifact_service = mi_artifacts.ArtifactService(
             mi_artifacts.MongoArtifactStore(mongo_db))
         for _att in attachments:
@@ -1457,6 +1869,26 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
         # Só os grupos necessários são oferecidos; manuais técnicos nunca
         # entram no prompt nem nas ferramentas enviadas à Meta.
         muse_tools = mi_capabilities.tools_for_groups(groups, mi_tools.MASTERMAQ_TOOLS) if use_tools else None
+        async def _task_checkpoint():
+            """Pausa/fila entre etapas + consome steering pendente."""
+            if task_snap is None:
+                return []
+            texts = await _tasks.checkpoint(run_id)
+            snap = _tasks.get(run_id)
+            await _persist_task(snap)
+            if snap and snap["status"] in mi_parallel.TERMINAL_STATUSES:
+                raise asyncio.CancelledError()
+            return texts
+
+        def _steering_instructions(texts):
+            if not texts:
+                return instructions
+            return instructions + (
+                "\n\nINSTRUÇÃO ADICIONAL DO USUÁRIO DURANTE A TAREFA "
+                "(complemento: incorpore sem reiniciar nem repetir o "
+                "que já foi feito):\n"
+                + "\n".join(f"- {t}" for t in texts))
+
         await progress("reasoning", "Analisando com Meta Muse", "A MI está interpretando a solicitação e decidindo se precisa consultar ferramentas.")
         usage_total = {}
         try:
@@ -1480,9 +1912,10 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
             if image_parts:
                 user_content = ([{"type": "input_text", "text": prompt}]
                                 + image_parts)
+            _pre_steering = await _task_checkpoint()
             response = await _model_response(
                 [{"role": "user", "content": user_content}],
-                instructions,
+                _steering_instructions(_pre_steering),
                 tools=muse_tools,
                 max_output_tokens=cfg.max_output_tokens,
                 reasoning_effort=intent["reasoning_effort"],
@@ -1490,7 +1923,34 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
             )
             usage_total = _merge_usage(usage_total, response.get("usage"))
             rounds = 0
-            while response.get("function_calls") and rounds < cfg.max_tool_rounds:
+            steering_rounds = 0
+            while (response.get("function_calls")
+                   and rounds < cfg.max_tool_rounds) or (
+                       task_snap is not None and steering_rounds < 3
+                       and _tasks.has_pending_steering(run_id)
+                       and response.get("response_id")):
+                if not response.get("function_calls"):
+                    # Complemento chegou depois da última rodada:
+                    # incorpora numa rodada extra, sem reiniciar.
+                    _texts = await _task_checkpoint()
+                    steering_rounds += 1
+                    _prev_answer = (response.get("message") or "").strip()
+                    response = await _model_response(
+                        [{"role": "user", "content":
+                          "Complemento do usuário durante a tarefa "
+                          "(incorpore sem reiniciar): "
+                          + "; ".join(_texts)}],
+                        instructions, tools=muse_tools,
+                        max_output_tokens=cfg.max_output_tokens,
+                        reasoning_effort=intent["reasoning_effort"],
+                        emit=emit, run_id=run_id,
+                        previous_response_id=response["response_id"])
+                    usage_total = _merge_usage(
+                        usage_total, response.get("usage"))
+                    if _prev_answer and not (
+                            response.get("message") or "").strip():
+                        response["message"] = _prev_answer
+                    continue
                 if not response.get("response_id"):
                     raise muse.MuseAPIError("A Meta não retornou response_id para continuar as ferramentas.")
                 outputs = []
@@ -1501,18 +1961,21 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
                         raise muse.MuseAPIError("A Meta retornou uma chamada de ferramenta incompleta.")
                     tool_name = call.get("name") or ""
                     await progress("tool", f"Consultando {tool_labels.get(tool_name, 'o sistema')}", f"Ferramenta: {tool_name}.")
+                _pending_steering = await _task_checkpoint()
                 async def _dispatch(call):
                     started_at = time.time()
                     if emit is not None:
                         await emit("tool.started", {
-                            "run_id": run_id, "tool": call["name"], "name": call["name"],
+                            "run_id": run_id, "task_id": run_id,
+                            "tool": call["name"], "name": call["name"],
                             "call_id": call.get("call_id"),
                             "label": f"Consultando {tool_labels.get(call['name'], 'o sistema')}"})
                     result = await mi_tools.dispatch(
                         ctx, call["name"], call.get("arguments") or {})
                     if emit is not None:
                         await emit("tool.finished", {
-                            "run_id": run_id, "tool": call["name"], "name": call["name"],
+                            "run_id": run_id, "task_id": run_id,
+                            "tool": call["name"], "name": call["name"],
                             "call_id": call.get("call_id"), "ok": _tool_result_ok(result),
                             "duration_ms": int((time.time() - started_at) * 1000)})
                         await _emit_new_artifacts()
@@ -1529,10 +1992,13 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
                         outputs.append({"call_id": call["call_id"], "output": result})
                 rounds += 1
                 response = await _model_response(
-                    [], instructions,
+                    [], _steering_instructions(_pending_steering),
                     tools=muse_tools,
                     max_output_tokens=cfg.max_output_tokens,
-                    reasoning_effort=intent["reasoning_effort"],
+                    # Depois das ferramentas os fatos já estão nas saídas: síntese com
+                    # raciocínio mínimo (tarefas multi-frente mantêm o nível da intenção).
+                    reasoning_effort=("minimal" if intent.get("complexity", 2) <= 2
+                                      else intent["reasoning_effort"]),
                     emit=emit, run_id=run_id,
                     previous_response_id=response["response_id"],
                     tool_outputs=outputs,
@@ -1572,11 +2038,19 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
             if not answer:
                 raise muse.MuseAPIError("A Meta não retornou uma resposta utilizável.")
             logger.info("[MI Muse] %s rodada(s) de ferramentas usage=%s", rounds, response.get("usage") or {})
+        except asyncio.CancelledError:
+            await _persist_task(_tasks.finish(
+                run_id, "cancelled", "Finalizada por você"))
+            raise
         except muse.MuseConfigurationError as e:
             await progress("error", "Meta Muse indisponível", str(e), status="error")
+            await _persist_task(_tasks.finish(
+                run_id, "error", "Interrompida com erro"))
             raise HTTPException(status_code=424, detail=str(e))
         except muse.MuseAPIError as e:
             await progress("error", "Falha na comunicação com Meta Muse", str(e), status="error")
+            await _persist_task(_tasks.finish(
+                run_id, "error", "Interrompida com erro"))
             raise HTTPException(status_code=502, detail=str(e))
 
         answer, acts = mi_agent.parse_actions(answer)
@@ -1622,15 +2096,30 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
                     a["receipt_photo"] = body.photo_ids[0]
                 if a["type"] == "browser_task":
                     a["conversation_id"] = cid
-                await mongo_db["mi_actions"].insert_one({"id": aid, "user_email": email, "conversation_id": cid, "action": a,
-                                                         "status": "pending", "created_at": now})
-                actions.append({"id": aid, "type": a["type"], "summary": mi_agent.summarize(a), "status": "pending"})
+                a["run_id"] = run_id
+                a["chat_task_id"] = run_id
+                await mongo_db["mi_actions"].insert_one({
+                    "id": aid, "user_email": email,
+                    "conversation_id": cid, "action": a,
+                    "status": "pending", "created_at": now,
+                    "run_id": run_id, "task_id": run_id,
+                    "task_title": task_title_text})
+                card = {"id": aid, "type": a["type"],
+                        "summary": mi_agent.summarize(a),
+                        "status": "pending", "task_id": run_id,
+                        "run_id": run_id, "task_title": task_title_text}
+                actions.append(card)
+                if task_snap is not None:
+                    await _persist_task(
+                        _tasks.add_approval(run_id, card))
 
         if emit is not None:
             for card in actions:
                 if card.get("status") == "pending":
                     await emit("approval.required", {
-                        "run_id": run_id, "action": card,
+                        "run_id": run_id, "task_id": run_id,
+                        "task_title": task_title_text,
+                        "action": card,
                         "action_id": card.get("id"),
                         "action_type": card.get("type"),
                         "summary": card.get("summary")})
@@ -1644,15 +2133,34 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
                             "summary": f"Arquivo gerado: {meta['file_name']}",
                             "status": "done", "artifact_id": meta["id"],
                             "url": meta["download_url"]})
+        _pending = [c for c in actions if c.get("status") == "pending"]
+        if task_snap is not None:
+            # Aprovação pendente: cartão fica aguardando você e a vaga
+            # da fila libera para a próxima tarefa.
+            task_snap = await _persist_task(_tasks.finish(
+                run_id,
+                "awaiting_approval" if _pending else "completed",
+                "Aguardando sua aprovação" if _pending else "Concluída"))
+            if emit is not None:
+                await emit("task.updated", {
+                    "run_id": run_id, "task_id": run_id,
+                    "task": task_snap, "conversation_id": cid})
         await progress("completed", "Resposta concluída", "A MI terminou esta etapa e registrou a resposta.", status="completed")
         progress_doc = await progress_col.find_one({"id": run_id, "user_email": email}, {"_id": 0, "events": 1}) or {}
         done = datetime.now(timezone.utc).isoformat()
         reply = {"id": str(uuid.uuid4()), "conversation_id": cid, "role": "assistant", "content": answer,
                  "actions": actions, "progress": progress_doc.get("events") or [], "created_at": done}
+        if task_snap is not None:
+            reply["task_id"] = run_id
+            reply["run_id"] = run_id
+            reply["task_title"] = task_title_text
+            if confirmation_doc:
+                reply["confirmation"] = confirmation_doc["content"]
+                reply["confirmation_id"] = confirmation_doc["id"]
         await msgs.insert_one(dict(reply))
         await convs.update_one({"id": cid}, {"$set": {"updated_at": done}})
         return {"conversation_id": cid, "title": conv["title"], "message": reply,
-                "usage": usage_total}
+                "usage": usage_total, "task": task_snap}
 
     @api_router.post("/mi/chat")
     async def mi_chat(body: ChatBody, request: Request, payload: dict = Depends(require_admin)):

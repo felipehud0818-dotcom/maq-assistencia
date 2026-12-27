@@ -617,3 +617,12 @@ Repo `vrf165309-alt/systemmaq` clonado em /app; `backend/.env` restaurado com as
 - Testes: `tests/test_mi_edge.py` (32 no total). Simulação de paginação OK. Não testado em Chrome real nem no Telecontrol real.
 
 
+
+## 2026-12-26 — Branch feature/mi-windows-resident-agent (328e0e6) homologada no preview + entrega velocidade/voz/visual/celular
+- Preview já estava no topo 328e0e6 (Muse `muse-spark-1.3`). Corrigido requirements.txt (conflito stripe/litellm que quebraria o deploy); pypdf instalado; teste de route_state com loop próprio. 268 testes MI passando.
+- Velocidade: `mi_intent._REASONING` {0,1: minimal, 2: low, 3: medium}; síntese pós-ferramentas minimal; buscar_roteiros com cliente/bairro. OS lookup 17,5 s → 5,6 s; saudação 5,4 → 2,6 s.
+- Voz: `frontend/src/components/mi/VoiceCall.js` (tela de chamada, Document PiP + mini-player fallback). Chamada ainda presa à página da MI.
+- Celular: `recoverRun` no MiPage retoma execução após queda do SSE via /mi/progress.
+- Visual: empty state/sugestões neutros, placeholder curto.
+- Roteiro: `backend/MI_HOMOLOGACAO_26_12.md`. Pendentes: chamada global (fora da página MI), WhatsApp Web nível humano (sem mudanças), PiP no celular, redesign completo da página MI, teste real Windows/Chrome/Telecontrol/WhatsApp/celular.
+

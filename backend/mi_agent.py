@@ -313,18 +313,26 @@ async def execute(db, a: dict, payload: dict = None):
         queued = await mi_cloud.queue_browser_task(
             mongo_db, payload, str(a["task"]), a.get("domains") or [],
             a.get("conversation_id"), max_steps=a.get("max_steps"),
-            target=str(a.get("target") or "auto"))
+            target=str(a.get("target") or "auto"),
+            origin=str(a.get("origin") or "chat"))
         tid = queued["task_id"]
-        if queued["executor"] == "cloud":
-            text = (f"Tarefa {tid} enviada para o navegador em nuvem; roda em "
-                    "segundo plano mesmo com o PC desligado.")
+        if queued["executor"] == "cloud" and queued.get("warning"):
+            # Worker desligado/indisponível: aviso claro + enfileirada,
+            # nunca falha silenciosa nem cai para PC/celular.
+            text = f"Tarefa {tid} enfileirada. " + queued["warning"]
+        elif queued["executor"] == "cloud":
+            text = (f"Tarefa {tid} executando no navegador da MI (nuvem); "
+                    "roda em segundo plano mesmo com o PC desligado.")
         elif await mi_cloud.local_online(mongo_db, (payload or {}).get("email")):
-            text = f"Tarefa {tid} enviada para o agente local. Ela começará agora."
+            text = (f"Tarefa {tid} executando no seu PC. "
+                    + queued.get("reason", ""))
         else:
-            text = (f"Tarefa {tid} adicionada à fila. Ela começará quando o "
-                    "computador Windows conectar (ou ative o navegador em nuvem).")
+            text = (f"Tarefa {tid} na fila do seu PC. "
+                    + (queued.get("queued_reason") or queued.get("reason", "")))
         return {"text": text, "task_id": tid, "run_id": queued.get("run_id"),
-                "executor": queued["executor"]}
+                "executor": queued.get("executor_card") or queued["executor"],
+                "executor_label": queued.get("executor_label"),
+                "warning": queued.get("warning")}
     if t == "delete_os":
         num = str(a.get("os_number") or "")
         res = await db.service_orders.delete_one({"os_number": num})

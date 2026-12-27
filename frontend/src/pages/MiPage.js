@@ -1,16 +1,19 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
 import axios from 'axios';
 import { toast } from 'sonner';
-import { Plus, Send, Trash2, MessageSquare, Loader2, Sparkles, Paperclip, X, FileText, Check, Brain, Camera, Download, AlertCircle, Mic, Volume2, KeyRound, Eye, EyeOff, Pencil, LogIn, MessageCircle, Bell, BellRing, Pause, Play, RefreshCw, SlidersHorizontal, PanelLeft, Clock } from 'lucide-react';
+import { Plus, Send, Trash2, MessageSquare, Loader2, Sparkles, Paperclip, X, FileText, Check, Brain, Camera, Download, AlertCircle, Mic, Volume2, KeyRound, Eye, EyeOff, Pencil, LogIn, MessageCircle, Bell, BellRing, Pause, Play, RefreshCw, SlidersHorizontal, PanelLeft, Clock, Cloud } from 'lucide-react';
 import DashboardLayout from '../components/DashboardLayout';
 import { useAuth } from '../context/AuthContext';
 import { useMiCall } from '../context/MiCallContext';
 import { VOICE_STATUS, VOICE_STATUS_LABEL } from '../lib/miVoice';
+import { MI_AVATAR } from '../assets/miAvatar';
 import {
   normalizeSuggestedActions, MEMORY_KINDS, memoryKindLabel, memoryScopeLabel,
   groupMemories, learnedMemoriesFromMessage, taskStatusLabel, summarizeTasks,
-  taskButtons, WHATSAPP_CONV_STATE_LABEL, whatsappAutoState,
+  WHATSAPP_CONV_STATE_LABEL, whatsappAutoState,
   urlBase64ToUint8Array, pushSupport, pushState,
+  composerEnabled, taskCardButtons, taskCardMeta, cloudSessionState,
+  taskApprovals,
 } from '../lib/miScreen';
 
 const API = `${process.env.REACT_APP_BACKEND_URL}/api`;
@@ -73,6 +76,11 @@ const ActionCard = ({ a, onDecide }) => (
       {a.type === 'remember' ? <Brain size={14} className="mt-0.5 text-gray-500" /> : <FileText size={14} className="mt-0.5 text-gray-500" />}
       <div className="flex-1">
         <p className="text-gray-800">{a.summary}</p>
+        {a.task_title && (
+          <p className="text-gray-500 mt-0.5" data-testid={`mi-action-task-${a.id}`}>
+            Tarefa: {a.task_title}
+          </p>
+        )}
         <p className="text-gray-500 mt-0.5">{a.result || ACTION_STATUS[a.status]}</p>
         {a.artifact_id
           ? <button onClick={() => downloadArtifact(a)} className="font-medium underline" style={{ color: NAVY }} data-testid="mi-artifact-download">Baixar arquivo</button>
@@ -176,12 +184,12 @@ const LearnedMemoryCard = ({ learned, onOpenMemory }) => (
   </div>
 );
 
-const Bubble = ({ m, onDecide, onSuggested, onOpenMemory, sending }) => {
+const Bubble = ({ m, onDecide, onSuggested, onOpenMemory }) => {
   const mine = m.role === 'user';
   return (
     <div className={`flex gap-3 ${mine ? 'justify-end' : ''}`} data-testid={`mi-message-${m.role}`}>
       {!mine && (
-        <div className="w-8 h-8 rounded-full flex items-center justify-center text-white text-xs font-bold shrink-0" style={{ background: RED }}>Mi</div>
+        <img src={MI_AVATAR.small} alt="MI" className="w-8 h-8 rounded-full object-cover shrink-0 ring-1 ring-gray-200" data-testid="mi-chat-avatar" />
       )}
       <div
         className={`max-w-[80%] rounded-2xl px-4 py-3 ${mine ? 'text-white rounded-br-sm' : 'bg-white border border-gray-200 rounded-bl-sm text-gray-800'}`}
@@ -199,7 +207,7 @@ const Bubble = ({ m, onDecide, onSuggested, onOpenMemory, sending }) => {
           <LearnedMemoryCard key={learned.id} learned={learned} onOpenMemory={onOpenMemory} />
         ))}
         {(m.actions || []).filter(a => a.type !== 'remember').map(a => <ActionCard key={a.id} a={a} onDecide={onDecide} />)}
-        {!mine && <SuggestedActions message={m} onPick={onSuggested} disabled={sending} />}
+        {!mine && <SuggestedActions message={m} onPick={onSuggested} disabled={!composerEnabled()} />}
       </div>
     </div>
   );
@@ -1172,48 +1180,92 @@ const WhatsAppAutoSection = ({ auth, agentStatus, onConnectWhatsApp }) => {
   );
 };
 
-// --- Tarefas em segundo plano (celular) ----------------------------------------
-// Enviar e fechar a tela não perde nada: a execução continua no servidor/PC,
-// o resultado chega no chat + push, e ao reabrir as tarefas aparecem aqui
-// com aprovar/continuar/finalizar pelo celular.
-const BackgroundTasksSection = ({ tasks, onSafetyDecision, onContinueTask, onFinishTask, onRefresh }) => {
+// --- Cartões de tarefa (frente 1: paralelas, fila, aprovações) -------------
+// Cada tarefa tem cartão próprio: título, status, etapa/progresso,
+// executor (nuvem/PC — frente 2 preenche), posição na fila e
+// pausar/continuar/finalizar independentes. Aprovação aparece no
+// cartão da tarefa dona, nunca misturada com outra. O chat nunca
+// trava: pode mandar outra mensagem com tarefas rodando.
+const BackgroundTasksSection = ({ tasks, limit, onSafetyDecision,
+  onContinueTask, onFinishTask, onPauseChatTask, onResumeChatTask,
+  onFinishChatTask, onDecideAction, onRefresh }) => {
   const summary = summarizeTasks(tasks);
+  const active = summary.activeTasks;
   return (
     <div className="space-y-2" data-testid="mi-background-tasks-panel">
       <p className="text-[11px] text-gray-500">
-        Pode fechar a tela depois de pedir: a tarefa continua em segundo plano
-        (servidor/nuvem ou PC pareado, sem .bat no celular) e o resultado chega
-        no chat e por notificação. Ao reabrir, ela aparece aqui.
+        Pode mandar outra mensagem com tarefa rodando: a MI encaixa como
+        complemento, tarefa paralela ou resposta rápida. Até {limit || 3}{' '}
+        tarefas ao mesmo tempo; o resto espera na fila. Fechar a tela não
+        cancela nada.
       </p>
-      {summary.active === 0 && (
+      {active.length === 0 && (
         <p className="text-xs text-gray-500" data-testid="mi-background-tasks-empty">
           Nenhuma tarefa em andamento agora.
         </p>
       )}
-      {summary.activeTasks.map(task => {
-        const buttons = taskButtons(task);
+      {active.map(task => {
+        const buttons = taskCardButtons(task);
+        const isChat = (task.kind || 'chat') === 'chat';
+        const approvals = isChat ? taskApprovals(task) : [];
         return (
           <div key={task.id} className="rounded-lg border border-gray-200 px-2.5 py-2 space-y-1"
-            data-testid={`mi-background-task-${task.id}`}>
-            <p className="text-xs font-medium text-gray-800 line-clamp-2">
-              {task.summary || task.task || 'Tarefa da MI'}
+            data-testid={`mi-task-card-${task.id}`}>
+            <p className="text-xs font-medium text-gray-800 line-clamp-2"
+              data-testid={`mi-task-title-${task.id}`}>
+              {task.title || task.summary || task.task || 'Tarefa da MI'}
             </p>
-            <p className="text-[10px] text-gray-500">
+            <p className="text-[10px] text-gray-500"
+              data-testid={`mi-task-meta-${task.id}`}>
               <span data-testid={`mi-background-task-status-${task.id}`}>{taskStatusLabel(task)}</span>
-              {task.executor ? ` · ${task.executor === 'cloud' ? 'nuvem' : 'PC local'}` : ''}
-              {task.checkpoint?.progress ? ` · ${task.checkpoint.progress}` : ''}
+              {' · '}{taskCardMeta(task)}
             </p>
+            {task.confirmation && (
+              <p className="text-[11px] text-gray-600">{task.confirmation}</p>
+            )}
+            {(task.warning || task.queued_reason) && (
+              <p className="rounded-md border border-amber-200 bg-amber-50 px-2 py-1.5 text-[11px] text-amber-900"
+                data-testid={`mi-task-warning-${task.id}`}>
+                {task.warning || task.queued_reason}
+              </p>
+            )}
             {isWhatsAppSendApproval(task) && <WhatsAppApprovalDetail task={task} />}
+            {approvals.map(approval => (
+              <div key={approval.id} className="rounded-md border border-amber-200 bg-amber-50 px-2 py-1.5 space-y-1"
+                data-testid={`mi-task-approval-${approval.id}`}>
+                <p className="text-[11px] text-amber-900">
+                  Aprovação desta tarefa: {approval.summary}
+                </p>
+                <div className="flex gap-1">
+                  <button type="button" onClick={() => onDecideAction(approval.id, 'confirm')}
+                    className="rounded px-2 py-1 text-[11px] text-white" style={{ background: NAVY }}
+                    data-testid={`mi-task-approval-confirm-${approval.id}`}>Confirmar</button>
+                  <button type="button" onClick={() => onDecideAction(approval.id, 'cancel')}
+                    className="rounded border border-gray-300 px-2 py-1 text-[11px] text-gray-700"
+                    data-testid={`mi-task-approval-cancel-${approval.id}`}>Cancelar</button>
+                </div>
+              </div>
+            ))}
             <div className="flex flex-wrap gap-1">
-              {buttons.approve && (
+              {buttons.approve && !isChat && (
                 <button type="button" onClick={() => onSafetyDecision(task.id, 'approve')}
                   className="rounded px-2 py-1 text-[11px] text-white" style={{ background: NAVY }}
                   data-testid={`mi-background-approve-${task.id}`}>{isWhatsAppSendApproval(task) ? 'Enviar mensagem' : 'Aprovar'}</button>
               )}
-              {buttons.deny && (
+              {buttons.deny && !isChat && (
                 <button type="button" onClick={() => onSafetyDecision(task.id, 'deny')}
                   className="rounded border border-gray-300 px-2 py-1 text-[11px] text-gray-700"
                   data-testid={`mi-background-deny-${task.id}`}>Negar</button>
+              )}
+              {buttons.pause && (
+                <button type="button" onClick={() => onPauseChatTask(task.id)}
+                  className="rounded border border-gray-300 px-2 py-1 text-[11px] text-gray-700"
+                  data-testid={`mi-task-pause-${task.id}`}>Pausar</button>
+              )}
+              {buttons.resume && (
+                <button type="button" onClick={() => onResumeChatTask(task.id)}
+                  className="rounded px-2 py-1 text-[11px] text-white" style={{ background: NAVY }}
+                  data-testid={`mi-task-resume-${task.id}`}>Continuar de onde parou</button>
               )}
               {buttons.continue && (
                 <button type="button" onClick={() => onContinueTask(task.id)}
@@ -1221,7 +1273,8 @@ const BackgroundTasksSection = ({ tasks, onSafetyDecision, onContinueTask, onFin
                   data-testid={`mi-background-continue-${task.id}`}>Continuar de onde parou</button>
               )}
               {buttons.finish && (
-                <button type="button" onClick={() => onFinishTask(task.id)}
+                <button type="button"
+                  onClick={() => (isChat ? onFinishChatTask(task.id) : onFinishTask(task.id))}
                   className="rounded border border-gray-300 px-2 py-1 text-[11px] text-gray-700"
                   data-testid={`mi-background-finish-${task.id}`}>Finalizar tarefa</button>
               )}
@@ -1235,11 +1288,103 @@ const BackgroundTasksSection = ({ tasks, onSafetyDecision, onContinueTask, onFin
   );
 };
 
+
+// --- Navegador da MI (nuvem) + sessão opt-in (frentes 2 e 3) -------------
+// Padrão: celular/site público executam no navegador da MI. WhatsApp
+// sempre no PC; Telecontrol só vai p/ nuvem com autorização explícita
+// aqui (desligado por padrão; sem ela, perfil efêmero apagado ao fim).
+const CloudSessionSection = ({ auth }) => {
+  const [status, setStatus] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [confirming, setConfirming] = useState(''); // clear | revoke
+  const load = useCallback(async () => {
+    try {
+      const res = await axios.get(`${API}/mi/cloud-profile`, auth());
+      setStatus(res.data);
+    } catch (e) { setStatus({ cloud_enabled: false }); }
+  }, [auth]);
+  useEffect(() => { load(); }, [load]);
+  const act = async (fn, done) => {
+    setBusy(true);
+    try { const res = await fn(); setStatus(res.data); toast.success(done); }
+    catch (e) { toast.error(e.response?.data?.detail || 'Não consegui atualizar a sessão em nuvem.'); }
+    finally { setBusy(false); setConfirming(''); }
+  };
+  const state = cloudSessionState(status);
+  return (
+    <div className="space-y-2" data-testid="mi-cloud-session-panel">
+      <div className="flex items-center justify-between gap-2">
+        <p className="text-xs font-semibold text-gray-800">Navegador da MI</p>
+        <span className={status?.worker_online ? 'text-[10px] font-medium text-green-700' : 'text-[10px] font-medium text-amber-700'}
+          data-testid="mi-cloud-worker-status">
+          {!status ? 'Consultando…' : !status.cloud_enabled ? 'Desligado no servidor'
+            : status.worker_online ? 'Worker online' : 'Worker sem sinal'}
+        </span>
+      </div>
+      <p className="text-[11px] text-gray-500">
+        Tarefa pedida pelo celular e site público executam no navegador
+        da MI, sem depender do seu PC. WhatsApp Web continua sempre no
+        seu PC.
+      </p>
+      <p className="text-[11px] text-gray-600" data-testid="mi-cloud-session-state">{state.label}</p>
+      {status?.profile_clear_pending && (
+        <p className="text-[11px] text-amber-700" data-testid="mi-cloud-clear-pending">
+          Apagar perfil solicitado: conclui assim que o worker estiver de pé.
+        </p>
+      )}
+      {!status?.session_opt_in && state.canAuthorize && (
+        <button type="button" disabled={busy}
+          onClick={() => act(() => axios.put(`${API}/mi/cloud-profile`, { session_opt_in: true }, auth()),
+            'Sessão em nuvem autorizada. Telecontrol já pode rodar no navegador da MI.')}
+          className="w-full rounded-md px-2 py-2 text-xs font-medium text-white disabled:opacity-50"
+          style={{ background: NAVY }} data-testid="mi-cloud-authorize-btn">
+          Autorizar sessão em nuvem (Telecontrol)
+        </button>
+      )}
+      {status?.session_opt_in && confirming !== 'clear' && confirming !== 'revoke' && (
+        <div className="flex gap-1">
+          <button type="button" disabled={busy} onClick={() => setConfirming('clear')}
+            className="flex-1 rounded-md border border-gray-300 px-2 py-2 text-[11px] text-gray-700"
+            data-testid="mi-cloud-clear-btn">Encerrar sessões e apagar perfil</button>
+          <button type="button" disabled={busy} onClick={() => setConfirming('revoke')}
+            className="flex-1 rounded-md border border-red-200 px-2 py-2 text-[11px] text-red-700"
+            data-testid="mi-cloud-revoke-btn">Revogar autorização</button>
+        </div>
+      )}
+      {confirming && (
+        <div className="rounded-md border border-amber-200 bg-amber-50 px-2 py-2 space-y-1"
+          data-testid="mi-cloud-confirm">
+          <p className="text-[11px] text-amber-900">
+            {confirming === 'clear'
+              ? 'Encerrar as sessões e apagar o perfil guardado na nuvem? A próxima tarefa de Telecontrol pede login de novo.'
+              : 'Revogar a autorização? O perfil em nuvem é apagado e o Telecontrol volta a rodar só no seu PC.'}
+          </p>
+          <div className="flex gap-1">
+            <button type="button" disabled={busy}
+              onClick={() => confirming === 'clear'
+                ? act(() => axios.delete(`${API}/mi/cloud-profile/session`, auth()), 'Sessões encerradas e perfil apagado.')
+                : act(() => axios.put(`${API}/mi/cloud-profile`, { session_opt_in: false }, auth()), 'Autorização revogada e perfil apagado.')}
+              className="rounded px-2 py-1 text-[11px] text-white" style={{ background: NAVY }}
+              data-testid="mi-cloud-confirm-btn">Confirmar</button>
+            <button type="button" disabled={busy} onClick={() => setConfirming('')}
+              className="rounded border border-gray-300 px-2 py-1 text-[11px] text-gray-700"
+              data-testid="mi-cloud-cancel-btn">Cancelar</button>
+          </div>
+        </div>
+      )}
+      <button type="button" onClick={load} className="text-[10px] text-gray-500 hover:text-gray-800"
+        data-testid="mi-cloud-refresh-btn">Atualizar status</button>
+    </div>
+  );
+};
+
 // Painel de ferramentas: recolhido por padrão, scroll interno quando
 // aberto; no celular é gaveta sobre o chat.
-const ToolsPanel = ({ auth, agentStatus, pairCode, bgTasks, onClose, onPair,
-  onDownloadAgent, onRefreshAgent, onSafetyDecision, onRevokeDevice,
-  onOpenVault, onContinueTask, onFinishTask, onConnectWhatsApp, onRefreshTasks }) => (
+const ToolsPanel = ({ auth, agentStatus, pairCode, bgTasks, tasksLimit,
+  onClose, onPair, onDownloadAgent, onRefreshAgent, onSafetyDecision,
+  onRevokeDevice, onOpenVault, onContinueTask, onFinishTask,
+  onPauseChatTask, onResumeChatTask, onFinishChatTask, onDecideAction,
+  onConnectWhatsApp, onRefreshTasks }) => (
   <aside className="absolute inset-y-0 right-0 z-30 flex w-80 max-w-[88vw] shrink-0 flex-col border-l border-gray-200 bg-gray-50 shadow-xl md:static md:shadow-none"
     data-testid="mi-tools-panel" data-open="true" aria-label="Ferramentas da MI">
     <div className="flex items-center gap-2 border-b border-gray-200 bg-white px-3 py-2.5">
@@ -1251,10 +1396,19 @@ const ToolsPanel = ({ auth, agentStatus, pairCode, bgTasks, onClose, onPair,
       </button>
     </div>
     <div className="flex-1 min-h-0 space-y-3 overflow-y-auto p-3" data-testid="mi-tools-scroll">
-      <ToolsSection title="Tarefas em segundo plano" testId="mi-tools-section-tasks"
+      <ToolsSection title="Tarefas" testId="mi-tools-section-tasks"
         icon={<Clock size={14} style={{ color: NAVY }} />} defaultOpen>
-        <BackgroundTasksSection tasks={bgTasks} onSafetyDecision={onSafetyDecision}
-          onContinueTask={onContinueTask} onFinishTask={onFinishTask} onRefresh={onRefreshTasks} />
+        <BackgroundTasksSection tasks={bgTasks} limit={tasksLimit}
+          onSafetyDecision={onSafetyDecision}
+          onContinueTask={onContinueTask} onFinishTask={onFinishTask}
+          onPauseChatTask={onPauseChatTask} onResumeChatTask={onResumeChatTask}
+          onFinishChatTask={onFinishChatTask} onDecideAction={onDecideAction}
+          onRefresh={onRefreshTasks} />
+      </ToolsSection>
+
+      <ToolsSection title="Navegador da MI (nuvem)" testId="mi-tools-section-cloud"
+        icon={<Cloud size={14} style={{ color: NAVY }} />}>
+        <CloudSessionSection auth={auth} />
       </ToolsSection>
 
       <ToolsSection title="WhatsApp Web" testId="mi-tools-section-whatsapp"
@@ -1447,10 +1601,19 @@ export default function MiPage() {
   const [activeId, setActiveId] = useState(null);
   const [messages, setMessages] = useState([]);
   const [input, setInput] = useState('');
-  const [sending, setSending] = useState(false);
-  const [progress, setProgress] = useState(null);
-  const [progressRunId, setProgressRunId] = useState(null);
-  const [streamText, setStreamText] = useState('');
+  // Frente 1: execuções paralelas — um cartão por tarefa, composer
+  // sempre liberado. runs: requestId -> {title, confirmation,
+  // streamText, progress, status, queue_position, executor, error}.
+  const [runs, setRuns] = useState({});
+  const updateRun = useCallback((id, patch) => {
+    setRuns(prev => (prev[id]
+      ? { ...prev, [id]: { ...prev[id],
+          ...(typeof patch === 'function' ? patch(prev[id]) : patch) } }
+      : prev));
+  }, []);
+  const removeRun = useCallback((id) => {
+    setRuns(prev => { const next = { ...prev }; delete next[id]; return next; });
+  }, []);
   const [attachments, setAttachments] = useState([]); // até 10 por mensagem
   const [uploading, setUploading] = useState(false);
   const [histOpen, setHistOpen] = useState(() =>
@@ -1458,6 +1621,7 @@ export default function MiPage() {
   // Painel de ferramentas RECOLHIDO por padrão: o histórico é a área principal.
   const [toolsOpen, setToolsOpen] = useState(false);
   const [bgTasks, setBgTasks] = useState([]);
+  const [tasksLimit, setTasksLimit] = useState(3);
   const [agentStatus, setAgentStatus] = useState({ connected: false, devices: [] });
   const [pairCode, setPairCode] = useState("");
   const [vaultOpen, setVaultOpen] = useState(false);
@@ -1519,6 +1683,7 @@ export default function MiPage() {
     try {
       const res = await axios.post(`${API}/mi/actions/${aid}/${decision}`, {}, auth());
       setMessages(prev => prev.map(m => ({ ...m, actions: (m.actions || []).map(a => a.id === aid ? { ...a, ...res.data } : a) })));
+      refreshTasks();
       if (res.data.status === 'error') toast.error(res.data.result); else toast.success(res.data.result);
     } catch (e) {
       toast.error(e?.response?.data?.detail || 'Erro ao executar ação');
@@ -1603,6 +1768,28 @@ export default function MiPage() {
     }
   };
 
+  // Pausar/continuar/finalizar tarefa de chat (só ela; as outras e o
+  // navegador seguem intactos).
+  const chatTaskAction = async (taskId, action) => {
+    try {
+      const res = await axios.post(`${API}/mi/tasks/${taskId}/${action}`, {}, auth());
+      const task = res.data?.task;
+      if (task) updateRun(taskId, { status: task.status,
+        queue_position: task.queue_position, executor: task.executor });
+      if (action === 'finish') removeRun(taskId);
+      toast.success(action === 'pause' ? 'Tarefa pausada — progresso salvo.'
+        : action === 'resume' ? 'Continuando de onde parou.'
+        : 'Tarefa finalizada. As outras continuam.');
+      refreshTasks();
+    } catch (e) {
+      toast.error(e?.response?.data?.detail || 'Não foi possível atualizar a tarefa.');
+      refreshTasks();
+    }
+  };
+  const pauseChatTask = (taskId) => chatTaskAction(taskId, 'pause');
+  const resumeChatTask = (taskId) => chatTaskAction(taskId, 'resume');
+  const finishChatTask = (taskId) => chatTaskAction(taskId, 'finish');
+
   // Atalho WhatsApp Web: abre na janela persistente do PC local.
   const connectWhatsApp = async () => {
     try {
@@ -1681,13 +1868,15 @@ export default function MiPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [messages, activeId]);
 
-  // Envio digitado em andamento: a fala (barge-in) espera, sem duplicar.
+  // Frente 1: envio digitado NÃO bloqueia a fala (e vice-versa) — o
+  // backend encaixa como steering, tarefa paralela ou resposta rápida.
   useEffect(() => {
-    call.setTypedBusy(sending);
-    return () => call.setTypedBusy(false);
-  }, [call, sending]);
+    call.setTypedBusy(false);
+  }, [call]);
 
-  const localTaskIdsKey = [...new Set(messages.flatMap(m => (m.actions || []).map(a => a.task_id).filter(Boolean)))].join("|");
+  const localTaskIdsKey = [...new Set(messages.flatMap(m => (m.actions || [])
+    .filter(a => a.task_id && a.task_id !== a.run_id)
+    .map(a => a.task_id)))].join("|");
   useEffect(() => {
     if (!localTaskIdsKey) return undefined;
     let active = true;
@@ -1726,43 +1915,28 @@ export default function MiPage() {
     try {
       const res = await axios.get(`${API}/mi/tasks`, auth());
       setBgTasks(res.data?.tasks || []);
+      if (res.data?.limit) setTasksLimit(res.data.limit);
     } catch { /* tarefas são informativas; não quebram o chat */ }
   }, [auth]);
 
   useEffect(() => {
     refreshAgent();
     refreshTasks();
-    const timer = setInterval(() => { refreshAgent(); refreshTasks(); }, 15000);
+    const timer = setInterval(() => { refreshAgent(); refreshTasks(); }, 5000);
     return () => clearInterval(timer);
   }, [refreshAgent, refreshTasks]);
-  useEffect(() => { endRef.current?.scrollIntoView({ behavior: 'smooth' }); }, [messages, sending, progress]);
-
-  useEffect(() => {
-    if (!sending || !progressRunId) return undefined;
-    let active = true;
-    const poll = async () => {
-      try {
-        const res = await axios.get(`${API}/mi/progress/${progressRunId}`, auth());
-        if (active) setProgress(res.data);
-      } catch { /* a solicitação ainda pode estar sendo registrada */ }
-    };
-    poll();
-    const timer = setInterval(poll, 900);
-    return () => { active = false; clearInterval(timer); };
-  }, [sending, progressRunId, auth]);
+  useEffect(() => { endRef.current?.scrollIntoView({ behavior: 'smooth' }); }, [messages, runs]);
 
   const selectConv = async (id) => {
     convTouchedRef.current = true;
     call.endCall();
     call.registerConversation(id);
-    setProgress(null);
-    setProgressRunId(null);
     setActiveId(id);
     try { setMessages((await axios.get(`${API}/mi/conversations/${id}/messages`, auth())).data); }
     catch { toast.error('Erro ao carregar conversa'); }
   };
 
-  const newConv = () => { convTouchedRef.current = true; call.endCall(); call.registerConversation(null); setActiveId(null); setMessages([]); setProgress(null); setProgressRunId(null); };
+  const newConv = () => { convTouchedRef.current = true; call.endCall(); call.registerConversation(null); setActiveId(null); setMessages([]); };
 
   const deleteConv = async (id) => {
     await axios.delete(`${API}/mi/conversations/${id}`, auth()).catch(() => {});
@@ -1771,45 +1945,62 @@ export default function MiPage() {
     loadConvs();
   };
 
+  // Frente 1: enviar NUNCA espera tarefa rodando. Cada envio é uma
+  // execução própria (cartão próprio); o backend decide se a mensagem
+  // é complemento (steering), tarefa paralela ou pergunta rápida.
   const send = async (text) => {
     convTouchedRef.current = true;
     const msg = (text ?? input).trim();
-    if ((!msg && attachments.length === 0) || sending || call.voiceSending) return null;
-    // Envio digitado/sugerido encerra a chamada de voz (não fala por cima).
-    if (voice.status === VOICE_STATUS.LISTENING
-      || voice.status === VOICE_STATUS.SPEAKING) {
-      call.endCall();
-    }
+    if (!msg && attachments.length === 0) return null;
     setInput('');
     const atts = attachments;
     setAttachments([]);
     const requestId = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-    setProgressRunId(requestId);
-    setProgress({ id: requestId, status: 'running', stage: 'received', label: 'Solicitação recebida', events: [{ stage: 'received', label: 'Solicitação recebida', detail: 'A MI recebeu sua mensagem.', at: new Date().toISOString() }] });
-    setMessages(prev => [...prev, { id: `tmp-${Date.now()}`, role: 'user', content: msg || `(${atts.length} arquivo(s) anexado(s))`, attachments: atts }]);
-    setSending(true);
-    setStreamText('');
+    // Conversa nova: gera o id já aqui para envios paralelos caírem
+    // todos na mesma conversa.
+    let convId = activeIdRef.current;
+    if (!convId) {
+      convId = (window.crypto?.randomUUID
+        ? window.crypto.randomUUID()
+        : `conv-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+      setActiveId(convId);
+      activeIdRef.current = convId;
+      call.registerConversation(convId);
+    }
+    setRuns(prev => ({ ...prev, [requestId]: {
+      id: requestId, conversationId: convId, title: msg.slice(0, 80),
+      confirmation: '', streamText: '', status: 'running',
+      queue_position: 0, executor: null, error: null,
+      progress: { id: requestId, status: 'running', events: [] },
+    } }));
+    setMessages(prev => [...prev, { id: `tmp-${requestId}`, role: 'user', content: msg || `(${atts.length} arquivo(s) anexado(s))`, attachments: atts }]);
     try {
-      // Streaming completo: todas as rotas (simples, dados/ferramentas,
-      // ação, navegador e anexos) chegam por SSE; fallback para /mi/chat
-      // apenas se a conexão de streaming nem abrir.
-      const streamed = await tryStreamChat(msg, requestId, atts);
+      const streamed = await tryStreamChat(msg, requestId, atts, convId);
       if (streamed) { loadConvs(); return streamed; }
-      const res = await axios.post(`${API}/mi/chat`, { message: msg, conversation_id: activeId, request_id: requestId, attachments: atts }, auth());
-      setActiveId(res.data.conversation_id);
-      setMessages(prev => [...prev, res.data.message]);
-      setProgress({ id: requestId, status: 'completed', events: res.data.message.progress || [] });
+      const res = await axios.post(`${API}/mi/chat`, { message: msg, conversation_id: convId, request_id: requestId, attachments: atts }, auth());
+      if (res.data.message?.confirmation) {
+        setMessages(prev => (prev.some(m => m.id === res.data.message.confirmation_id)
+          ? prev
+          : [...prev, { id: res.data.message.confirmation_id,
+              role: 'assistant', kind: 'confirmation',
+              content: res.data.message.confirmation,
+              task_id: requestId, task_title: res.data.message.task_title }]));
+      }
+      setMessages(prev => (prev.some(m => m.id === res.data.message?.id)
+        ? prev : [...prev, res.data.message]));
       loadConvs();
       return { content: res.data.message?.content || '', actions: res.data.message?.actions || [] };
     } catch (e) {
       const detail = e?.response?.data?.detail || e?.message || 'Erro ao falar com a Mi';
-      setProgress(prev => ({ ...prev, status: 'error', stage: 'error', label: 'Solicitação interrompida', events: [...(prev?.events || []), { stage: 'error', label: 'Solicitação interrompida', detail: String(detail).slice(0, 220), at: new Date().toISOString() }] }));
+      updateRun(requestId, run => ({ status: 'error', error: String(detail),
+        progress: { ...run.progress, status: 'error',
+          events: [...(run.progress?.events || []),
+            { stage: 'error', label: 'Solicitação interrompida',
+              detail: String(detail).slice(0, 220),
+              at: new Date().toISOString() }] } }));
       toast.error(detail);
       return null;
     } finally {
-      setSending(false);
-      setProgressRunId(null);
-      setStreamText('');
       refreshTasks();
     }
   };
@@ -1825,9 +2016,15 @@ export default function MiPage() {
         const { data: p } = await axios.get(`${API}/mi/progress/${requestId}`, auth());
         if (p?.status === 'completed' && p.conversation_id) {
           const { data: list } = await axios.get(`${API}/mi/conversations/${p.conversation_id}/messages`, auth());
-          // Pronto s\u00f3 quando a resposta j\u00e1 foi gravada depois da pergunta.
-          const last = list[list.length - 1];
-          if (last?.role === 'assistant') return { conversation_id: p.conversation_id, message: last };
+          // Pronto só com a resposta final desta tarefa (a confirmação
+          // prévia não conta como conclusão).
+          const finals = list.filter(m => m.role === 'assistant'
+            && m.kind !== 'confirmation'
+            && (!m.task_id || String(m.task_id) === String(requestId)
+                || m.kind === 'steering' || m.kind === 'status'
+                || m.kind === 'clarification'));
+          const last = finals[finals.length - 1];
+          if (last) return { conversation_id: p.conversation_id, message: last };
         }
         if (p?.status === 'error' || p?.status === 'cancelled') {
           const err = new Error(p.label || 'A MI não conseguiu concluir.');
@@ -1842,13 +2039,13 @@ export default function MiPage() {
     throw new Error('A MI ainda está trabalhando — o resultado aparece no chat e por notificação.');
   };
 
-  const tryStreamChat = async (msg, requestId, atts = []) => {
+  const tryStreamChat = async (msg, requestId, atts = [], convId = null) => {
     let response;
     try {
       response = await fetch(`${API}/mi/chat/stream`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ message: msg, conversation_id: activeId, request_id: requestId, attachments: atts }),
+        body: JSON.stringify({ message: msg, conversation_id: convId, request_id: requestId, attachments: atts }),
       });
     } catch { return null; }
     if (response.status === 409) return null;
@@ -1861,7 +2058,6 @@ export default function MiPage() {
     let broken = false;
     for (;;) {
       let chunkRead;
-      // Celular em segundo plano / rede caiu: a execução continua no servidor.
       try { chunkRead = await reader.read(); } catch { broken = true; break; }
       const { done, value } = chunkRead;
       if (done) break;
@@ -1874,13 +2070,48 @@ export default function MiPage() {
         if (!dataLine) continue;
         const data = JSON.parse(dataLine.slice(5).trim());
         const event = eventLine ? eventLine.slice(6).trim() : '';
-        if (event === 'text.delta') {
-          setStreamText(prev => prev + (data.text || ''));
+        if (event === 'task.confirmation') {
+          // Primeiro texto visível: confirmação de entendimento, antes
+          // de qualquer ferramenta. Entra no histórico na hora.
+          updateRun(requestId, { title: data.title || undefined,
+            confirmation: data.text || '', status: data.status || 'running',
+            queue_position: data.queue_position || 0,
+            executor: data.executor || null });
+          if (data.message
+            && String(activeIdRef.current) === String(convId)) {
+            setMessages(prev => (prev.some(m => m.id === data.message.id)
+              ? prev : [...prev, data.message]));
+          }
+          refreshTasks();
+        }
+        else if (event === 'task.steering') {
+          updateRun(requestId, { confirmation: data.text || '',
+            title: data.task_title || undefined });
+          refreshTasks();
+        }
+        else if (event === 'task.updated') {
+          updateRun(requestId, { status: data.task?.status || 'completed',
+            queue_position: data.task?.queue_position || 0,
+            executor: data.task?.executor || null });
+          refreshTasks();
+        }
+        else if (event === 'approval.required') {
+          refreshTasks();
+        }
+        else if (event === 'text.delta') {
+          updateRun(requestId, run => ({
+            streamText: run.streamText + (data.text || '') }));
         }
         else if (event === 'status' || event === 'tool.started' || event === 'tool.finished') {
           const label = data.label || (event === 'tool.started' ? `Consultando ${data.name || 'o sistema'}…` : null);
-          if (label) setProgress(prev => ({ ...(prev || {}), id: requestId, status: 'running', label,
-            events: [...(prev?.events || []), { stage: event, label, detail: data.detail || '', at: new Date().toISOString() }].slice(-40) }));
+          if (label) updateRun(requestId, run => ({
+            queue_position: data.queue_position ?? run.queue_position,
+            executor: data.executor ?? run.executor,
+            progress: { ...(run.progress || {}), id: requestId,
+              status: run.status === 'queued' ? 'queued' : 'running', label,
+              events: [...(run.progress?.events || []),
+                { stage: event, label, detail: data.detail || '',
+                  at: new Date().toISOString() }].slice(-40) } }));
         }
         else if (event === 'run.completed') completed = data;
         else if (event === 'run.failed') failed = data.cancelled ? 'Solicitação cancelada.' : (data.detail || 'Erro ao falar com a Mi');
@@ -1888,19 +2119,26 @@ export default function MiPage() {
     }
     if (failed) throw new Error(failed);
     if (!completed) {
-      // Conexão caiu antes do fim (aba em segundo plano, troca de rede): retoma pelo servidor,
-      // sem reenviar o pedido e sem duplicar execução.
-      setProgress(prev => ({ ...(prev || {}), id: requestId, status: 'running', label: broken ? 'Reconectando… a MI continua trabalhando' : 'Aguardando a MI concluir…' }));
+      updateRun(requestId, run => ({ progress: { ...run.progress,
+        status: 'running',
+        label: broken ? 'Reconectando… a MI continua trabalhando'
+          : 'Aguardando a MI concluir…' } }));
       completed = await recoverRun(requestId);
     }
-    setActiveId(completed.conversation_id);
-    setMessages(prev => (prev.some(m => m.id === completed.message?.id) ? prev : [...prev, completed.message]));
-    setProgress({ id: requestId, status: 'completed', events: [] });
+    if (completed.conversation_id
+        && String(completed.conversation_id) === String(activeIdRef.current)) {
+      setMessages(prev => (prev.some(m => m.id === completed.message?.id)
+        ? prev : [...prev, completed.message]));
+    }
+    removeRun(requestId);
+    refreshTasks();
     return { content: completed.message?.content || '', actions: completed.message?.actions || [] };
   };
 
   const bgSummary = summarizeTasks(bgTasks);
   const approvalsCount = (agentStatus?.pending_approvals || []).length;
+  const activeRuns = Object.values(runs).filter(run =>
+    !activeId || String(run.conversationId) === String(activeId));
 
   return (
     <DashboardLayout>
@@ -1940,31 +2178,85 @@ export default function MiPage() {
             </div>
           </div>
           <div className="flex-1 min-h-0 overflow-y-auto px-4 py-6" data-testid="mi-messages" aria-label="Histórico da conversa">
-            {messages.length === 0 ? <EmptyState onPick={send} /> : (
+            {messages.length === 0 && activeRuns.length === 0 ? <EmptyState onPick={send} /> : (
               <div className="max-w-3xl mx-auto space-y-5">
                 {messages.map(m => (
-                  <Bubble key={m.id} m={m} onDecide={decide} sending={sending}
+                  <Bubble key={m.id} m={m} onDecide={decide}
                     onSuggested={(prompt) => send(prompt)}
                     onOpenMemory={() => setToolsOpen(true)} />
                 ))}
-                {(sending || call.voiceSending) && (
+                {activeRuns.map(run => (
+                  <div key={run.id} className="flex gap-3"
+                    data-testid={`mi-run-card-${run.id}`}>
+                    <div className="w-8 h-8 rounded-full flex items-center justify-center text-white text-xs font-bold shrink-0" style={{ background: RED }}>Mi</div>
+                    <div className="max-w-[80%] rounded-2xl px-4 py-3 bg-white border border-gray-200 rounded-bl-sm text-gray-800">
+                      <p className="text-xs font-semibold text-gray-800"
+                        data-testid={`mi-run-title-${run.id}`}>{run.title}</p>
+                      <p className="text-[11px] text-gray-500"
+                        data-testid={`mi-run-meta-${run.id}`}>
+                        {taskCardMeta({ status: run.status,
+                          queue_position: run.queue_position,
+                          executor: run.executor,
+                          label: run.progress?.label })}
+                      </p>
+                      {run.streamText ? <MessageBody content={run.streamText} /> : (
+                        <p className="flex items-center gap-2 text-sm text-gray-500">
+                          <Loader2 size={15} className="animate-spin" style={{ color: RED }} />
+                          {run.status === 'queued'
+                            ? `Na fila (posição ${run.queue_position}) — pode mandar outra mensagem.`
+                            : run.status === 'paused'
+                              ? 'Pausada — progresso salvo.'
+                              : run.confirmation
+                                ? 'Trabalhando… pode mandar outra mensagem.'
+                                : 'Pensando…'}
+                        </p>
+                      )}
+                      {run.error && (
+                        <p className="mt-1 text-xs text-red-600">{run.error}</p>
+                      )}
+                      {run.progress?.events?.length > 0 && (
+                        <ProgressTimeline progress={run.progress} compact collapsed />
+                      )}
+                      <p className="mt-2 text-[11px] text-gray-500" data-testid="mi-background-note">
+                        Pode fechar a tela ou mandar outra mensagem: continua em segundo plano e avisa no chat e por notificação.
+                      </p>
+                      <div className="mt-1 flex flex-wrap gap-2">
+                        {run.status === 'running' || run.status === 'queued' ? (
+                          <button type="button" onClick={() => pauseChatTask(run.id)}
+                            className="text-xs font-medium text-gray-500 hover:text-gray-800"
+                            data-testid={`mi-run-pause-${run.id}`}>Pausar</button>
+                        ) : null}
+                        {run.status === 'paused' && (
+                          <button type="button" onClick={() => resumeChatTask(run.id)}
+                            className="text-xs font-medium" style={{ color: NAVY }}
+                            data-testid={`mi-run-resume-${run.id}`}>Continuar de onde parou</button>
+                        )}
+                        {run.status !== 'error' ? (
+                          <button type="button" onClick={() => finishChatTask(run.id)}
+                            className="text-xs font-medium text-gray-500 hover:text-red-600"
+                            data-testid={`mi-run-finish-${run.id}`}>Finalizar tarefa</button>
+                        ) : (
+                          <button type="button" onClick={() => removeRun(run.id)}
+                            className="text-xs font-medium text-gray-500 hover:text-gray-800"
+                            data-testid={`mi-run-close-${run.id}`}>Fechar</button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                ))}
+                {call.voiceSending && (
                   <div className="flex gap-3" data-testid="mi-thinking">
                     <div className="w-8 h-8 rounded-full flex items-center justify-center text-white text-xs font-bold shrink-0" style={{ background: RED }}>Mi</div>
                     <div className="max-w-[80%] rounded-2xl px-4 py-3 bg-white border border-gray-200 rounded-bl-sm text-gray-800">
-                      {(streamText || call.streamText) ? <MessageBody content={streamText || call.streamText} /> : (
+                      {call.streamText ? <MessageBody content={call.streamText} /> : (
                         <p className="flex items-center gap-2 text-sm text-gray-500"><Loader2 size={15} className="animate-spin" style={{ color: RED }} /> Pensando…</p>
                       )}
-                      {progress && <ProgressTimeline progress={progress} compact collapsed />}
-                      <p className="mt-2 text-[11px] text-gray-500" data-testid="mi-background-note">
-                        Pode fechar a tela: continua em segundo plano e avisa no chat e por notificação.
-                      </p>
                       <button type="button" data-testid="mi-cancel-btn"
-                        onClick={() => (sending ? fetch(`${API}/mi/chat/stream/${progressRunId}/cancel`, { method: 'POST', headers: { Authorization: `Bearer ${token}` } }).catch(() => {}) : call.cancelVoiceSend())}
+                        onClick={() => call.cancelVoiceSend()}
                         className="mt-1 text-xs font-medium text-gray-500 hover:text-red-600">Cancelar</button>
                     </div>
                   </div>
                 )}
-                {!sending && progress?.status === 'error' && <ProgressTimeline progress={progress} />}
                 <div ref={endRef} />
               </div>
             )}
@@ -2017,7 +2309,7 @@ export default function MiPage() {
                 onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } }}
                 onPaste={e => { const f = e.clipboardData?.files; if (f?.length) { e.preventDefault(); uploadFiles(f); } }}
                 rows={1}
-                placeholder="Pergunte à Mi…"
+                placeholder={activeRuns.length ? "Pode mandar outra mensagem — a MI encaixa…" : "Pergunte à Mi…"}
                 title="Anexe até 10 arquivos (PDF, DOCX, XLSX, CSV, imagem)"
                 className="flex-1 min-w-0 resize-none outline-none text-sm max-h-40 py-1.5 bg-transparent"
                 data-testid="mi-input"
@@ -2036,7 +2328,7 @@ export default function MiPage() {
               >
                 {voice.status === VOICE_STATUS.SPEAKING ? <Volume2 size={16} /> : voice.status === VOICE_STATUS.THINKING ? <Loader2 size={16} className="animate-spin" /> : <Mic size={16} />}
               </button>
-              <button type="submit" disabled={sending || (!input.trim() && attachments.length === 0)} className="w-9 h-9 rounded-full flex items-center justify-center text-white disabled:opacity-40 transition-opacity shrink-0" style={{ background: RED }} data-testid="mi-send-btn">
+              <button type="submit" disabled={!composerEnabled() || (!input.trim() && attachments.length === 0)} className="w-9 h-9 rounded-full flex items-center justify-center text-white disabled:opacity-40 transition-opacity shrink-0" style={{ background: RED }} data-testid="mi-send-btn">
                 <Send size={16} />
               </button>
             </div>
@@ -2050,12 +2342,15 @@ export default function MiPage() {
           </form>
         </section>
         {toolsOpen && (
-          <ToolsPanel auth={auth} agentStatus={agentStatus} pairCode={pairCode} bgTasks={bgTasks}
+          <ToolsPanel auth={auth} agentStatus={agentStatus} pairCode={pairCode}
+            bgTasks={bgTasks} tasksLimit={tasksLimit}
             onClose={() => setToolsOpen(false)} onPair={createPairingCode}
             onDownloadAgent={downloadLocalAgent} onRefreshAgent={refreshAgent}
             onSafetyDecision={decideAgentSafety} onRevokeDevice={revokeAgentDevice}
             onOpenVault={() => setVaultOpen(true)} onContinueTask={continueAgentTask}
-            onFinishTask={finishAgentTask} onConnectWhatsApp={connectWhatsApp}
+            onFinishTask={finishAgentTask} onPauseChatTask={pauseChatTask}
+            onResumeChatTask={resumeChatTask} onFinishChatTask={finishChatTask}
+            onDecideAction={decide} onConnectWhatsApp={connectWhatsApp}
             onRefreshTasks={refreshTasks} />
         )}
       </div>

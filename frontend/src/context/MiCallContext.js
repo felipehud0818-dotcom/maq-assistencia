@@ -69,6 +69,8 @@ export const MiCallProvider = ({ children }) => {
   const [callMessages, setCallMessages] = useState([]);
   const [voiceSending, setVoiceSending] = useState(false);
   const [streamText, setStreamText] = useState('');
+  const [audioLevel, setAudioLevel] = useState(0); // nível da voz da MI (anel do avatar)
+  const [voiceProvider, setVoiceProvider] = useState('browser');
 
   const voiceRef = useRef(voice);
   const callOpenRef = useRef(false);
@@ -90,6 +92,11 @@ export const MiCallProvider = ({ children }) => {
   const typedBusyRef = useRef(false); // envio digitado na tela da MI
   const currentRequestIdRef = useRef(null);
   const subscribersRef = useRef(new Set());
+  const audioRef = useRef(null); // <audio> da voz ElevenLabs
+  const audioAbortRef = useRef(null);
+  const speechChainRef = useRef(Promise.resolve()); // fila ordenada de frases
+  const levelRafRef = useRef(null);
+  const elevenWarnedRef = useRef(false);
 
   // --- Conversa -----------------------------------------------------------
 
@@ -154,6 +161,11 @@ export const MiCallProvider = ({ children }) => {
     speechQueueRef.current = 0;
     spokenTextRef.current = '';
     if (streamSpeechRef.current) streamSpeechRef.current.cancelled = true;
+    try { audioAbortRef.current?.abort(); } catch { /* já abortado */ }
+    if (audioRef.current) {
+      try { audioRef.current.pause(); audioRef.current.removeAttribute('src'); } catch { /* ignore */ }
+    }
+    setAudioLevel(0);
     try { window.speechSynthesis?.cancel(); } catch { /* sem síntese */ }
   }, []);
 
@@ -215,17 +227,102 @@ export const MiCallProvider = ({ children }) => {
     }
   }, []);
 
-  // Enfileira uma frase no TTS sem cancelar as anteriores: é assim que a
-  // resposta do streaming é falada frase a frase, com baixa latência.
-  // SPEECH_ENDED só dispara quando a fila esvazia E o stream terminou.
-  const enqueueSentence = useCallback((sentence) => {
-    const spoken = String(sentence || '').trim();
-    if (!spoken || !caps.synthesis) return;
+  // Fala uma frase com a voz do navegador (reserva).
+  const speakBrowser = useCallback((spoken, id, finish) => {
+    if (!caps.synthesis) { finish(); return; }
     const utterance = new SpeechSynthesisUtterance(spoken);
     utterance.lang = 'pt-BR';
     const voicePtBr = pickPtBrVoice(window.speechSynthesis.getVoices?.() || []);
     if (voicePtBr) utterance.voice = voicePtBr;
     utterance.rate = 1.02;
+    utterance.onend = finish;
+    utterance.onerror = finish;
+    if (utteranceIdRef.current !== id) { finish(); return; }
+    window.speechSynthesis.speak(utterance);
+  }, [caps.synthesis]);
+
+  // Fala uma frase na voz da MI (ElevenLabs via backend; a chave nunca
+  // vem para o navegador). Sem chave/sem crédito/falha: mesma frase na
+  // voz do navegador, sem quebrar a chamada. O nível do áudio alimenta
+  // o anel do avatar.
+  const speakElevenLabs = useCallback(async (spoken, id, finish) => {
+    const controller = new AbortController();
+    audioAbortRef.current = controller;
+    let objectUrl = null;
+    try {
+      const res = await fetch(`${API}/mi/voice/tts`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenRef.current}` },
+        body: JSON.stringify({ text: spoken }),
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        let detail = '';
+        try { detail = (await res.json())?.detail || ''; } catch { /* sem corpo */ }
+        throw new Error(detail || `voz indisponível (${res.status})`);
+      }
+      const blob = await res.blob();
+      if (utteranceIdRef.current !== id) { finish(); return; }
+      objectUrl = URL.createObjectURL(blob);
+      const audio = audioRef.current || new Audio();
+      audioRef.current = audio;
+      audio.src = objectUrl;
+      setVoiceProvider('elevenlabs');
+      await new Promise((resolve) => {
+        let settled = false;
+        const done = () => { if (!settled) { settled = true; resolve(); } };
+        audio.onended = done;
+        audio.onerror = done;
+        // Nível aproximado do áudio para o anel do avatar.
+        try {
+          const Ctx = window.AudioContext || window.webkitAudioContext;
+          if (Ctx && !audio._miAnalyser) {
+            const ctx = new Ctx();
+            const source = ctx.createMediaElementSource(audio);
+            const analyser = ctx.createAnalyser();
+            analyser.fftSize = 256;
+            source.connect(analyser); analyser.connect(ctx.destination);
+            audio._miAnalyser = analyser; audio._miCtx = ctx;
+          }
+          const analyser = audio._miAnalyser;
+          if (analyser) {
+            audio._miCtx?.resume?.();
+            const data = new Uint8Array(analyser.frequencyBinCount);
+            const tick = () => {
+              if (audio.paused || audio.ended) { setAudioLevel(0); return; }
+              analyser.getByteTimeDomainData(data);
+              let sum = 0;
+              for (let i = 0; i < data.length; i += 1) { const v = (data[i] - 128) / 128; sum += v * v; }
+              setAudioLevel(Math.min(1, Math.sqrt(sum / data.length) * 3));
+              levelRafRef.current = requestAnimationFrame(tick);
+            };
+            tick();
+          }
+        } catch { /* sem analisador: anel pulsa pelo estado */ }
+        audio.play().catch(done);
+      });
+      setAudioLevel(0);
+      finish();
+    } catch (e) {
+      setAudioLevel(0);
+      if (utteranceIdRef.current !== id || e?.name === 'AbortError') { finish(); return; }
+      setVoiceProvider('browser');
+      if (!elevenWarnedRef.current) {
+        elevenWarnedRef.current = true;
+        toast.info(`Voz da MI indisponível (${e.message || 'falha'}); usando a voz do navegador.`);
+      }
+      speakBrowser(spoken, id, finish);
+    } finally {
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    }
+  }, [speakBrowser]);
+
+  // Enfileira uma frase sem cancelar as anteriores: é assim que a
+  // resposta do streaming é falada frase a frase, com baixa latência.
+  // SPEECH_ENDED só dispara quando a fila esvazia E o stream terminou.
+  const enqueueSentence = useCallback((sentence) => {
+    const spoken = String(sentence || '').trim();
+    if (!spoken) return;
     spokenTextRef.current = `${spokenTextRef.current} ${spoken}`.trim();
     const id = utteranceIdRef.current;
     speechQueueRef.current += 1;
@@ -238,25 +335,23 @@ export const MiCallProvider = ({ children }) => {
         dispatchVoiceRef.current?.({ type: 'SPEECH_ENDED' });
       }
     };
-    utterance.onend = finish;
-    utterance.onerror = finish;
-    window.speechSynthesis.speak(utterance);
-  }, [caps.synthesis]);
+    speechChainRef.current = speechChainRef.current
+      .then(() => (utteranceIdRef.current === id
+        ? speakElevenLabs(spoken, id, finish)
+        : finish()))
+      .catch(() => finish());
+  }, [speakElevenLabs]);
 
   const speakText = useCallback((text) => {
     const spoken = summarizeForSpeech(text);
-    if (!spoken || !caps.synthesis) {
-      if (spoken && !caps.synthesis && !synthesisWarnedRef.current) {
-        synthesisWarnedRef.current = true;
-        toast.info('Este navegador não lê respostas em voz alta; a resposta está na tela.');
-      }
+    if (!spoken) {
       dispatchVoiceRef.current?.({ type: 'SPEECH_ENDED' });
       return;
     }
     // Primeira frase do streaming já entra na fila; as seguintes são
     // enfileiradas pelo streaming. Fora do streaming, fala o resumo.
     enqueueSentence(spoken);
-  }, [caps.synthesis, enqueueSentence]);
+  }, [enqueueSentence]);
 
   // --- Envio da fala: mesmo streaming do chat, TTS por frases, fallback ---
 
@@ -275,9 +370,12 @@ export const MiCallProvider = ({ children }) => {
           const { data: list } = await axios.get(`${API}/mi/conversations/${p.conversation_id}/messages`, {
             headers: { Authorization: `Bearer ${tokenRef.current}` },
           });
-          // Pronto só quando a resposta já foi gravada depois da pergunta.
-          const last = list[list.length - 1];
-          if (last?.role === 'assistant') return { conversation_id: p.conversation_id, message: last };
+          // Pronto só com a resposta final (a confirmação prévia da
+          // frente 1 entra antes e não conta como conclusão).
+          const finals = list.filter((m) => m.role === 'assistant'
+            && m.kind !== 'confirmation');
+          const last = finals[finals.length - 1];
+          if (last) return { conversation_id: p.conversation_id, message: last };
         }
         if (p?.status === 'error' || p?.status === 'cancelled') {
           const err = new Error(p.label || 'A MI não conseguiu concluir.');
@@ -304,7 +402,7 @@ export const MiCallProvider = ({ children }) => {
     };
   }, [adoptConversation, appendCallMessage, emitMessage]);
 
-  const tryStreamVoiceChat = useCallback(async (msg, requestId) => {
+  const tryStreamVoiceChat = useCallback(async (msg, requestId, hooks = {}) => {
     let response;
     try {
       response = await fetch(`${API}/mi/chat/stream`, {
@@ -337,13 +435,23 @@ export const MiCallProvider = ({ children }) => {
         if (!dataLine) continue;
         const data = JSON.parse(dataLine.slice(5).trim());
         const event = eventLine ? eventLine.slice(6).trim() : '';
-        if (event === 'text.delta') {
+        if (event === 'task.confirmation' || event === 'task.steering') {
+          // Frente 1: confirmação de entendimento chega antes de
+          // qualquer ferramenta — fala na hora e libera a conversa; a
+          // tarefa segue em segundo plano e avisa ao terminar.
+          if (data.message) {
+            appendCallMessage(data.message);
+            emitMessage(data.message,
+              data.conversation_id || conversationIdRef.current);
+          }
+          hooks.onConfirmation?.(data);
+        } else if (event === 'text.delta') {
           setStreamText((prev) => prev + (data.text || ''));
           // Voz: fala frase a frase conforme o texto chega (baixa
           // latência), sem esperar a resposta inteira.
           const stream = streamSpeechRef.current;
           const voiceStatus = voiceRef.current.status;
-          if (stream && !stream.cancelled && caps.synthesis
+          if (stream && !stream.cancelled && !stream.background
             && (voiceStatus === VOICE_STATUS.THINKING
               || voiceStatus === VOICE_STATUS.SPEAKING)) {
             stream.buffer += data.text || '';
@@ -380,39 +488,89 @@ export const MiCallProvider = ({ children }) => {
       completed = await recoverRun(requestId);
     }
     return completeExchange(completed);
-  }, [caps.synthesis, enqueueSentence, recoverRun, completeExchange]);
+  }, [caps.synthesis, enqueueSentence, recoverRun, completeExchange,
+    appendCallMessage, emitMessage]);
 
+  // Frente 1: falar de novo nunca espera a tarefa anterior (nem envio
+  // digitado). Tarefa confirma na hora ("Entendi. Vou...") e segue em
+  // segundo plano; a conversa libera e, ao terminar, a MI avisa falando.
+  // Pergunta simples segue o caminho direto de sempre.
   const sendVoiceMessage = useCallback(async (text) => {
     const msg = String(text || '').trim();
-    if (!msg || sendingRef.current) return null;
+    if (!msg) return null;
     const requestId = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
     currentRequestIdRef.current = requestId;
     sendingRef.current = true;
     setVoiceSending(true);
-    setStreamText('');
-    const userMessage = { id: `tmp-${Date.now()}`, role: 'user', content: msg };
+    const userMessage = { id: `tmp-${requestId}`, role: 'user', content: msg };
     appendCallMessage(userMessage);
     emitMessage(userMessage, conversationIdRef.current);
-    try {
-      // Streaming completo; fallback para /mi/chat apenas se a conexão de
-      // streaming nem abrir (mesma regra do envio digitado).
-      const streamed = await tryStreamVoiceChat(msg, requestId);
-      if (streamed) return streamed;
-      const res = await axios.post(`${API}/mi/chat`, {
-        message: msg, conversation_id: conversationIdRef.current, request_id: requestId, attachments: [],
-      }, { headers: { Authorization: `Bearer ${tokenRef.current}` } });
-      return completeExchange({ conversation_id: res.data.conversation_id, message: res.data.message });
-    } catch (e) {
-      const detail = e?.response?.data?.detail || e?.message || 'Erro ao falar com a Mi';
-      toast.error(detail);
-      return null;
-    } finally {
-      sendingRef.current = false;
-      setVoiceSending(false);
-      setStreamText('');
-      currentRequestIdRef.current = null;
-    }
-  }, [appendCallMessage, emitMessage, tryStreamVoiceChat, completeExchange]);
+    let detached = false;
+    let resolveEarly;
+    const early = new Promise((resolve) => { resolveEarly = resolve; });
+    const run = (async () => {
+      try {
+        const streamed = await tryStreamVoiceChat(msg, requestId, {
+          onConfirmation: (data) => {
+            detached = true;
+            const stream = streamSpeechRef.current;
+            if (stream) {
+              stream.background = true; // delta não fala por cima
+              stream.finished = true;
+            }
+            setVoiceSending(false);
+            resolveEarly(data);
+          },
+        });
+        const result = streamed || completeExchange(await (async () => {
+          const res = await axios.post(`${API}/mi/chat`, {
+            message: msg, conversation_id: conversationIdRef.current,
+            request_id: requestId, attachments: [],
+          }, { headers: { Authorization: `Bearer ${tokenRef.current}` } });
+          return { conversation_id: res.data.conversation_id,
+                   message: res.data.message };
+        })());
+        if (detached && result?.content && callOpenRef.current) {
+          // Aviso de conclusão da tarefa em segundo plano.
+          const pending = (result.actions || [])
+            .some((a) => a.status === 'pending');
+          const notice = pending
+            ? `Terminei e há uma ação aguardando sua confirmação na tela. ${result.content}`
+            : `Terminei. ${result.content}`;
+          const { sentences } = splitSpeechSentences(notice, { flush: true });
+          if (sentences.length) {
+            streamSpeechRef.current = { buffer: '', spoken: sentences.length,
+              finished: true, cancelled: false, background: true };
+            if (voiceRef.current.status === VOICE_STATUS.LISTENING
+              || voiceRef.current.status === VOICE_STATUS.THINKING) {
+              dispatchVoiceRef.current?.({ type: 'RESPONSE', text: sentences[0] });
+              sentences.slice(1).forEach((sentence) => enqueueSentence(sentence));
+            } else {
+              sentences.forEach((sentence) => enqueueSentence(sentence));
+            }
+          }
+        }
+        return result;
+      } catch (e) {
+        const detail = e?.response?.data?.detail || e?.message || 'Erro ao falar com a Mi';
+        toast.error(detail);
+        return null;
+      } finally {
+        sendingRef.current = false;
+        if (!detached) setVoiceSending(false);
+        if (currentRequestIdRef.current === requestId) {
+          currentRequestIdRef.current = null;
+        }
+      }
+    })();
+    const first = await Promise.race([
+      run,
+      early.then((data) => ({ content: data.text || '', actions: [],
+        background: true, task_id: data.task_id || requestId })),
+    ]);
+    return first;
+  }, [appendCallMessage, emitMessage, tryStreamVoiceChat, completeExchange,
+    caps.synthesis, enqueueSentence]);
 
   const dispatchVoice = useCallback((action) => {
     const { state: next, effects } = voiceReducer(voiceRef.current, action);
@@ -425,13 +583,10 @@ export const MiCallProvider = ({ children }) => {
       else if (effect.type === 'speak') speakText(effect.text);
       else if (effect.type === 'send') {
         (async () => {
-          // Barge-in durante o streaming anterior (ou envio digitado na
-          // tela da MI): espera terminar para não perder o comando falado
-          // por cima nem duplicar envio.
-          for (let i = 0; i < 240 && (sendingRef.current || typedBusyRef.current); i += 1) {
-            await new Promise((r) => setTimeout(r, 500));
-          }
-          if (!callOpenRef.current) return; // encerrou enquanto esperava
+          // Frente 1: nova fala NÃO espera tarefa/envio anterior — o
+          // backend encaixa como complemento, tarefa paralela ou
+          // resposta rápida, e a confirmação é falada na hora.
+          if (!callOpenRef.current) return;
           streamSpeechRef.current = { buffer: '', spoken: 0, finished: false, cancelled: false };
           const result = await sendVoiceMessage(effect.text);
           const stream = streamSpeechRef.current;
@@ -524,7 +679,8 @@ export const MiCallProvider = ({ children }) => {
 
   // A tela da MI avisa quando há envio digitado em andamento, para a fala
   // (barge-in) esperar em vez de duplicar envio.
-  const setTypedBusy = useCallback((busy) => { typedBusyRef.current = Boolean(busy); }, []);
+  // Compatibilidade: envio digitado não bloqueia mais a fala.
+  const setTypedBusy = useCallback(() => { typedBusyRef.current = false; }, []);
 
   // Sair da tela da MI com chamada ativa vira miniplayer automaticamente;
   // navegar entre páginas nunca encerra a chamada.
@@ -574,6 +730,8 @@ export const MiCallProvider = ({ children }) => {
     conversationId,
     voiceSending,
     streamText,
+    audioLevel,
+    voiceProvider,
     startCall,
     endCall,
     expandCall,
@@ -593,6 +751,8 @@ export const MiCallProvider = ({ children }) => {
         <VoiceCall
           voice={voice}
           caps={caps}
+          audioLevel={audioLevel}
+          voiceProvider={voiceProvider}
           messages={callMessages}
           minimized={minimized}
           startedAt={startedAt}

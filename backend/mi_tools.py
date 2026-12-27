@@ -173,7 +173,10 @@ async def buscar_roteiros(ctx, a):
             continue
         out.append({"id": r.get("id"), "nome": r.get("name"), "data": d, "tecnico": r.get("technician"),
                     "status": r.get("status"), "distancia": r.get("total_distance"), "duracao": r.get("total_duration"),
-                    "os": [f"{o.get('os_number')} ({o.get('stop_status') or 'pendente'})" for o in orders]})
+                    # Já traz cliente/bairro de cada parada: evita rodadas extras de obter_roteiro/obter_os.
+                    "os": [" · ".join(str(x) for x in (
+                        o.get("os_number"), o.get("customer_name"), o.get("neighborhood"), o.get("city"),
+                        o.get("stop_status") or "pendente") if x) for o in orders]})
     lim = min(int(a.get("limite") or 20), 50)
     return {"total_encontrado": len(out), "roteiros": out[:lim]}
 

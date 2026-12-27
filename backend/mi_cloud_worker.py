@@ -22,7 +22,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 import mi_artifacts
 import mi_browser_tools as browser_tools
@@ -574,6 +574,19 @@ class CloudWorker:
         domains = metadata.get("domains") or task.get("domains") or []
         user_email = run.get("user_email") or task.get("user_email")
         opt_in = await mi_cloud.get_session_opt_in(self.mongo_db, user_email)
+        # Frente 3: Telecontrol na nuvem só com sessão autorizada.
+        # Forçado nuvem sem opt-in pausa pedindo login/autorização —
+        # nunca guarda sessão nem preenche credencial sem consentimento.
+        if mi_cloud.classify_domains(domains)["telecontrol"] and not opt_in:
+            await self._finish(
+                run, task, "paused",
+                "Telecontrol na nuvem precisa da sua autorização de "
+                "sessão (Ferramentas → Navegador da MI → Autorizar "
+                "sessão em nuvem) ou roda no seu PC, onde já está "
+                "logado. A tarefa pausou sem guardar nenhuma sessão; "
+                "autorize e clique em 'Continuar de onde parou', ou "
+                "peça de novo para executar no PC.")
+            return
         work_dir = Path(tempfile.mkdtemp(prefix=f"mi-cloud-{task_id[:8]}-",
                                          dir=str(self._ensure(self.work_base))))
         profile_dir = (mi_cloud.profile_dir_for(user_email, self.profile_base)
@@ -582,9 +595,18 @@ class CloudWorker:
         driver = None
         try:
             await self._materialize_uploads(metadata, user_email, upload_dir)
-            await self._log(task_id, "Navegador em nuvem assumiu a tarefa.",
-                            fields={"status": "running", "claimed_at": _iso(),
-                                    "executor": "cloud"})
+            await self._log(
+                task_id,
+                "Navegador da MI (nuvem) assumiu a tarefa"
+                + (" com a sessão que você autorizou." if opt_in else
+                   " com perfil temporário (apagado ao final; nenhuma "
+                   "sessão fica guardada)."),
+                fields={"status": "running", "claimed_at": _iso(),
+                        "executor": "cloud", "executor_label":
+                        mi_cloud.executor_label("cloud"),
+                        "warning": None, "queued_reason": None,
+                        "profile_mode": "persistent" if opt_in
+                        else "ephemeral"})
             driver = await asyncio.to_thread(
                 self.driver_factory, domains=domains, profile_dir=profile_dir,
                 download_dir=download_dir, upload_dir=upload_dir)
@@ -890,9 +912,19 @@ class CloudWorker:
     async def serve_forever(self, poll_seconds: float = 5.0):
         logger.info("MI cloud worker %s iniciado (concorrência %s)",
                     WORKER_ID, mi_cloud.max_concurrent())
+        last_heartbeat = 0.0
         while True:
             HEALTH_FILE.write_text(_iso())
             try:
+                # Heartbeat no Mongo: o backend mostra worker online/
+                # offline na tela e no status (GET /api/mi/cloud-profile).
+                if time.monotonic() - last_heartbeat >= 15:
+                    await mi_cloud.record_worker_heartbeat(
+                        self.mongo_db, WORKER_ID)
+                    last_heartbeat = time.monotonic()
+                # Encerrar sessões/apagar perfil pedidos pela tela.
+                await mi_cloud.process_profile_clear_commands(
+                    self.mongo_db, self.profile_base)
                 await self.fire_due_schedules()
                 worked = await self.run_once()
             except Exception:

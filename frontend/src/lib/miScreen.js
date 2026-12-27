@@ -238,3 +238,77 @@ export function pushState({ status, permission, subscribed, supported }) {
   return { mode: 'off', canEnable: true,
     label: 'Ative para receber avisos da MI neste aparelho mesmo com a tela fechada (desktop e celular).' };
 }
+
+// --- Frente 1: confirmação + tarefas paralelas ------------------------------
+// O composer NUNCA trava com tarefa rodando: nova mensagem sempre pode
+// ser enviada (o backend decide steering/paralela/pergunta rápida).
+export const composerEnabled = () => true;
+
+// Executor do cartão (frente 2): "cloud" = navegador da MI no servidor
+// (padrão p/ celular/site público), "pc" = sessão logada do usuário
+// (WhatsApp sempre, Telecontrol sem opt-in, pedido explícito).
+export function executorLabel(task) {
+  const executor = String(task?.executor || '').toLowerCase();
+  if (executor === 'cloud') return 'executando no navegador da MI';
+  if (executor === 'pc' || executor === 'local') return 'executando no seu PC';
+  return 'executando no servidor da MI';
+}
+
+// Estado da sessão em nuvem p/ a tela (frente 3): opt-in desligado por
+// padrão; sem autorização o perfil é efêmero (apagado ao fim da tarefa).
+export function cloudSessionState(status) {
+  if (!status) return { mode: 'loading', canAuthorize: false,
+    label: 'Consultando o navegador da MI…' };
+  if (!status.cloud_enabled) return { mode: 'disabled', canAuthorize: false,
+    label: 'Navegador da MI desligado no servidor (falta ligar o worker — ver backend/MI_NUVEM_DEPLOY.md). Tarefas de nuvem ficam enfileiradas com aviso, nunca caem para o seu celular.' };
+  if (!status.worker_online) return { mode: 'worker_offline', canAuthorize: true,
+    label: 'Worker do navegador da MI sem sinal de vida: tarefas de nuvem ficam enfileiradas e rodam quando ele voltar.' };
+  if (status.session_opt_in) return { mode: 'opt_in', canAuthorize: false,
+    label: 'Sessão em nuvem autorizada: Telecontrol pode rodar no navegador da MI com o perfil guardado. Você pode encerrar sessões/apagar o perfil ou revogar a autorização a qualquer momento.' };
+  return { mode: 'ephemeral', canAuthorize: true,
+    label: 'Sem autorização de sessão: cada tarefa usa perfil temporário, apagado ao final. Telecontrol continua no seu PC; autorize só se quiser a sessão guardada na nuvem.' };
+}
+
+// Botões do cartão de cada tarefa (chat paralelo ou navegador).
+export function taskCardButtons(task) {
+  const status = String(task?.status || '').toLowerCase();
+  const isChat = (task?.kind || 'chat') === 'chat';
+  const needsApproval = Boolean(task?.needs_approval)
+    || status === 'awaiting_safety_approval'
+    || status === 'awaiting_approval';
+  return {
+    pause: isChat && ['running', 'queued'].includes(status),
+    resume: isChat && status === 'paused',
+    continue: !isChat && (status === 'paused' || status === 'waiting_user'
+      || Boolean(task?.resumable)) && !needsApproval,
+    approve: needsApproval,
+    deny: needsApproval,
+    finish: isActiveTask(task) || needsApproval,
+  };
+}
+
+// Linha de status do cartão: status + etapa + fila + executor.
+export function taskCardMeta(task) {
+  const parts = [taskStatusLabel(task)];
+  if (task?.status === 'queued' && task?.queue_position) {
+    parts.push(`posição ${task.queue_position} na fila`);
+  }
+  if (task?.label && task.label !== taskStatusLabel(task)) {
+    parts.push(task.label);
+  } else if (task?.checkpoint?.progress) {
+    parts.push(task.checkpoint.progress);
+  }
+  parts.push(executorLabel(task));
+  if (task?.steering_pending) {
+    parts.push(`${task.steering_pending} complemento(s) a incorporar`);
+  }
+  return parts.filter(Boolean).join(' · ');
+}
+
+// Aprovações pendentes de um cartão, sempre com a tarefa dona.
+export function taskApprovals(task) {
+  return (task?.approvals || [])
+    .filter(a => a && (a.status === 'pending' || !a.status))
+    .map(a => ({ ...a, task_id: a.task_id || task.id,
+                 task_title: a.task_title || task.title || task.summary }));
+}

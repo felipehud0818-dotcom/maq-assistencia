@@ -588,6 +588,18 @@ async def api_version():
         "mi_persistent_browser": True,
         "mi_task_checkpoint": True,
         "mi_min_agent_version": "2.3.0",
+        # Frente 2: navegador da MI (nuvem). Heartbeat do worker e
+        # opt-in por usuário em GET /api/mi/cloud-profile.
+        "mi_cloud_browser_enabled": os.environ.get(
+            "MI_CLOUD_BROWSER_ENABLED", "").strip().lower() in (
+                "1", "true", "yes", "on", "sim"),
+        "mi_cloud_max_concurrent": os.environ.get(
+            "MI_CLOUD_MAX_CONCURRENT", "2"),
+        # Voz da MI (ElevenLabs): só flags, nunca a chave.
+        "mi_voice_elevenlabs_configured": bool(
+            (os.environ.get("ELEVENLABS_API_KEY") or "").strip()),
+        "mi_voice_id": (os.environ.get("ELEVENLABS_VOICE_ID")
+                        or "q0vgg5DmHqcp0MWgaYsu").strip(),
     }
 
 

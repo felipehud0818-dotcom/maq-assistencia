@@ -411,20 +411,24 @@ def test_task_status_list_and_push_dedupe(monkeypatch):
 def test_pc_offline_task_queues_and_cloud_fallback(monkeypatch):
     import mi_cloud
     mongo = Mongo()
-    # Sem nuvem e PC offline: fila local com motivo claro.
+    # Frente 2: worker desligado e PC offline — enfileira para a nuvem
+    # com aviso do que falta configurar; nunca cai p/ PC/celular.
     monkeypatch.delenv("MI_CLOUD_BROWSER_ENABLED", raising=False)
     queued = run(mi_cloud.queue_browser_task(
         mongo, {"email": EMAIL}, "Consultar site",
-        ["example.com"], conversation_id="c1"))
-    assert queued["executor"] == "local"
+        ["example.com"], conversation_id="c1", origin="mobile"))
+    assert queued["executor"] == "cloud"
+    assert queued["executor_card"] == "cloud"
     assert queued["background"] is True
-    assert "fila" in queued["queued_reason"]
+    assert "MI_CLOUD_BROWSER_ENABLED" in queued["queued_reason"]
     assert mongo["mi_edge_tasks"].docs[0]["status"] == "queued"
-    # Com nuvem ligada: cai para nuvem mesmo com PC desligado.
+    assert mongo["mi_edge_tasks"].docs[0]["source"] == "cloud_agent"
+    # Com nuvem ligada e worker vivo: nuvem mesmo com PC desligado.
     monkeypatch.setenv("MI_CLOUD_BROWSER_ENABLED", "true")
+    run(mi_cloud.record_worker_heartbeat(mongo, "cloud-test"))
     queued = run(mi_cloud.queue_browser_task(
         mongo, {"email": EMAIL}, "Consultar site",
-        ["example.com"], conversation_id="c1"))
+        ["example.com"], conversation_id="c1", origin="mobile"))
     assert queued["executor"] == "cloud"
     assert queued["queued_reason"] is None
 

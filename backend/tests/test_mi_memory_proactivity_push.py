@@ -302,7 +302,7 @@ def test_intencao_e_reasoning_por_complexidade():
     assert listing["intent"] == "memoria_listar"
     data = mi_intent.classify("quantas OSs Hisense estão pendentes hoje?")
     assert data["intent"] == "consulta_dados"
-    assert data["reasoning_effort"] == "medium"
+    assert data["reasoning_effort"] == "low"
     complex_task = mi_intent.classify(
         "Faça um levantamento completo: confira as OSs pendentes, o "
         "estoque de peças e o financeiro da semana; compare com os "
@@ -310,7 +310,7 @@ def test_intencao_e_reasoning_por_complexidade():
         "clientes aguardando retorno, além disso monte a recomendação "
         "final para a equipe inteira amanhã cedo?")
     assert complex_task["complexity"] == 3
-    assert complex_task["reasoning_effort"] == "high"
+    assert complex_task["reasoning_effort"] == "medium"
     assert "subagentes" in complex_task["groups"]
     vague = mi_intent.classify("faz isso aí")
     assert vague["ambiguous"] and vague["clarification"]
@@ -393,7 +393,7 @@ def test_chat_completo_recebe_memoria_e_reasoning(monkeypatch):
     assert "Memória persistente da MI" in prompt
     assert "Sempre responda de forma curta" in prompt
     assert "TEM memória permanente" in captured["instructions"]
-    assert captured["kwargs"]["reasoning_effort"] == "medium"
+    assert captured["kwargs"]["reasoning_effort"] == "low"
 
 
 def test_chat_lista_regras_de_verdade_sem_modelo(monkeypatch):

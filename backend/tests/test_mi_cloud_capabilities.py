@@ -72,14 +72,19 @@ OBS = {
 def test_choose_executor_matrix():
     assert mi_cloud.choose_executor(
         "auto", local_online=False, cloud_available=True)["executor"] == "cloud"
-    assert mi_cloud.choose_executor(
-        "auto", local_online=True, cloud_available=False)["executor"] == "local"
-    assert mi_cloud.choose_executor(
-        "auto", local_online=False, cloud_available=False)["executor"] == "local"
+    # Frente 2: nuvem indisponível NÃO cai para o PC — enfileira p/ a
+    # nuvem com aviso do que falta configurar.
+    for kwargs in ({"local_online": True}, {"local_online": False}):
+        decision = mi_cloud.choose_executor(
+            "auto", cloud_available=False, **kwargs)
+        assert decision["executor"] == "cloud"
+        assert decision["executor_card"] == "cloud"
+        assert "MI_CLOUD_BROWSER_ENABLED" in decision["warning"]
     assert mi_cloud.choose_executor(
         "local", local_online=False, cloud_available=True)["executor"] == "local"
-    assert mi_cloud.choose_executor(
-        "cloud", local_online=True, cloud_available=False)["executor"] == "local"
+    decision = mi_cloud.choose_executor(
+        "cloud", local_online=True, cloud_available=False)
+    assert decision["executor"] == "cloud" and decision["warning"]
     assert mi_cloud.choose_executor(
         "auto", has_integration=True, cloud_available=True)["executor"] == "integration"
     with pytest.raises(ValueError):

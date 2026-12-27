@@ -606,9 +606,12 @@ def test_stream_cancel_interrupts_model(monkeypatch):
     assert failed and failed[0]["cancelled"] is True
     assert "error" in types_of(events)
     assert state["cancelled"] is True
-    # No assistant reply was persisted for the cancelled run.
-    assert [m for m in mongo["mi_messages"].docs
-            if m.get("role") == "assistant"] == []
+    # Frente 1: a confirmação prévia fica no histórico (o usuário a
+    # viu), mas nenhuma resposta final da execução cancelada é gravada.
+    assistant = [m for m in mongo["mi_messages"].docs
+                 if m.get("role") == "assistant"]
+    assert [m.get("kind") for m in assistant] == ["confirmation"]
+    assert assistant[0]["content"].startswith("Entendi.")
     progress = mongo["mi_progress"].docs[0]
     assert progress["status"] == "cancelled"
 
@@ -682,8 +685,11 @@ def test_stream_client_disconnect_keeps_running_in_background(monkeypatch):
                 async for _chunk in resp.aiter_text():
                     pass  # cliente "fechou a aba"
             for _ in range(100):
-                if mongo["mi_messages"].docs and \
-                        mongo["mi_messages"].docs[-1].get("role") == "assistant":
+                # Frente 1: a confirmação entra antes; espera a
+                # resposta final (kind != confirmation).
+                if any(m.get("role") == "assistant"
+                       and m.get("kind") != "confirmation"
+                       for m in mongo["mi_messages"].docs):
                     break
                 await asyncio.sleep(0.05)
 

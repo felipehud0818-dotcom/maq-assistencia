@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Loader2, Maximize2, Mic, Minimize2, PhoneOff, Volume2 } from 'lucide-react';
 import { VOICE_STATUS } from '../../lib/miVoice';
+import { MiAvatar } from './MiAvatar';
 
 // Chamada de voz da MI: tela de chamada, contínua, só termina no botão de encerrar.
 // Componente CONTROLADO pelo MiCallProvider (dono global da chamada):
@@ -88,11 +89,11 @@ const Orb = ({ status, size = 'lg' }) => {
   );
 };
 
-const MiniCall = ({ voice, caps, timer, onExpand, onEnd, inPip, onDragStart }) => (
+const MiniCall = ({ voice, caps, timer, onExpand, onEnd, inPip, onDragStart, audioLevel }) => (
   <div className={`flex items-center gap-3 bg-neutral-950 text-white ${inPip ? 'h-screen w-screen px-4' : 'rounded-2xl border border-white/10 px-3 py-2.5 shadow-2xl cursor-grab active:cursor-grabbing touch-none select-none'}`}
     onPointerDown={inPip ? undefined : onDragStart}
     data-testid="mi-call-mini">
-    <Orb status={voice.status} size="sm" />
+    <MiAvatar size={40} status={voice.status} level={audioLevel} />
     <div className="min-w-0 flex-1">
       <div className="flex items-center gap-2 text-sm font-medium">
         <StatusDot status={voice.status} /> MI · {caps && !caps.recognition ? 'Voz não suportada' : statusLabel(voice.status)}
@@ -112,8 +113,8 @@ const MiniCall = ({ voice, caps, timer, onExpand, onEnd, inPip, onDragStart }) =
 );
 
 export const VoiceCall = ({
-  voice, caps, messages, minimized, startedAt,
-  onMinimize, onExpand, onClose, onRetry, onPipClose,
+  voice, caps, messages, minimized, startedAt, audioLevel = 0,
+  voiceProvider, onMinimize, onExpand, onClose, onRetry, onPipClose,
 }) => {
   const pipOpened = useRef(false);
   const pip = useDocumentPip();
@@ -173,7 +174,7 @@ export const VoiceCall = ({
 
   if (minimized) {
     const mini = (
-      <MiniCall voice={voice} caps={caps} timer={timer} onExpand={expand} onEnd={end}
+      <MiniCall voice={voice} caps={caps} timer={timer} onExpand={expand} onEnd={end} audioLevel={audioLevel}
         inPip={!!pip.win} onDragStart={onMiniDragStart} />
     );
     if (pip.win) return createPortal(mini, pip.win.document.body);
@@ -186,7 +187,7 @@ export const VoiceCall = ({
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex flex-col bg-neutral-950 text-white"
+    <div className="fixed inset-0 z-50 flex flex-col text-white" style={{ background: 'linear-gradient(180deg,#0a1f8f 0%,#06145c 55%,#040b33 100%)' }}
       data-testid="mi-voice-overlay" role="dialog" aria-label="Chamada de voz com a MI">
       <div className="flex items-center justify-between px-5 pt-5">
         <div className="flex items-center gap-2 text-sm text-neutral-300">
@@ -209,11 +210,12 @@ export const VoiceCall = ({
           </div>
         ) : (
           <>
-            <Orb status={voice.status} />
+            <MiAvatar size={208} status={voice.status} level={audioLevel} />
             <div className="space-y-1">
               <p className="text-2xl font-medium tracking-tight" data-testid="mi-voice-overlay-status">{statusLabel(voice.status)}</p>
-              <p className="text-sm text-neutral-400">
+              <p className="text-sm text-blue-100/80">
                 {voice.status === VOICE_STATUS.SPEAKING ? 'Fale por cima para interromper' : 'A chamada continua até você encerrar'}
+                {voiceProvider === 'browser' ? ' · voz do navegador (voz da MI indisponível)' : ''}
               </p>
             </div>
             {voice.interimTranscript && (

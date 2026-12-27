@@ -1,32 +1,71 @@
-"""Cloud browser routing, session opt-in and task queueing for MI.
+"""Navegador em nuvem da MI: roteamento, opt-in de sessão e fila.
 
-Executor preference: API/integration > cloud browser > local PC > user.
-A task targets ``auto`` (default), ``cloud`` or ``local``. With the PC off,
-``auto`` falls back to the cloud when the cloud worker is enabled.
+Frente 2 (padrão nuvem): tarefa pedida pelo celular e site público
+executam no navegador da MI no servidor (worker ``mi_cloud_worker``),
+sem depender do PC do usuário. O PC local só entra quando a tarefa
+precisa da sessão logada dele:
 
-Logged-in cloud sessions are opt-in per user (decision still open with the
-owner): without opt-in every cloud run uses an ephemeral profile that is
-deleted afterwards. With opt-in the profile persists in an isolated
-directory and can be wiped at any time ("encerrar sessões").
+- WhatsApp Web: sempre local (QR code + sessão no PC), mesmo com a
+  nuvem ligada e mesmo se pedirem nuvem;
+- Telecontrol: local enquanto o usuário não autorizar a sessão em
+  nuvem (frente 3); com opt-in ativo, vai para a nuvem;
+- pedido explícito de usar o PC (``target="local"`` ou o texto pede).
 
-Credentials never pass through the model and are never stored here. The
-vault interface below is a documented stub: a real implementation must use
-envelope encryption with the key outside the database and fill credentials
-inside the executor only.
+Worker de nuvem desligado/indisponível NUNCA falha em silêncio e nunca
+cai para o navegador/celular do usuário nem para o PC sem avisar: a
+tarefa fica enfileirada para a nuvem com o aviso do que falta
+configurar e roda sozinha quando o worker subir. PC offline não
+bloqueia tarefa de nuvem.
+
+Frente 3 (sessão logada opt-in): desligado por padrão, por usuário.
+Sem consentimento explícito, todo run em nuvem usa perfil efêmero
+apagado ao final da tarefa. Com opt-in, o perfil persiste em diretório
+isolado por usuário e pode ser encerrado/apagado a qualquer momento
+(botão na tela; o comando vai pelo Mongo para o worker, dono do
+volume de perfis). Senha nunca passa pelo modelo: credencial só pelo
+cofre, com aprovação e conferência de domínio no executor (HQ x
+Hisense pelo nome — ver ``mi_cloud_worker._vault_login``).
+
+Deploy/variáveis: ``backend/MI_NUVEM_DEPLOY.md``.
 """
 from __future__ import annotations
 
 import hashlib
 import os
+import re
 import shutil
+import unicodedata
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Protocol
 
 import mi_orchestrator as orch
 
 TARGETS = {"auto", "cloud", "local"}
+
+WHATSAPP_DOMAINS = ("web.whatsapp.com", "whatsapp.com")
+TELECONTROL_SUFFIX = "telecontrol.com.br"
+
+WORKER_STATUS_COLLECTION = "mi_cloud_worker_status"
+PROFILE_COMMANDS_COLLECTION = "mi_cloud_profile_commands"
+PROFILES_COLLECTION = "mi_cloud_profiles"
+
+CLOUD_DISABLED_WARNING = (
+    "O navegador da MI (nuvem) está desligado no servidor: falta "
+    "MI_CLOUD_BROWSER_ENABLED=true no backend E subir o serviço do "
+    "worker (backend/Dockerfile.mi-cloud-worker / "
+    "docker-compose.mi-cloud.yml — passo a passo em "
+    "backend/MI_NUVEM_DEPLOY.md). A tarefa ficou enfileirada para a "
+    "nuvem e roda sozinha quando o worker subir; ela NÃO foi para o "
+    "seu PC nem para o navegador do seu celular.")
+CLOUD_WORKER_SILENT_WARNING = (
+    "O navegador da MI (nuvem) está habilitado no backend, mas o "
+    "worker não deu sinal de vida recente: confira se o serviço "
+    "mi-cloud-worker está de pé (heartbeat em GET /api/mi/cloud-profile; "
+    "passo a passo em backend/MI_NUVEM_DEPLOY.md). A tarefa ficou "
+    "enfileirada para a nuvem e roda sozinha quando o worker voltar; "
+    "ela NÃO foi para o seu PC nem para o navegador do seu celular.")
 
 
 def _env_bool(name: str, default: bool = False) -> bool:
@@ -55,6 +94,15 @@ def max_concurrent() -> int:
         return 2
 
 
+def max_queued_per_user() -> int:
+    """Teto de tarefas de nuvem ativas por usuário (custo/concorrência)."""
+    try:
+        return max(1, min(50, int(
+            os.getenv("MI_CLOUD_MAX_QUEUED_PER_USER", "10"))))
+    except ValueError:
+        return 10
+
+
 def session_timeout_seconds() -> int:
     try:
         return max(60, min(7200, int(os.getenv("MI_CLOUD_SESSION_TIMEOUT", "1800"))))
@@ -62,37 +110,276 @@ def session_timeout_seconds() -> int:
         return 1800
 
 
-def choose_executor(target: str = "auto", *, local_online: bool = False,
-                    cloud_available: Optional[bool] = None,
-                    has_integration: bool = False) -> Dict[str, Any]:
-    """Decide where a browser task runs. Pure function, unit-tested."""
+def worker_heartbeat_max_age_seconds() -> int:
+    try:
+        return max(30, min(600, int(
+            os.getenv("MI_CLOUD_WORKER_HEARTBEAT_MAX_AGE", "90"))))
+    except ValueError:
+        return 90
+
+
+# ---------------------------------------------------------------------------
+# Classificação de domínios / pedido explícito de PC / rótulos
+# ---------------------------------------------------------------------------
+
+def _fold(text: str) -> str:
+    return "".join(c for c in unicodedata.normalize(
+        "NFKD", str(text or "").lower())
+        if unicodedata.category(c) != "Mn")
+
+
+def _host(domain: str) -> str:
+    host = str(domain or "").strip().lower()
+    host = re.sub(r"^https?://", "", host).split("/")[0].split(":")[0]
+    return host[4:] if host.startswith("www.") else host
+
+
+def domain_kind(domain: str) -> str:
+    """whatsapp | telecontrol | public."""
+    host = _host(domain)
+    if host in WHATSAPP_DOMAINS or host.endswith(".whatsapp.com"):
+        return "whatsapp"
+    if host == TELECONTROL_SUFFIX or host.endswith("." + TELECONTROL_SUFFIX):
+        return "telecontrol"
+    return "public"
+
+
+def classify_domains(domains: List[str]) -> Dict[str, Any]:
+    kinds = {domain_kind(d) for d in domains or [] if str(d).strip()}
+    return {"whatsapp": "whatsapp" in kinds,
+            "telecontrol": "telecontrol" in kinds,
+            "public": "public" in kinds, "kinds": sorted(kinds)}
+
+
+_EXPLICIT_PC = re.compile(
+    r"\b(no|pelo|usando|usa|use|utiliza|utilize|abre|abra|executa|"
+    r"execute|roda|rode|faz|faca)\b[^.]{0,30}\b(meu pc|meu computador|"
+    r"computador local|pc local|chrome do meu|navegador do meu pc|"
+    r"meu chrome)\b|\b(no pc|pelo pc)\b")
+
+
+def explicit_pc_request(text: str) -> bool:
+    return bool(_EXPLICIT_PC.search(_fold(text)))
+
+
+def card_executor(executor: Optional[str]) -> Optional[str]:
+    """Valor do cartão da tarefa (frente 1): ``cloud`` | ``pc`` | None."""
+    value = str(executor or "").lower()
+    if value == "cloud":
+        return "cloud"
+    if value in ("pc", "local"):
+        return "pc"
+    return None
+
+
+def executor_label(executor: Optional[str]) -> str:
+    card = card_executor(executor)
+    if card == "cloud":
+        return "executando no navegador da MI"
+    if card == "pc":
+        return "executando no seu PC"
+    return "executando no servidor da MI"
+
+
+def executor_confirmation_suffix(executor: Optional[str]) -> str:
+    card = card_executor(executor)
+    if card == "cloud":
+        return (" Vou executar no navegador da MI, em segundo plano — "
+                "não depende do seu PC nem do seu celular.")
+    if card == "pc":
+        return (" Vou executar no seu PC, onde a sessão já está "
+                "logada.")
+    return ""
+
+
+# ---------------------------------------------------------------------------
+# Decisão de roteamento (pura, testável)
+# ---------------------------------------------------------------------------
+
+def decide_route(domains: Optional[List[str]] = None, *,
+                 target: str = "auto", text: str = "",
+                 origin: str = "chat", session_opt_in: bool = False,
+                 cloud_available: bool = False,
+                 cloud_warning: Optional[str] = None,
+                 local_online: bool = False,
+                 has_integration: bool = False) -> Dict[str, Any]:
+    """Onde a tarefa de navegador executa.
+
+    Devolve ``executor`` interno (``cloud``/``local``/``integration``),
+    ``executor_card`` (``cloud``/``pc``), ``reason`` e, quando a nuvem
+    está indisponível, ``warning``/``queued_reason`` com o que falta
+    configurar — a tarefa fica enfileirada para a nuvem, nunca cai
+    para o PC/celular em silêncio.
+    """
     target = str(target or "auto").lower()
     if target not in TARGETS:
         raise ValueError("Alvo inválido: use auto, cloud ou local.")
+    kinds = classify_domains(domains or [])
+
+    def result(executor, reason, warning=None, **extra):
+        return {"executor": executor,
+                "executor_card": card_executor(executor),
+                "executor_label": executor_label(executor),
+                "reason": reason, "warning": warning,
+                "queued_reason": warning, "origin": origin, **extra}
+
+    if has_integration and target == "auto" and not kinds["whatsapp"]:
+        return result("integration",
+                      "Existe integração/API para esta tarefa; tela é "
+                      "o último recurso.")
+    # WhatsApp Web: sempre PC local, mesmo com nuvem ligada/pedida.
+    if kinds["whatsapp"]:
+        return result("local",
+                      "WhatsApp Web roda só no seu PC (QR code e sessão "
+                      "logada no computador do usuário), mesmo com o "
+                      "navegador da MI ligado.")
+    # Pedido explícito de PC vence o padrão nuvem.
+    if target == "local" or explicit_pc_request(text):
+        return result("local",
+                      "Você pediu para usar o seu PC." if local_online
+                      else "Você pediu o seu PC; a tarefa aguarda ele "
+                           "conectar (não vai para a nuvem sem você "
+                           "pedir).")
+    # Telecontrol: nuvem só com opt-in de sessão; sem opt-in, PC local.
+    # Forçado nuvem sem opt-in: perfil efêmero e pausa pedindo
+    # login/autorização (o worker pausa, nunca guarda sessão).
+    if kinds["telecontrol"] and not session_opt_in and target != "cloud":
+        return result("local",
+                      "Telecontrol usa a sessão logada do seu PC; a "
+                      "sessão em nuvem só entra com a sua autorização "
+                      "(Ferramentas → Navegador da MI).")
+    forced_cloud_no_optin = bool(
+        kinds["telecontrol"] and not session_opt_in and target == "cloud")
+    # Padrão (celular/site público/Telecontrol com opt-in): nuvem.
+    if cloud_available:
+        reason = ("Executando no navegador da MI (nuvem), em segundo "
+                  "plano — não depende do seu PC.")
+        if kinds["telecontrol"] and session_opt_in:
+            reason = ("Telecontrol no navegador da MI com a sessão em "
+                      "nuvem que você autorizou.")
+        if forced_cloud_no_optin:
+            reason = ("Telecontrol forçado para a nuvem sem sessão "
+                      "autorizada: perfil efêmero, e a tarefa pausa "
+                      "pedindo login/autorização — nada fica guardado.")
+        return result("cloud", reason,
+                      login_pause_expected=forced_cloud_no_optin)
+    warning = cloud_warning or CLOUD_DISABLED_WARNING
+    return result("cloud",
+                  "Tarefa enfileirada para o navegador da MI (nuvem).",
+                  warning=warning,
+                  login_pause_expected=forced_cloud_no_optin)
+
+
+def choose_executor(target: str = "auto", *, local_online: bool = False,
+                    cloud_available: Optional[bool] = None,
+                    has_integration: bool = False,
+                    domains: Optional[List[str]] = None, text: str = "",
+                    origin: str = "chat",
+                    session_opt_in: bool = False) -> Dict[str, Any]:
+    """Compat: decisão de roteamento (frente 2 muda o padrão p/ nuvem).
+
+    Antes, nuvem desligada caía para o PC; agora a tarefa de nuvem
+    fica enfileirada com aviso claro do que falta configurar.
+    """
     if cloud_available is None:
         cloud_available = cloud_enabled()
-    if has_integration and target == "auto":
-        return {"executor": "integration",
-                "reason": "Existe integração/API para esta tarefa; tela é o último recurso."}
-    if target == "local":
-        return {"executor": "local",
-                "reason": "Usuário pediu o computador local." if local_online
-                else "Usuário pediu o computador local; aguardará o PC conectar."}
-    if target == "cloud":
-        if cloud_available:
-            return {"executor": "cloud", "reason": "Usuário pediu o navegador em nuvem."}
-        return {"executor": "local",
-                "reason": "Navegador em nuvem desativado; usando o computador local."}
-    # auto: cloud first (works with PC off), local as fallback.
-    if cloud_available:
-        return {"executor": "cloud",
-                "reason": "Navegador em nuvem disponível; roda em segundo plano."}
-    if local_online:
-        return {"executor": "local",
-                "reason": "Nuvem desativada; computador local conectado."}
-    return {"executor": "local",
-            "reason": "Nuvem desativada e PC desconectado; tarefa aguardará na fila."}
+    return decide_route(
+        domains, target=target, text=text, origin=origin,
+        session_opt_in=session_opt_in, cloud_available=cloud_available,
+        local_online=local_online, has_integration=has_integration)
 
+
+_WHATSAPP_TEXT = re.compile(r"\bwhats(app)?\b")
+# Só "telecontrol" prevê PC/nuvem: relatório interno das OSs da
+# Hisense/HQ roda no servidor e não deve prometer navegador.
+_TELECONTROL_TEXT = re.compile(r"\btelecontrol\b")
+_BROWSER_TEXT = re.compile(
+    r"\b(site|portal|navegador|chrome|acesse|acessar|abra|abrir|"
+    r"consulte no|pesquise|busque na internet|na internet|online|"
+    r"https?://|www\.)")
+
+
+def predict_executor(text: str, *, intent: str = "",
+                     background: bool = False,
+                     session_opt_in: bool = False) -> Dict[str, Any]:
+    """Executor previsto p/ confirmação/cartão ANTES de executar.
+
+    Só prevê quando o pedido é claramente de navegador/WhatsApp/
+    Telecontrol; tarefa interna (relatório, OS) fica ``None`` (roda no
+    servidor da MI) em vez de prometer um navegador que não usa.
+    """
+    folded = _fold(text)
+    intent = str(intent or "").lower()
+    if _WHATSAPP_TEXT.search(folded) or intent == "whatsapp":
+        return {"executor": "pc", "reason": "WhatsApp Web é só no seu PC."}
+    if explicit_pc_request(text):
+        return {"executor": "pc", "reason": "Você pediu o seu PC."}
+    if _TELECONTROL_TEXT.search(folded):
+        if session_opt_in:
+            return {"executor": "cloud",
+                    "reason": "Telecontrol com sessão em nuvem autorizada."}
+        return {"executor": "pc",
+                "reason": "Telecontrol usa a sessão logada do seu PC "
+                          "(nuvem só com a sua autorização)."}
+    if intent in ("navegador", "web") or _BROWSER_TEXT.search(folded):
+        return {"executor": "cloud",
+                "reason": "Site público/pedido pelo celular: navegador "
+                          "da MI por padrão."}
+    return {"executor": None, "reason": "Tarefa interna da MI."}
+
+
+# ---------------------------------------------------------------------------
+# Heartbeat/status do worker (backend enxerga se o worker está de pé)
+# ---------------------------------------------------------------------------
+
+async def record_worker_heartbeat(mongo_db, worker_id: str) -> None:
+    now = datetime.now(timezone.utc).isoformat()
+    await mongo_db[WORKER_STATUS_COLLECTION].update_one(
+        {"id": "worker"},
+        {"$set": {"id": "worker", "worker_id": worker_id,
+                  "last_seen": now, "max_concurrent": max_concurrent(),
+                  "session_timeout_seconds": session_timeout_seconds()}},
+        upsert=True)
+
+
+async def worker_status(mongo_db) -> Dict[str, Any]:
+    """enabled (env do backend) x worker_online (heartbeat) x available."""
+    enabled = cloud_enabled()
+    doc = None
+    try:
+        doc = await mongo_db[WORKER_STATUS_COLLECTION].find_one(
+            {"id": "worker"}, {"_id": 0})
+    except Exception:
+        doc = None
+    last_seen = (doc or {}).get("last_seen")
+    online = False
+    age = None
+    if last_seen:
+        try:
+            seen = datetime.fromisoformat(str(last_seen))
+            if seen.tzinfo is None:
+                seen = seen.replace(tzinfo=timezone.utc)
+            age = (datetime.now(timezone.utc) - seen).total_seconds()
+            online = age < worker_heartbeat_max_age_seconds()
+        except ValueError:
+            online = False
+    available = bool(enabled and online)
+    warning = None
+    if not enabled:
+        warning = CLOUD_DISABLED_WARNING
+    elif not online:
+        warning = CLOUD_WORKER_SILENT_WARNING
+    return {"cloud_enabled": enabled, "worker_online": online,
+            "available": available, "last_seen": last_seen,
+            "heartbeat_age_seconds": age, "warning": warning,
+            "max_concurrent": max_concurrent(),
+            "max_queued_per_user": max_queued_per_user(),
+            "session_timeout_seconds": session_timeout_seconds()}
+
+
+# ---------------------------------------------------------------------------
+# Opt-in de sessão logada (frente 3): desligado por padrão, por usuário
+# ---------------------------------------------------------------------------
 
 def profile_dir_for(user_email: str, base: Optional[Path] = None) -> Path:
     digest = hashlib.sha256(str(user_email or "").lower().encode()).hexdigest()[:32]
@@ -100,25 +387,33 @@ def profile_dir_for(user_email: str, base: Optional[Path] = None) -> Path:
 
 
 async def get_session_opt_in(mongo_db, user_email: str) -> bool:
-    doc = await mongo_db["mi_cloud_profiles"].find_one(
+    doc = await mongo_db[PROFILES_COLLECTION].find_one(
         {"user_email": user_email}, {"_id": 0})
     return bool(doc and doc.get("session_opt_in"))
 
 
 async def set_session_opt_in(mongo_db, user_email: str, opt_in: bool) -> Dict[str, Any]:
+    """Consentimento explícito por usuário. Revogar apaga o perfil."""
     now = datetime.now(timezone.utc).isoformat()
-    await mongo_db["mi_cloud_profiles"].update_one(
-        {"user_email": user_email},
-        {"$set": {"user_email": user_email, "session_opt_in": bool(opt_in),
-                  "updated_at": now}},
-        upsert=True)
+    fields: Dict[str, Any] = {"user_email": user_email,
+                              "session_opt_in": bool(opt_in),
+                              "updated_at": now}
+    if opt_in:
+        fields["consent_at"] = now
+    else:
+        fields["revoked_at"] = now
+    await mongo_db[PROFILES_COLLECTION].update_one(
+        {"user_email": user_email}, {"$set": fields}, upsert=True)
+    cleared = None
     if not opt_in:
-        clear_profile(user_email)
-    return {"session_opt_in": bool(opt_in), "updated_at": now}
+        cleared = await request_profile_clear(mongo_db, user_email)
+    return {"session_opt_in": bool(opt_in), "updated_at": now,
+            "consent_at": fields.get("consent_at"),
+            "profile_clear": cleared}
 
 
 def clear_profile(user_email: str, base: Optional[Path] = None) -> bool:
-    """Wipe the persistent cloud profile (encerrar sessões)."""
+    """Apaga o perfil persistente local (encerrar sessões)."""
     path = profile_dir_for(user_email, base)
     if path.exists():
         shutil.rmtree(path, ignore_errors=True)
@@ -126,13 +421,68 @@ def clear_profile(user_email: str, base: Optional[Path] = None) -> bool:
     return False
 
 
-class CredentialVault(Protocol):
-    """Interface for a future credential vault. No implementation ships yet.
+async def request_profile_clear(mongo_db, user_email: str) -> Dict[str, Any]:
+    """Encerrar sessões/apagar perfil, valendo no worker dono do volume.
 
-    A real vault must: encrypt with envelope encryption (key outside the
-    database), scope credentials per user/company/domain, fill them inside
-    the executor only, never expose values to the model or logs, and support
-    revocation. Until then, login/MFA pauses for the user.
+    O backend tenta apagar já (deploy mesmo host) e registra o comando
+    no Mongo; o worker consome e apaga no volume dele. Sem worker de
+    pé, o comando fica pendente e visível no status — nunca some.
+    """
+    local_cleared = clear_profile(user_email)
+    command = {"id": str(uuid.uuid4()), "user_email": user_email,
+               "action": "clear_profile", "status": "pending",
+               "created_at": datetime.now(timezone.utc).isoformat()}
+    await mongo_db[PROFILE_COMMANDS_COLLECTION].insert_one(dict(command))
+    return {"requested": True, "local_cleared": local_cleared,
+            "command_id": command["id"], "status": "pending"}
+
+
+async def process_profile_clear_commands(mongo_db,
+                                         base: Optional[Path] = None) -> int:
+    """Worker: consome comandos de apagar perfil e marca concluído."""
+    done = 0
+    pending = await mongo_db[PROFILE_COMMANDS_COLLECTION].find(
+        {"action": "clear_profile", "status": "pending"},
+        {"_id": 0}).to_list(50)
+    for command in pending:
+        cleared = clear_profile(command.get("user_email") or "", base)
+        await mongo_db[PROFILE_COMMANDS_COLLECTION].update_one(
+            {"id": command["id"]},
+            {"$set": {"status": "done", "profile_existed": cleared,
+                      "done_at": datetime.now(timezone.utc).isoformat()}})
+        done += 1
+    return done
+
+
+async def profile_status(mongo_db, user_email: str) -> Dict[str, Any]:
+    """Status completo p/ tela: worker, opt-in, perfil, pendências."""
+    status = await worker_status(mongo_db)
+    doc = await mongo_db[PROFILES_COLLECTION].find_one(
+        {"user_email": user_email}, {"_id": 0}) or {}
+    opt_in = bool(doc.get("session_opt_in"))
+    pending = await mongo_db[PROFILE_COMMANDS_COLLECTION].find(
+        {"user_email": user_email, "action": "clear_profile",
+         "status": "pending"}, {"_id": 0, "id": 1}).to_list(5)
+    status.update({
+        "session_opt_in": opt_in,
+        "consent_at": doc.get("consent_at"),
+        "revoked_at": doc.get("revoked_at"),
+        "profile_mode": "persistent" if opt_in else "ephemeral",
+        "profile_label": (
+            "Sessão em nuvem autorizada: o perfil fica guardado no "
+            "servidor até você encerrar/apagar." if opt_in else
+            "Sem autorização: cada tarefa usa perfil temporário, "
+            "apagado ao final. Nada de sessão fica guardado."),
+        "profile_clear_pending": bool(pending),
+    })
+    return status
+
+
+class CredentialVault(Protocol):
+    """Senha nunca passa pelo modelo; ver mi_vault (implementação real).
+
+    O preenchimento acontece só no executor, após aprovação e com
+    conferência de domínio; HQ x Hisense escolhidos pelo nome.
     """
 
     async def fill(self, *, user_email: str, domain: str, driver: Any) -> bool:
@@ -159,16 +509,27 @@ async def local_online(mongo_db, user_email: str) -> bool:
     return (datetime.now(timezone.utc) - seen).total_seconds() < 45
 
 
+async def _cloud_active_count(mongo_db, user_email: str) -> int:
+    rows = await mongo_db["mi_edge_tasks"].find(
+        {"user_email": user_email, "source": "cloud_agent",
+         "status": {"$in": ["queued", "running", "paused",
+                            "awaiting_safety_approval", "waiting_user"]}},
+        {"_id": 0, "id": 1}).to_list(max_queued_per_user() + 1)
+    return len(rows)
+
+
 async def queue_browser_task(mongo_db, payload: dict, task: str, domains: list,
                              conversation_id: str = None, max_steps: int = None,
                              target: str = "auto",
-                             upload_artifact_ids: Optional[List[str]] = None) -> Dict[str, Any]:
-    """Queue a browser task on the chosen executor.
+                             upload_artifact_ids: Optional[List[str]] = None,
+                             origin: str = "chat") -> Dict[str, Any]:
+    """Enfileira a tarefa de navegador no executor decidido.
 
-    Returns {"task_id", "run_id", "executor", "reason"}. Local tasks keep the
-    legacy document the Windows agent polls; cloud tasks create an
-    orchestrator run (route browser_cloud) plus a mirror task document the
-    cloud worker and the progress UI share.
+    Padrão nuvem (celular/site público); PC só WhatsApp, Telecontrol
+    sem opt-in ou pedido explícito. Worker desligado: enfileira para a
+    nuvem com ``warning`` claro — nunca falha em silêncio, nunca cai
+    para o PC/celular. Retorna task_id/run_id/executor(+card/label)/
+    reason/warning/queued_reason/background/agent_online.
     """
     import mi_local_agent
     if not task or not task.strip():
@@ -178,34 +539,57 @@ async def queue_browser_task(mongo_db, payload: dict, task: str, domains: list,
                          for d in domains or [] if str(d).strip()})
     if not normalized:
         raise ValueError("A tarefa do navegador precisa informar pelo menos um domínio autorizado.")
+    kinds = classify_domains(normalized)
+    # WhatsApp puro: fluxo dedicado no PC (QR/sessão), mesmo pedindo nuvem.
     if normalized == ["web.whatsapp.com"]:
-        # WhatsApp Web é só no PC local: QR code precisa da janela
-        # visível e a sessão fica no perfil do computador do usuário.
-        import mi_local_agent as _local
-        tid = await _local.queue_whatsapp_task(
+        tid = await mi_local_agent.queue_whatsapp_task(
             mongo_db, payload, {"action": "ler", "term": task.strip()[:200]},
             conversation_id=conversation_id)
         doc = await mongo_db["mi_edge_tasks"].find_one(
             {"id": tid}, {"_id": 0, "run_id": 1})
+        online = await local_online(mongo_db, user_email)
         return {"task_id": tid, "run_id": (doc or {}).get("run_id"),
-                "executor": "local",
-                "reason": "WhatsApp Web roda só no PC local (QR code e "
-                          "sessão no computador do usuário)."}
-    decision = choose_executor(target, local_online=await local_online(mongo_db, user_email))
+                "executor": "local", "executor_card": "pc",
+                "executor_label": executor_label("pc"),
+                "reason": "WhatsApp Web roda só no seu PC (QR code e "
+                          "sessão logada), mesmo com a nuvem ligada.",
+                "warning": None, "background": True,
+                "agent_online": online,
+                "queued_reason": None if online else
+                "Seu PC está offline; a tarefa do WhatsApp fica na fila "
+                "e roda quando ele conectar."}
+    opt_in = await get_session_opt_in(mongo_db, user_email)
+    status = await worker_status(mongo_db)
+    online = await local_online(mongo_db, user_email)
+    decision = decide_route(
+        normalized, target=target, text=task, origin=origin,
+        session_opt_in=opt_in, cloud_available=status["available"],
+        cloud_warning=status["warning"], local_online=online)
     executor = decision["executor"]
     if executor == "local":
         tid = await mi_local_agent.queue_task(
             mongo_db, payload, task, normalized, conversation_id,
             max_steps=max_steps, target=target, executor="local")
         doc = await mongo_db["mi_edge_tasks"].find_one({"id": tid}, {"_id": 0, "run_id": 1})
-        online = await local_online(mongo_db, user_email)
+        queued_reason = None
+        if not online:
+            queued_reason = (
+                "Seu PC está offline; a tarefa fica na fila e roda "
+                "quando ele conectar. " + decision["reason"])
         return {"task_id": tid, "run_id": (doc or {}).get("run_id"),
-                "executor": "local", "reason": decision["reason"],
+                "executor": "local", "executor_card": "pc",
+                "executor_label": executor_label("pc"),
+                "reason": decision["reason"], "warning": None,
                 "background": True, "agent_online": online,
-                "queued_reason": None if online else
-                "PC pareado offline; a tarefa fica na fila e retoma "
-                "sozinha quando ele conectar (nuvem indisponível para "
-                "esta tarefa)."}
+                "queued_reason": queued_reason}
+    # Nuvem (mesmo indisponível: enfileira com aviso, roda ao subir).
+    if await _cloud_active_count(mongo_db, user_email) >= \
+            max_queued_per_user():
+        raise ValueError(
+            f"Você já tem {max_queued_per_user()} tarefas no navegador "
+            "da MI aguardando/rodando (limite "
+            "MI_CLOUD_MAX_QUEUED_PER_USER). Finalize ou aguarde uma "
+            "terminar antes de pedir outra.")
     budget_steps = max(5, min(200, int(max_steps or 60)))
     tid = str(uuid.uuid4())
     orchestrator = orch.Orchestrator(
@@ -216,22 +600,34 @@ async def queue_browser_task(mongo_db, payload: dict, task: str, domains: list,
         budget={"max_steps": budget_steps,
                 "max_seconds": session_timeout_seconds()},
         metadata={"task_id": tid, "domains": normalized, "source": "cloud_agent",
-                  "target": target, "executor": "cloud",
+                  "target": target, "executor": "cloud", "origin": origin,
+                  "session_opt_in": opt_in,
+                  "login_pause_expected":
+                      bool(decision.get("login_pause_expected")),
                   "upload_artifact_ids": list(upload_artifact_ids or [])[:10]})
     now = datetime.now(timezone.utc).isoformat()
+    warning = decision.get("warning")
+    log_text = ("Tarefa enfileirada para o navegador da MI (nuvem). "
+                + (warning or "Roda em segundo plano, sem depender do "
+                              "seu PC."))
     await mongo_db["mi_edge_tasks"].insert_one({
         "id": tid, "user_email": user_email, "task": task.strip()[:4000],
         "status": "queued", "domains": normalized,
-        "log": [{"text": "Tarefa recebida e adicionada à fila do navegador em nuvem.",
-                 "kind": "user", "at": now}],
+        "log": [{"text": log_text, "kind": "user", "at": now}],
         "results": [], "proposed_actions": [], "steps": 0, "page": {},
         "created_at": now, "updated_at": now, "source": "cloud_agent",
         "conversation_id": conversation_id, "device_id": None,
         "run_id": run["id"], "max_steps": budget_steps,
         "action_signatures": [], "cancel_requested": False,
         "target": target, "executor": "cloud", "mode": "hybrid",
+        "origin": origin, "session_opt_in": opt_in,
+        "login_pause_expected": bool(decision.get("login_pause_expected")),
+        "warning": warning, "queued_reason": warning,
+        "executor_label": executor_label("cloud"),
     })
     return {"task_id": tid, "run_id": run["id"], "executor": "cloud",
-            "reason": decision["reason"], "background": True,
-            "agent_online": await local_online(mongo_db, user_email),
-            "queued_reason": None}
+            "executor_card": "cloud",
+            "executor_label": executor_label("cloud"),
+            "reason": decision["reason"], "warning": warning,
+            "background": True, "agent_online": online,
+            "queued_reason": warning}

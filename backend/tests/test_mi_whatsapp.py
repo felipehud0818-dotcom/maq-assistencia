@@ -372,7 +372,7 @@ def test_whatsapp_never_runs_in_cloud(monkeypatch):
         mongo, {"email": EMAIL}, "ler conversas",
         ["web.whatsapp.com"], target="cloud"))
     assert queued["executor"] == "local"
-    assert "só no PC local" in queued["reason"]
+    assert "só no seu PC" in queued["reason"]
     assert mongo["mi_edge_tasks"].docs[0]["kind"] == "whatsapp"
 
 

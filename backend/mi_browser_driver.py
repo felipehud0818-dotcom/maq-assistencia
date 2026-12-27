@@ -376,17 +376,6 @@ class CloudBrowserDriver:
         except Exception:
             pass
 
-    def is_closed(self) -> bool:
-        try:
-            if hasattr(self.page, "is_closed") and self.page.is_closed():
-                return True
-        except Exception:
-            return True
-        try:
-            return not self.context.pages
-        except Exception:
-            return True
-
     @property
     def current_url(self) -> str:
         try:
@@ -463,6 +452,11 @@ class CloudBrowserDriver:
 
     def is_closed(self) -> bool:
         if getattr(self, "_closed", False):
+            return True
+        try:
+            if hasattr(self.page, "is_closed") and self.page.is_closed():
+                return True
+        except Exception:
             return True
         try:
             return not self.context.pages
