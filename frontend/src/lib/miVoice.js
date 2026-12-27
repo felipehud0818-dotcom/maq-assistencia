@@ -355,6 +355,10 @@ export const VOICE_ENDPOINTING = {
   echoWindowMs: 25000,
   // Abaixo disso, transcrição curta é incerta demais para virar turno.
   minConfidence: 0.5,
+  // Interino estável sem final (aparelhos em que a sessão contínua nunca
+  // entrega final): vira turno após este tempo sem mudar, para a MI não
+  // ficar "Ouvindo" para sempre com o usuário já tendo falado.
+  interimStableMs: 1800,
 };
 
 // Similaridade por subsequência de palavras: a transcrição do eco costuma
@@ -383,8 +387,16 @@ export function heardEchoRatio(heard, spoken) {
 export function isLikelyEcho(heard, spoken) {
   const heardWords = normalizeWords(heard);
   if (!heardWords.length) return true;
-  if (!normalizeWords(spoken).length) return false;
-  return heardEchoRatio(heard, spoken) >= 0.65;
+  const spokenWords = normalizeWords(spoken);
+  if (!spokenWords.length) return false;
+  const ratio = heardEchoRatio(heard, spoken);
+  if (ratio >= 0.85) return true;
+  // Fala com várias palavras novas é do usuário, mesmo reaproveitando
+  // termos do que ela falou: anti-eco nunca descarta fala claramente
+  // diferente (regressão: MI surda após o anti-eco).
+  const spokenSet = new Set(spokenWords);
+  const novel = heardWords.filter((w) => !spokenSet.has(w)).length;
+  return ratio >= 0.65 && novel <= 2;
 }
 
 export function isBargeIn(heard, spoken) {
@@ -450,47 +462,68 @@ export function mergeTurnSegments(existing, next) {
 // Rapidez não pode custar precisão: nada é enviado no meio da frase.
 export function createTurnBuffer({
   silenceMs = VOICE_ENDPOINTING.silenceMs,
+  interimStableMs = VOICE_ENDPOINTING.interimStableMs,
   onTurn = () => {},
   setTimeoutFn = (fn, ms) => setTimeout(fn, ms),
   clearTimeoutFn = (id) => clearTimeout(id),
 } = {}) {
-  let text = '';
+  let finalText = '';
+  let interimText = '';
   let timer = null;
+  const candidate = () => mergeTurnSegments(finalText, interimText);
   const disarm = () => {
     if (timer !== null) { clearTimeoutFn(timer); timer = null; }
   };
-  const arm = () => {
+  const fire = (source) => {
+    timer = null;
+    const turn = candidate().trim();
+    finalText = '';
+    interimText = '';
+    if (turn) onTurn(turn, { source });
+  };
+  const arm = (ms, source) => {
     disarm();
-    timer = setTimeoutFn(() => {
-      timer = null;
-      const turn = text.trim();
-      text = '';
-      if (turn) onTurn(turn);
-    }, silenceMs);
+    timer = setTimeoutFn(() => fire(source), ms);
   };
   return {
     pushFinal(segment) {
       const clean = String(segment || '').trim();
       if (!clean) return;
-      text = mergeTurnSegments(text, clean);
-      arm();
+      finalText = mergeTurnSegments(finalText, clean);
+      // O final substitui o interino do mesmo trecho.
+      interimText = '';
+      arm(silenceMs, 'final');
     },
-    // Interino indica fala em andamento: segura o fechamento do turno.
-    pushInterim() {
-      if (text) arm();
+    // Interino é fala em andamento E reserva de turno: aparelhos em que
+    // o reconhecimento nunca entrega final (sessão contínua no Android)
+    // não podem deixar a MI "Ouvindo" para sempre. Interino que parou
+    // de mudar por interimStableMs fecha o turno como reserva; interino
+    // crescendo reinicia a espera, sem responder no meio da frase.
+    pushInterim(segment) {
+      const clean = String(segment || '').trim();
+      if (!clean) {
+        if (finalText) arm(silenceMs, 'final');
+        return;
+      }
+      if (clean === interimText && timer !== null) return; // estável: não adia
+      interimText = clean;
+      arm(interimStableMs, 'interim');
     },
-    flush() {
+    flush(source = 'manual') {
       disarm();
-      const turn = text.trim();
-      text = '';
-      if (turn) onTurn(turn);
+      const turn = candidate().trim();
+      finalText = '';
+      interimText = '';
+      if (turn) onTurn(turn, { source });
       return turn;
     },
     clear() {
       disarm();
-      text = '';
+      finalText = '';
+      interimText = '';
     },
-    pending: () => text,
+    pending: () => candidate(),
+    hasInterim: () => Boolean(interimText),
   };
 }
 

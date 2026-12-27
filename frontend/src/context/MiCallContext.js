@@ -113,7 +113,6 @@ export const MiCallProvider = ({ children }) => {
   const turnBufferRef = useRef(null); // endpointing do turno do usuário
   const bargeCandidateRef = useRef(null); // {text, since, hits}
   const lastAskRepeatRef = useRef(0);
-  const micStreamRef = useRef(null); // stream só p/ cancelamento de eco
 
   // --- Conversa -----------------------------------------------------------
 
@@ -171,39 +170,39 @@ export const MiCallProvider = ({ children }) => {
     return recentSpokenRef.current.map((entry) => entry.text).join(' ');
   }, []);
 
+  const askRepeat = useCallback(() => {
+    if (Date.now() - lastAskRepeatRef.current <= 8000) return;
+    lastAskRepeatRef.current = Date.now();
+    streamSpeechRef.current = {
+      buffer: '', spoken: 1, finished: true, cancelled: false,
+    };
+    dispatchVoiceRef.current?.({ type: 'ASK_REPEAT' });
+  }, []);
+
   // Buffer de endpointing: junta finais consecutivos e só fecha o turno
-  // após silêncio de verdade — nada de responder no meio da frase.
+  // após silêncio de verdade — nada de responder no meio da frase. Se o
+  // aparelho nunca entregar final, o interino estável fecha o turno
+  // como reserva (classificado aqui: eco descarta, incerto pede
+  // repetição, fala real vira turno).
   const getTurnBuffer = useCallback(() => {
     if (!turnBufferRef.current) {
       turnBufferRef.current = createTurnBuffer({
-        onTurn: (text) => dispatchVoiceRef.current?.({ type: 'FINAL', text }),
+        onTurn: (text, meta) => {
+          if (voiceRef.current.status !== VOICE_STATUS.LISTENING) return;
+          const heard = classifyHeardTurn({
+            text, recentSpoken: recentSpokenText(),
+          });
+          if (heard.kind === 'echo') return;
+          if (heard.kind === 'uncertain' && meta?.source === 'interim') {
+            askRepeat();
+            return;
+          }
+          dispatchVoiceRef.current?.({ type: 'FINAL', text });
+        },
       });
     }
     return turnBufferRef.current;
-  }, []);
-
-  // Microfone com cancelamento de eco/ruído do próprio navegador. O
-  // stream não é gravado nem enviado; ele só mantém o pipeline de áudio
-  // com AEC ativo durante a chamada. Sem suporte, segue sem ele.
-  const acquireMicStream = useCallback(async () => {
-    if (micStreamRef.current || !navigator.mediaDevices?.getUserMedia) return;
-    try {
-      micStreamRef.current = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        },
-      });
-    } catch { /* reconhecimento continua sem o stream auxiliar */ }
-  }, []);
-
-  const releaseMicStream = useCallback(() => {
-    try {
-      micStreamRef.current?.getTracks().forEach((track) => track.stop());
-    } catch { /* já parado */ }
-    micStreamRef.current = null;
-  }, []);
+  }, [recentSpokenText, askRepeat]);
 
   const stopRecognition = useCallback(() => {
     if (restartTimerRef.current) { clearTimeout(restartTimerRef.current); restartTimerRef.current = null; }
@@ -231,7 +230,7 @@ export const MiCallProvider = ({ children }) => {
     if (recognitionActiveRef.current) return;
     // Evita loop apertado de reabertura após silêncio/erro do navegador;
     // erros seguidos espaçam a reabertura (backoff até 5s).
-    const minGap = Math.min(5000, 350 * (2 ** recognitionErrorsRef.current));
+    const minGap = Math.min(800, 250 * (2 ** recognitionErrorsRef.current));
     const sinceEnd = Date.now() - recognitionEndedAtRef.current;
     if (recognitionEndedAtRef.current && sinceEnd < minGap) {
       if (restartTimerRef.current) clearTimeout(restartTimerRef.current);
@@ -243,9 +242,12 @@ export const MiCallProvider = ({ children }) => {
     const recognition = new Recognition();
     recognition.lang = 'pt-BR';
     recognition.interimResults = true;
-    // Sessão contínua: finais consecutivos do mesmo turno são juntados
-    // pelo buffer de endpointing, sem perder o começo da frase seguinte.
-    recognition.continuous = true;
+    // Sessão curta (continuous=false): no Android a sessão contínua
+    // frequentemente nunca entrega resultado final e a MI ficava
+    // "Ouvindo" para sempre. Finais consecutivos são juntados pelo
+    // buffer de endpointing e a sessão reabre entre trechos; interino
+    // estável é a reserva se nem assim vier final.
+    recognition.continuous = false;
     recognition.maxAlternatives = 3;
     recognition.onstart = () => {
       recognitionActiveRef.current = true;
@@ -296,9 +298,13 @@ export const MiCallProvider = ({ children }) => {
         return;
       }
       if (current !== VOICE_STATUS.LISTENING) return;
-      if (interimText && !isLikelyEcho(interimText, recent)) {
-        buffer.pushInterim(); // usuário ainda falando: segura o turno
+      if (interimText) {
+        // Mostra o que está sendo ouvido (o usuário vê que ela escuta);
+        // só entra no buffer se não for eco da própria voz.
         dispatchVoiceRef.current?.({ type: 'INTERIM', text: interimText });
+        if (!isLikelyEcho(interimText, recent)) {
+          buffer.pushInterim(interimText);
+        }
       }
       if (finalText) {
         const heard = classifyHeardTurn({
@@ -309,21 +315,19 @@ export const MiCallProvider = ({ children }) => {
           if (buffer.pending()) { buffer.pushFinal(finalText); return; }
           // Incerto/curto demais: pede repetição em vez de interpretar
           // errado. Cooldown evita loop de pedidos.
-          if (Date.now() - lastAskRepeatRef.current > 8000) {
-            lastAskRepeatRef.current = Date.now();
-            streamSpeechRef.current = {
-              buffer: '', spoken: 1, finished: true, cancelled: false,
-            };
-            dispatchVoiceRef.current?.({ type: 'ASK_REPEAT' });
-          }
+          askRepeat();
           return;
         }
         buffer.pushFinal(finalText);
       }
     };
     recognition.onerror = (event) => {
-      recognitionErrorsRef.current += 1;
       const kind = classifyRecognitionError(event);
+      // no-speech/aborted são o ciclo normal entre sessões: não podem
+      // espaçar a reabertura e deixar a MI surda por segundos.
+      if (!['no-speech', 'aborted'].includes(kind)) {
+        recognitionErrorsRef.current += 1;
+      }
       if (['not-allowed', 'service-not-allowed', 'audio-capture', 'language-not-supported'].includes(kind)) {
         toast.error(recognitionErrorMessage(event));
       }
@@ -342,7 +346,7 @@ export const MiCallProvider = ({ children }) => {
     } catch {
       recognitionActiveRef.current = false;
     }
-  }, [recentSpokenText, getTurnBuffer]);
+  }, [recentSpokenText, getTurnBuffer, askRepeat]);
 
   // Voz da MI na chamada é SEMPRE ElevenLabs (regra do Felipe): sem
   // pular frase e sem cair para a voz do navegador. A fila busca o áudio
@@ -777,7 +781,6 @@ export const MiCallProvider = ({ children }) => {
     turnBufferRef.current?.clear();
     bargeCandidateRef.current = null;
     recentSpokenRef.current = [];
-    releaseMicStream();
     dispatchVoiceRef.current?.({ type: 'DEACTIVATE' });
     setCallOpen(false);
     setMinimized(false);
@@ -785,7 +788,7 @@ export const MiCallProvider = ({ children }) => {
     setCallMessages([]);
     setStreamText('');
     setVoiceReason(null);
-  }, [releaseMicStream]);
+  }, []);
 
   // Inicia (ou expande) a chamada de qualquer tela, amarrada à conversa
   // aberta na tela da MI: chat novo (null) começa contexto novo na hora,
@@ -810,7 +813,6 @@ export const MiCallProvider = ({ children }) => {
     setCallOpen(true);
     setMinimized(false);
     if (!caps.recognition) return;
-    acquireMicStream();
     // Chamada pausada pela ElevenLabs: expandir não descarta a frase da
     // fila; quem retoma é o "Tentar de novo" na tela da chamada.
     if (speechQueueObjRef.current?.paused()) return;
@@ -818,7 +820,7 @@ export const MiCallProvider = ({ children }) => {
       || voiceRef.current.status === VOICE_STATUS.ERROR) {
       dispatchVoiceRef.current?.({ type: 'ACTIVATE' });
     }
-  }, [caps.recognition, acquireMicStream]);
+  }, [caps.recognition]);
 
   // Botão "nova conversa" dentro da chamada: contexto novo na hora, sem
   // encerrar a chamada. O reinício automático ao iniciar a voz num chat
@@ -896,12 +898,23 @@ export const MiCallProvider = ({ children }) => {
       }
       const lastHeard = Math.max(
         recognitionStartedAtRef.current, recognitionLastResultAtRef.current);
-      if (status === VOICE_STATUS.LISTENING
-        && now - lastHeard >= VOICE_WATCHDOG.listeningStaleMs) {
-        try { recognitionRef.current?.abort(); } catch { /* já parado */ }
-        recognitionActiveRef.current = false;
-        recognitionEndedAtRef.current = now;
-        startRecognition();
+      if (status === VOICE_STATUS.LISTENING) {
+        // Há fala guardada e nada novo chegou: fecha o turno em vez de
+        // ficar "Ouvindo" com o usuário já tendo falado.
+        if (turnBufferRef.current?.pending()
+          && recognitionLastResultAtRef.current
+          && now - recognitionLastResultAtRef.current >= 2500) {
+          turnBufferRef.current.flush('interim');
+          return;
+        }
+        // Sessão viva mas muda há muito tempo: reinicia sem perder o
+        // buffer (o que foi dito continua guardado).
+        if (now - lastHeard >= 15000) {
+          try { recognitionRef.current?.abort(); } catch { /* já parado */ }
+          recognitionActiveRef.current = false;
+          recognitionEndedAtRef.current = now;
+          startRecognition();
+        }
       }
     }, 4000);
     return () => clearInterval(timer);

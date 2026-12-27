@@ -270,7 +270,7 @@ out.barge = [
     onTurn: (t) => turns.push(t),
   });
   buffer.pushFinal('quero saber das ordens');
-  buffer.pushInterim(); // ainda falando: não fecha no meio da frase
+  buffer.pushInterim('da Hisense'); // ainda falando: não fecha no meio
   buffer.pushFinal('da Hisense de hoje');
   out.pendingBeforeSilence = [buffer.pending(), [...turns]];
   timerFn(); // silêncio cumprido
@@ -306,14 +306,81 @@ console.log(JSON.stringify(out));
         self.assertEqual(out["transcript"]["finalText"],
                          "ordens da Hisense")
         self.assertAlmostEqual(out["transcript"]["finalConfidence"], 0.9)
-        # Motor da chamada: AEC no microfone, memória anti-eco aplicada
-        # também ouvindo, endpointing e barge-in sustentado.
-        for needle in ("echoCancellation: true", "noiseSuppression: true",
-                       "autoGainControl: true", "recentSpokenRef",
-                       "classifyHeardTurn", "createTurnBuffer",
-                       "bargeCandidateRef", "ASK_REPEAT",
-                       "recognition.continuous = true"):
+        # Motor da chamada: memória anti-eco aplicada também ouvindo,
+        # endpointing e barge-in sustentado. Regressão pós anti-eco
+        # ("fica pra sempre Ouvindo"): nada de stream de microfone
+        # auxiliar competindo com o reconhecimento, sessão curta e
+        # interino estável como reserva de turno.
+        for needle in ("recentSpokenRef", "classifyHeardTurn",
+                       "createTurnBuffer", "bargeCandidateRef",
+                       "ASK_REPEAT", "recognition.continuous = false",
+                       "buffer.pushInterim(interimText)"):
             self.assertIn(needle, ctx)
+        self.assertNotIn("getUserMedia", ctx)
+        self.assertNotIn("recognition.continuous = true", ctx)
+
+    def test_voice_real_speech_closes_turn_regression(self):
+        # Regressão relatada pelo Felipe após o anti-eco: "a MI não
+        # escuta o que o usuário fala, fica pra sempre Ouvindo". Fala
+        # real fecha turno mesmo sem final (interino estável), eco
+        # continua descartado e fala diferente reaproveitando termos
+        # dela não é descartada.
+        voice = (REPO / "frontend" / "src" / "lib" / "miVoice.js").as_uri()
+        out = self.run_js("""
+import { classifyHeardTurn, createTurnBuffer, isLikelyEcho }
+  from %s;
+const out = {};
+const spoken = 'São três ordens aguardando peças na Hisense hoje.';
+// Só interinos, nenhum final: interino estável vira turno no timeout,
+// repetição do mesmo interino não adia o fechamento.
+{
+  let timerFn = null; let timerMs = null; const turns = [];
+  const buffer = createTurnBuffer({
+    setTimeoutFn: (fn, ms) => { timerFn = fn; timerMs = ms; return 1; },
+    clearTimeoutFn: () => { timerFn = null; },
+    onTurn: (t, meta) => turns.push([t, meta.source]),
+  });
+  buffer.pushInterim('quero saber das ordens');
+  buffer.pushInterim('quero saber das ordens da Hisense');
+  const armed = timerFn;
+  buffer.pushInterim('quero saber das ordens da Hisense'); // estável
+  out.interimStable = [timerFn === armed, timerMs, buffer.pending()];
+  timerFn();
+  out.interimTurns = turns;
+}
+// Final + interino do trecho seguinte juntam num turno só.
+{
+  let timerFn = null; const turns = [];
+  const buffer = createTurnBuffer({
+    setTimeoutFn: (fn) => { timerFn = fn; return 1; },
+    clearTimeoutFn: () => { timerFn = null; },
+    onTurn: (t, meta) => turns.push([t, meta.source]),
+  });
+  buffer.pushFinal('quero saber das ordens');
+  buffer.pushInterim('da Hisense de hoje');
+  timerFn();
+  out.mixedTurns = turns;
+}
+// Eco segue descartado; fala real com palavras novas passa mesmo
+// citando termos do que ela acabou de falar.
+out.kinds = [
+  classifyHeardTurn({ text: 'aguardando peças na Hisense',
+    recentSpoken: spoken }).kind,
+  classifyHeardTurn({
+    text: 'e as ordens aguardando peças na HQ, quantas são amanhã?',
+    recentSpoken: spoken }).kind,
+  isLikelyEcho('me mostra o roteiro de amanhã cedo', spoken),
+];
+console.log(JSON.stringify(out));
+""" % json.dumps(voice))
+        self.assertEqual(out["interimStable"],
+                         [True, 1800, "quero saber das ordens da Hisense"])
+        self.assertEqual(out["interimTurns"],
+                         [["quero saber das ordens da Hisense", "interim"]])
+        self.assertEqual(out["mixedTurns"],
+                         [["quero saber das ordens da Hisense de hoje",
+                           "interim"]])
+        self.assertEqual(out["kinds"], ["echo", "turn", False])
 
     def test_screen_helpers(self):
         screen = (REPO / "frontend" / "src" / "lib" / "miScreen.js").as_uri()
