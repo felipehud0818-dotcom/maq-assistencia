@@ -252,7 +252,10 @@ def test_notfound_on_default_model_names_key_and_base_url(monkeypatch):
     with pytest.raises(muse.MuseAPIError) as caught:
         asyncio.run(muse.create_chat_response(
             [{"role": "user", "content": "oi"}], "Instruções"))
-    assert calls == [muse.DEFAULT_MODEL]  # sem fallback inútil
+    # 404 também tenta a forma mínima antes de desistir, sempre no
+    # modelo padrão, e o erro nomeia as formas tentadas no início.
+    assert calls and all(c == muse.DEFAULT_MODEL for c in calls)
+    assert str(caught.value).startswith("Formas tentadas: original")
     assert "META_MUSE_API_KEY" in str(caught.value)
     assert "META_MUSE_BASE_URL" in str(caught.value)
 
@@ -360,3 +363,71 @@ def test_request_shape_log_has_no_key_or_content(monkeypatch):
         "reasoning": {"effort": "medium"}, "max_output_tokens": 3000})
     assert "muse-spark-1.3" in shape and "function" in shape
     assert "segredo" not in shape and "conteúdo privado" not in shape
+
+
+def test_api_key_fingerprint_matches_across_residue_and_hides_key(monkeypatch):
+    import hashlib
+    monkeypatch.setenv("META_MUSE_API_KEY", ' "chave-de-teste-123"\n')
+    fp = muse.api_key_fingerprint()
+    assert fp["fingerprint"] == hashlib.sha256(
+        b"chave-de-teste-123").hexdigest()[:8]
+    assert fp["length"] == len("chave-de-teste-123")
+    assert "chave-de-teste" not in str(fp)
+    cfg = muse.provider_config()
+    assert cfg["api_key_fingerprint"] == fp["fingerprint"]
+    assert cfg["api_key_length"] == fp["length"]
+    monkeypatch.delenv("META_MUSE_API_KEY", raising=False)
+    assert muse.api_key_fingerprint() == {"fingerprint": None, "length": 0}
+
+
+def test_all_forms_fail_error_starts_with_tried_forms_and_fingerprint(
+        monkeypatch):
+    import asyncio
+    import pytest
+
+    class FakeResponses:
+        async def create(self, **kwargs):
+            raise _FakeAPIError(404, code="model_not_found",
+                                message="The requested model was not found. "
+                                        "It may not exist, or you may not "
+                                        "have access to it.")
+
+    class FakeClient:
+        responses = FakeResponses()
+
+    monkeypatch.setattr(muse, "_client", lambda: FakeClient())
+    monkeypatch.setenv("META_MUSE_API_KEY", "chave-de-teste-123")
+    monkeypatch.delenv("META_MUSE_MODEL", raising=False)
+    with pytest.raises(muse.MuseAPIError) as caught:
+        asyncio.run(muse.create_chat_response(
+            [{"role": "user", "content": "oi"}], "Instruções",
+            reasoning_effort="medium"))
+    message = str(caught.value)
+    # Formas no início: visíveis mesmo com corte da tela.
+    assert message.startswith("Formas tentadas: original")
+    assert "forma_chat" in message and "forma_minima" in message
+    assert muse.api_key_fingerprint()["fingerprint"] in message
+    assert "chave-de-teste-123" not in message
+
+
+def test_endpoint_not_found_also_falls_back_forms(monkeypatch):
+    import asyncio
+    calls = []
+
+    class FakeResponses:
+        async def create(self, **kwargs):
+            calls.append(kwargs)
+            if len(calls) == 1:
+                raise _FakeAPIError(404, message="route not found")
+            return {"id": "resp_ok", "status": "completed",
+                    "output_text": "ok"}
+
+    class FakeClient:
+        responses = FakeResponses()
+
+    monkeypatch.setattr(muse, "_client", lambda: FakeClient())
+    monkeypatch.delenv("META_MUSE_MODEL", raising=False)
+    result = asyncio.run(muse.create_chat_response(
+        [{"role": "user", "content": "oi"}], "Instruções",
+        reasoning_effort="medium"))
+    assert result["message"] == "ok" and len(calls) == 2

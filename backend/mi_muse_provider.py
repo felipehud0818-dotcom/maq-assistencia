@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import logging
 import os
@@ -68,6 +69,22 @@ def _api_key() -> str:
     return clean_env_value(os.getenv("META_MUSE_API_KEY"))
 
 
+def api_key_fingerprint() -> Dict[str, Any]:
+    """Impressão digital segura da chave limpa, sem expor o valor.
+
+    Prefixo curto do SHA-256 + comprimento: Felipe compara o boot do
+    worker (Railway) com /api/version (Emergent) e prova se é a mesma
+    chave, sem mandar o segredo pelo chat nem por foto.
+    """
+    key = _api_key()
+    if not key:
+        return {"fingerprint": None, "length": 0}
+    return {
+        "fingerprint": hashlib.sha256(key.encode()).hexdigest()[:8],
+        "length": len(key),
+    }
+
+
 def _model() -> str:
     return clean_env_value(os.getenv("META_MUSE_MODEL")) or DEFAULT_MODEL
 
@@ -89,10 +106,13 @@ def provider_config() -> Dict[str, Any]:
     """
     model = effective_model()
     base_url = effective_base_url()
+    fingerprint = api_key_fingerprint()
     return {
         "model": model,
         "base_url": base_url,
         "api_key_configured": bool(_api_key()),
+        "api_key_fingerprint": fingerprint["fingerprint"],
+        "api_key_length": fingerprint["length"],
         "model_is_default": model == DEFAULT_MODEL,
         "base_url_is_default": base_url == DEFAULT_BASE_URL,
         "default_model": DEFAULT_MODEL,
@@ -178,9 +198,14 @@ def describe_api_error(exc: Exception, model: Optional[str] = None) -> MuseAPIEr
     detail = ", ".join(detail_bits) or type(exc).__name__
     api_message = fields["message"]
     if kind == "model_not_found":
-        action = (f"o modelo '{model}' não foi encontrado para esta chave. "
-                  f"Confira META_MUSE_MODEL (padrão: {DEFAULT_MODEL}) e se a "
-                  "META_MUSE_API_KEY deste ambiente é a mesma do Emergent.")
+        fingerprint = api_key_fingerprint()
+        action = (f"o modelo '{model}' não foi encontrado para esta chave "
+                  f"(impressão digital {fingerprint['fingerprint']}, "
+                  f"{fingerprint['length']} caracteres). Confira "
+                  f"META_MUSE_MODEL (padrão: {DEFAULT_MODEL}) e compare a "
+                  "impressão digital com a de /api/version do Emergent: "
+                  "se diferir, a META_MUSE_API_KEY deste ambiente não é "
+                  "a mesma do Emergent.")
     elif kind == "key_rejected":
         action = ("a chave foi recusada ou não tem acesso. Confira se a "
                   "META_MUSE_API_KEY deste ambiente é idêntica à do Emergent "
@@ -309,7 +334,8 @@ async def _responses_create(client: Any, request: Dict[str, Any]) -> Any:
         raise
     except Exception as exc:
         fields = _error_fields(exc)
-        if _classify_error(fields, model) != "model_not_found":
+        if _classify_error(fields, model) not in (
+                "model_not_found", "endpoint_not_found"):
             raise describe_api_error(exc, model) from exc
         last_exc, tried = exc, ["original"]
         for name, form in _fallback_forms(request, model):
@@ -322,19 +348,23 @@ async def _responses_create(client: Any, request: Dict[str, Any]) -> Any:
             except Exception as retry_exc:
                 last_exc = retry_exc
                 if _classify_error(_error_fields(retry_exc),
-                                   str(form.get("model") or model)) \
-                        != "model_not_found":
-                    raise describe_api_error(
-                        retry_exc, str(form.get("model") or model)) \
-                        from retry_exc
+                                   str(form.get("model") or model)) not in (
+                        "model_not_found", "endpoint_not_found"):
+                    error = describe_api_error(
+                        retry_exc, str(form.get("model") or model))
+                    error.args = ("Formas tentadas: " + ", ".join(tried)
+                                  + ". " + str(error),)
+                    raise error from retry_exc
                 continue
             logger.warning(
                 "[MI Muse] forma %s funcionou após 404 model_not_found; "
                 "a forma original era recusada neste ambiente.", name)
             return result
+        # Formas tentadas no INÍCIO: no fim da mensagem elas somem no
+        # corte da tela e o erro parece o formato antigo sem fallback.
         error = describe_api_error(last_exc, model)
-        error.args = (str(error) + " Formas tentadas: "
-                      + ", ".join(tried) + ".",)
+        error.args = ("Formas tentadas: " + ", ".join(tried) + ". "
+                      + str(error),)
         raise error from last_exc
 
 

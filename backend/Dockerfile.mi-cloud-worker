@@ -8,6 +8,10 @@ COPY backend/requirements.txt ./requirements.txt
 RUN pip install --no-cache-dir motor==3.3.1 pymongo==4.5.0 httpx==0.28.1 openai==1.99.9 fastapi pydantic \
     openpyxl python-docx reportlab playwright==1.58.0
 COPY backend/mi_*.py ./
+# Commit do build para o boot provar réplica atualizada (Railway passa
+# RAILWAY_GIT_COMMIT_SHA como build arg automaticamente).
+ARG RAILWAY_GIT_COMMIT_SHA=""
+ENV MI_BUILD_COMMIT=${RAILWAY_GIT_COMMIT_SHA}
 RUN mkdir -p /data/mi-cloud-profiles /data/mi-cloud-work \
     && chown -R pwuser:pwuser /data /app
 USER pwuser

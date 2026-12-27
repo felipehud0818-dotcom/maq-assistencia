@@ -577,6 +577,13 @@ def _git_version_info():
 @api_router.get("/version")
 async def api_version():
     commit, branch = _git_version_info()
+    # Impressão digital segura da chave (hash curto + comprimento) para
+    # comparar Emergent vs Railway sem expor o valor.
+    try:
+        import mi_muse_provider as _muse_provider
+        _key_fingerprint = _muse_provider.api_key_fingerprint()
+    except Exception:
+        _key_fingerprint = {"fingerprint": None, "length": 0}
     return {
         "service": "mastermaq-api",
         "commit": commit,
@@ -589,6 +596,8 @@ async def api_version():
                               or "https://api.meta.ai/v1").strip().rstrip("/"),
         "mi_model_api_key_configured": bool(
             (os.environ.get("META_MUSE_API_KEY") or "").strip()),
+        "mi_model_api_key_fingerprint": _key_fingerprint["fingerprint"],
+        "mi_model_api_key_length": _key_fingerprint["length"],
         "mi_model_is_default": (
             (os.environ.get("META_MUSE_MODEL") or "muse-spark-1.3").strip()
             == "muse-spark-1.3"),

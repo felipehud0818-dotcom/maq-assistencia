@@ -1055,12 +1055,19 @@ def main() -> int:
     # Boot: modelo/base URL efetivos (sem segredo) para conferir o Railway
     # contra o Emergent (/api/version) quando a Meta API retorna erro.
     _cfg = muse.provider_config()
+    _commit = next(
+        (os.environ.get(name, "").strip() for name in (
+            "MI_BUILD_COMMIT", "RAILWAY_GIT_COMMIT_SHA", "GIT_COMMIT_SHA",
+            "SOURCE_COMMIT", "RENDER_GIT_COMMIT")
+         if os.environ.get(name, "").strip()), "unknown")
     logger.info(
         "Meta Model API: modelo=%s (padrão=%s) base_url=%s (padrão=%s) "
-        "chave_configurada=%s variaveis_openai_presentes=%s",
+        "chave_configurada=%s chave_impressao_digital=%s "
+        "chave_comprimento=%s variaveis_openai_presentes=%s commit=%s",
         _cfg["model"], _cfg["model_is_default"], _cfg["base_url"],
         _cfg["base_url_is_default"], _cfg["api_key_configured"],
-        _cfg.get("openai_env_overrides") or [])
+        _cfg.get("api_key_fingerprint"), _cfg.get("api_key_length"),
+        _cfg.get("openai_env_overrides") or [], _commit)
     if not _cfg["api_key_configured"]:
         logger.error("META_MUSE_API_KEY não definida neste ambiente; "
                      "defina a mesma chave do Emergent.")
