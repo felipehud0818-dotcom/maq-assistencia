@@ -36,7 +36,14 @@ atendida em roteiro passado (lendo observações) e sincronização
 parada. Só novo-importante, agrupado, com dedupe por destinatário
 (registro em `mi_proactivity_alerts`). Destinatários: admins +
 `MI_PROACTIVITY_RECIPIENTS` + técnico responsável do roteiro.
-Entrega: mensagem na conversa "Avisos da MI" + push (se configurado).
+Entrega: mensagem na conversa "Avisos da MI" + push (se configurado) +
+bloco **fixado e destacado no topo do chat** (coleção `mi_notices`,
+também para avisos de WhatsApp Web/agendamentos via `notify_user`):
+contador de novos, horário, ações recomendadas abaixo, recolhível com
+estado lembrado por usuário, aviso novo reabre o bloco, dispensar/
+concluir tira do bloco e marcar como lido persiste. Avisos antigos
+(alerta ativo ou mensagem recente da conversa proativa) entram como
+legado sem duplicar.
 
 | Método | Rota | Uso |
 |---|---|---|
@@ -45,6 +52,10 @@ Entrega: mensagem na conversa "Avisos da MI" + push (se configurado).
 | POST | `/api/mi/proactivity/run` | rodar agora (`{force:true}` ignora janela) |
 | GET | `/api/mi/proactivity/alerts` | avisos do usuário |
 | POST | `/api/mi/proactivity/alerts/{id}/read` | marcar lido |
+| GET | `/api/mi/notices` | avisos fixados do usuário + contador + recolhido |
+| POST | `/api/mi/notices/{id}/read` `/dismiss` `/done` | lido / dispensar / concluir (persiste por usuário) |
+| POST | `/api/mi/notices/read-all` | marcar todos como lidos |
+| PUT | `/api/mi/notices/prefs` | `{collapsed}` estado do bloco por usuário |
 
 ### Ações sugeridas (botões na tela)
 

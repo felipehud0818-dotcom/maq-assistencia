@@ -312,3 +312,55 @@ export function taskApprovals(task) {
     .map(a => ({ ...a, task_id: a.task_id || task.id,
                  task_title: a.task_title || task.title || task.summary }));
 }
+
+// --- Avisos fixados da MI ---------------------------------------------------
+// Bloco fixado no topo do chat: avisos proativos (Telecontrol, roteiro,
+// ordem não atendida, WhatsApp) destacados acima do histórico, com
+// contador de não lidos, recolhível e dispensável por usuário
+// (backend: GET/POST /api/mi/notices). Aqui ficam só as decisões puras.
+
+export function noticesSummary(notices) {
+  const rows = Array.isArray(notices) ? notices : [];
+  const unread = rows.filter(n => n && (n.unread || n.status === 'new'));
+  return {
+    total: rows.length,
+    unread: unread.length,
+    label: unread.length
+      ? `${unread.length} aviso(s) novo(s) da MI`
+      : `${rows.length} aviso(s) da MI`,
+  };
+}
+
+// Aviso novo (id nunca visto nesta sessão) reabre o bloco recolhido;
+// na primeira carga vale o estado lembrado do usuário, sem forçar.
+export function shouldReopenNotices({ knownIds, notices, collapsed,
+                                      initialized }) {
+  if (!collapsed || !initialized) return false;
+  const known = new Set(knownIds || []);
+  return (Array.isArray(notices) ? notices : [])
+    .some(n => n && n.id && !known.has(n.id)
+      && (n.unread || n.status === 'new'));
+}
+
+export function noticeTimeLabel(iso, now = new Date()) {
+  const date = new Date(iso || '');
+  if (Number.isNaN(date.getTime())) return '';
+  const sameDay = date.toDateString() === now.toDateString();
+  const time = date.toLocaleTimeString('pt-BR',
+    { hour: '2-digit', minute: '2-digit' });
+  if (sameDay) return `hoje às ${time}`;
+  const yesterday = new Date(now);
+  yesterday.setDate(now.getDate() - 1);
+  if (date.toDateString() === yesterday.toDateString()) {
+    return `ontem às ${time}`;
+  }
+  const day = date.toLocaleDateString('pt-BR',
+    { day: '2-digit', month: '2-digit' });
+  return `${day} às ${time}`;
+}
+
+export const NOTICE_SEVERITY_DOT = {
+  alta: '#c8102e',
+  media: '#d97706',
+  baixa: '#9ca3af',
+};

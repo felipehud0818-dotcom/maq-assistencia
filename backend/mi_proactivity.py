@@ -615,6 +615,7 @@ class ProactivityService:
                     url="/mi", tag=f"mi-{alert['type']}",
                     suggested_actions=doc["suggested_actions"],
                     alert_id=doc["id"],
+                    severity=alert.get("severity"),
                     push_service=self.push_service)
                 channels = ["chat"]
                 if (delivery.get("push") or {}).get("sent"):

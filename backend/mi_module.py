@@ -26,6 +26,7 @@ import mi_config
 import mi_intent
 import mi_memory
 import mi_notifications
+import mi_notices
 import mi_parallel
 import mi_proactivity
 import mi_schedules
@@ -755,6 +756,8 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
     # Push/PWA + proatividade: contratos em MI_INTELIGENCIA_PROATIVIDADE.md
     mi_notifications.setup_mi_notification_routes(
         api_router, mongo_db, require_admin)
+    # Avisos fixados no topo do chat (destacados, por usuário).
+    mi_notices.setup_mi_notice_routes(api_router, mongo_db, require_admin)
     mi_proactivity.setup_mi_proactivity_routes(
         api_router, db, mongo_db, require_admin)
 

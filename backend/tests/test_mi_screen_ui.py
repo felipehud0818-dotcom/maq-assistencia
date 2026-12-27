@@ -284,5 +284,91 @@ class TestMiScreenWiring(unittest.TestCase):
         self.assertTrue(any(s.get("url") == "/mi" for s in shortcuts))
 
 
+class TestMiPinnedNotices(unittest.TestCase):
+    def run_js(self, script):
+        proc = subprocess.run(
+            ["node", "--input-type=module", "-e", script],
+            capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return json.loads(proc.stdout.strip().splitlines()[-1])
+
+    @unittest.skipUnless(shutil.which("node"), "node não disponível")
+    def test_notices_helpers_reopen_and_summary(self):
+        screen = (REPO / "frontend" / "src" / "lib" / "miScreen.js").as_uri()
+        out = self.run_js("""
+import { noticesSummary, shouldReopenNotices, noticeTimeLabel }
+  from %s;
+const out = {};
+const rows = [
+  {id: 'n2', status: 'new', unread: true},
+  {id: 'n1', status: 'read', unread: false},
+];
+out.summary = noticesSummary(rows);
+out.empty = noticesSummary([]);
+// Recolhido + aviso novo nunca visto: reabre.
+out.reopenNew = shouldReopenNotices({knownIds: ['n1'], notices: rows,
+  collapsed: true, initialized: true});
+// Sem novidade, respeita o recolhido lembrado.
+out.reopenNone = shouldReopenNotices({knownIds: ['n1', 'n2'],
+  notices: rows, collapsed: true, initialized: true});
+// Primeira carga não força abertura.
+out.reopenFirstLoad = shouldReopenNotices({knownIds: [], notices: rows,
+  collapsed: true, initialized: false});
+// Aberto continua aberto.
+out.reopenOpen = shouldReopenNotices({knownIds: [], notices: rows,
+  collapsed: false, initialized: true});
+const now = new Date('2026-12-27T15:00:00');
+out.today = noticeTimeLabel('2026-12-27T11:30:00', now);
+out.yesterday = noticeTimeLabel('2026-12-26T09:05:00', now);
+out.old = noticeTimeLabel('2026-12-20T09:05:00', now);
+out.invalid = noticeTimeLabel('lixo', now);
+console.log(JSON.stringify(out));
+""" % json.dumps(screen))
+        self.assertEqual(out["summary"]["total"], 2)
+        self.assertEqual(out["summary"]["unread"], 1)
+        self.assertEqual(out["empty"]["total"], 0)
+        self.assertTrue(out["reopenNew"])
+        self.assertFalse(out["reopenNone"])
+        self.assertFalse(out["reopenFirstLoad"])
+        self.assertFalse(out["reopenOpen"])
+        self.assertTrue(out["today"].startswith("hoje às "))
+        self.assertTrue(out["yesterday"].startswith("ontem às "))
+        self.assertTrue(out["old"].startswith("20/12 às "))
+        self.assertEqual(out["invalid"], "")
+
+    def test_pinned_notices_block_wiring(self):
+        for marker in (
+                # Bloco fixado acima do histórico, recolhível, contador.
+                'data-testid="mi-pinned-notices"',
+                'data-testid="mi-pinned-notices-toggle"',
+                'data-testid="mi-pinned-notices-unread"',
+                'data-testid="mi-pinned-notices-list"',
+                "max-h-[34dvh] overflow-y-auto",
+                "Avisos da MI",
+                # Cada aviso: horário, ações recomendadas, lido/concluir/
+                # dispensar; marcar todos como lidos no cabeçalho.
+                "noticeTimeLabel(notice.created_at)",
+                "mi-pinned-notice-read-${notice.id}",
+                "mi-pinned-notice-done-${notice.id}",
+                "mi-pinned-notice-dismiss-${notice.id}",
+                'data-testid="mi-pinned-notices-read-all"',
+                # APIs por usuário + polling + reabrir com novidade.
+                "axios.get(`${API}/mi/notices`",
+                "/mi/notices/${encodeURIComponent(notice.id)}/${action}",
+                "axios.post(`${API}/mi/notices/read-all`",
+                "axios.put(`${API}/mi/notices/prefs`",
+                "shouldReopenNotices({",
+                "setInterval(refreshNotices, 15000)",
+                # Sem avisos o bloco some; histórico/composer intactos.
+                "if (!summary.total) return null;",
+                'data-testid="mi-messages"',
+                'data-testid="mi-composer"',
+        ):
+            self.assertIn(marker, PAGE, marker)
+        # O bloco fica acima do histórico na árvore da tela.
+        self.assertLess(PAGE.index("<PinnedNotices"),
+                        PAGE.index('data-testid="mi-messages"'))
+
+
 if __name__ == "__main__":
     unittest.main()

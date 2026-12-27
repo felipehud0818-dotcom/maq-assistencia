@@ -402,12 +402,25 @@ async def notify_user(mongo_db, user_email: str, *, title: str, body: str,
                       url: str = "/mi", tag: Optional[str] = None,
                       suggested_actions: Optional[list] = None,
                       alert_id: Optional[str] = None,
+                      severity: Optional[str] = None,
                       push_service: Optional[PushService] = None
                       ) -> Dict[str, Any]:
-    """Chat sempre + push quando configurado. Nunca levanta exceção."""
+    """Chat sempre + aviso fixado + push quando configurado.
+
+    Nunca levanta exceção: o aviso também entra no bloco fixado no topo
+    do chat (mi_notices), para não se perder no meio da conversa.
+    """
     chat = await deliver_chat_message(
         mongo_db, user_email, chat_content or f"**{title}**\n\n{body}",
         suggested_actions=suggested_actions, alert_id=alert_id)
+    import mi_notices
+    notice = await mi_notices.record_notice(
+        mongo_db, user_email, title=title, body=body,
+        chat_content=chat_content or f"**{title}**\n\n{body}",
+        suggested_actions=suggested_actions, alert_id=alert_id,
+        tag=tag, severity=severity,
+        conversation_id=chat["conversation_id"],
+        message_id=chat["message_id"])
     service = push_service or PushService(MongoPushStore(mongo_db))
     try:
         push = await service.send_to_user(user_email, build_payload(
@@ -418,7 +431,8 @@ async def notify_user(mongo_db, user_email: str, *, title: str, body: str,
     except Exception as exc:
         logger.warning("[MI push] notify falhou: %s", exc)
         push = {"sent": 0, "skipped": "erro_envio", "chat_fallback": True}
-    return {"chat": chat, "push": push}
+    return {"chat": chat, "push": push,
+            "notice_id": (notice or {}).get("id")}
 
 
 # ---------------------------------------------------------------------------

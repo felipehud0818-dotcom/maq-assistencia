@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
 import axios from 'axios';
 import { toast } from 'sonner';
-import { Plus, Send, Trash2, MessageSquare, Loader2, Sparkles, Paperclip, X, FileText, Check, Brain, Camera, Download, AlertCircle, Mic, Volume2, KeyRound, Eye, EyeOff, Pencil, LogIn, MessageCircle, Bell, BellRing, Pause, Play, RefreshCw, SlidersHorizontal, PanelLeft, Clock, Cloud } from 'lucide-react';
+import { Plus, Send, Trash2, MessageSquare, Loader2, Sparkles, Paperclip, X, FileText, Check, Brain, Camera, Download, AlertCircle, Mic, Volume2, KeyRound, Eye, EyeOff, Pencil, LogIn, MessageCircle, Bell, BellRing, Pause, Play, RefreshCw, SlidersHorizontal, PanelLeft, Clock, Cloud, Pin, ChevronDown, ChevronUp, CheckCheck } from 'lucide-react';
 import DashboardLayout from '../components/DashboardLayout';
 import { useAuth } from '../context/AuthContext';
 import { useMiCall } from '../context/MiCallContext';
@@ -13,7 +13,8 @@ import {
   WHATSAPP_CONV_STATE_LABEL, whatsappAutoState,
   urlBase64ToUint8Array, pushSupport, pushState,
   composerEnabled, taskCardButtons, taskCardMeta, cloudSessionState,
-  taskApprovals,
+  taskApprovals, noticesSummary, shouldReopenNotices, noticeTimeLabel,
+  NOTICE_SEVERITY_DOT,
 } from '../lib/miScreen';
 
 const API = `${process.env.REACT_APP_BACKEND_URL}/api`;
@@ -38,8 +39,8 @@ const cleanLine = (line) => {
   return l;
 };
 
-const MessageBody = ({ content }) => (
-  <div className="space-y-1.5 text-[15px] leading-relaxed break-words">
+const MessageBody = ({ content, compact = false }) => (
+  <div className={`space-y-1.5 leading-relaxed break-words ${compact ? 'text-sm' : 'text-[15px]'}`}>
     {content.split('\n').map(cleanLine).filter(l => l !== null).map((line, i) => {
       const h = line.match(/^#{1,4}\s+(.*)/);
       if (h) return <p key={i} className="font-semibold pt-2" style={{ color: NAVY }}><Inline text={h[1]} /></p>;
@@ -160,6 +161,104 @@ const SuggestedActions = ({ message, onPick, disabled }) => {
           {action.label}
         </button>
       ))}
+    </div>
+  );
+};
+
+// Avisos da MI fixados no topo do chat: proatividade (Telecontrol,
+// roteiro, ordem não atendida) e WhatsApp destacados acima do histórico,
+// sem se perder no meio da conversa. Recolhível pelo cabeçalho (estado
+// lembrado por usuário no backend), contador de novos, ações recomendadas
+// abaixo de cada aviso e dispensar/concluir tira do bloco. Sem avisos
+// ativos o bloco some e não rouba espaço do histórico/composer.
+const PinnedNotices = ({ notices, collapsed, onToggle, onRead, onDismiss,
+                         onDone, onReadAll, onSuggested }) => {
+  const summary = noticesSummary(notices);
+  if (!summary.total) return null;
+  return (
+    <div className="mx-3 mt-2 shrink-0 rounded-xl border border-gray-200 bg-white shadow-sm overflow-hidden"
+      style={{ borderLeft: `4px solid ${NAVY}` }}
+      data-testid="mi-pinned-notices" aria-label="Avisos da MI fixados">
+      <div className="flex items-center gap-2 px-3 py-2">
+        <button type="button" onClick={onToggle} aria-expanded={!collapsed}
+          className="flex flex-1 min-w-0 items-center gap-2 text-left"
+          data-testid="mi-pinned-notices-toggle">
+          <Pin size={14} style={{ color: NAVY }} className="shrink-0" />
+          <span className="text-xs font-semibold text-gray-900">Avisos da MI</span>
+          {summary.unread > 0 && (
+            <span className="rounded-full px-1.5 py-0.5 text-[10px] font-bold text-white shrink-0"
+              style={{ background: RED }} data-testid="mi-pinned-notices-unread">
+              {summary.unread} novo(s)
+            </span>
+          )}
+          <span className="text-[11px] text-gray-400 truncate">
+            {summary.total} fixado(s) no topo do chat
+          </span>
+          {collapsed
+            ? <ChevronDown size={14} className="ml-auto text-gray-400 shrink-0" />
+            : <ChevronUp size={14} className="ml-auto text-gray-400 shrink-0" />}
+        </button>
+        {!collapsed && summary.unread > 0 && (
+          <button type="button" onClick={onReadAll}
+            className="flex items-center gap-1 text-[11px] font-medium shrink-0"
+            style={{ color: NAVY }} data-testid="mi-pinned-notices-read-all">
+            <CheckCheck size={13} /> Marcar todos como lidos
+          </button>
+        )}
+      </div>
+      {!collapsed && (
+        <div className="max-h-[34dvh] overflow-y-auto border-t border-gray-100 px-3 py-2 space-y-3"
+          data-testid="mi-pinned-notices-list">
+          {notices.map(notice => (
+            <article key={notice.id}
+              className={`rounded-lg border px-3 py-2 ${notice.unread ? 'border-gray-300 bg-gray-50' : 'border-gray-100 bg-white'}`}
+              data-testid={`mi-pinned-notice-${notice.id}`}>
+              <div className="flex items-center gap-2 text-[11px] text-gray-500">
+                <span className="h-2 w-2 rounded-full shrink-0"
+                  style={{ background: NOTICE_SEVERITY_DOT[notice.severity] || NOTICE_SEVERITY_DOT.media }}
+                  aria-hidden="true" />
+                <span className="flex items-center gap-1">
+                  <Clock size={11} /> {noticeTimeLabel(notice.created_at)}
+                </span>
+                {notice.unread && (
+                  <span className="font-semibold" style={{ color: RED }}>novo</span>
+                )}
+                <button type="button" onClick={() => onDismiss(notice)}
+                  aria-label="Dispensar aviso" title="Dispensar aviso"
+                  className="ml-auto text-gray-400 hover:text-red-600"
+                  data-testid={`mi-pinned-notice-dismiss-${notice.id}`}>
+                  <X size={14} />
+                </button>
+              </div>
+              <div className="mt-1 text-gray-800">
+                <MessageBody content={notice.content || notice.body || notice.title} compact />
+              </div>
+              <SuggestedActions message={notice}
+                onPick={(prompt) => onSuggested(notice, prompt)}
+                disabled={!composerEnabled()} />
+              <div className="mt-2 flex flex-wrap gap-3 text-[11px] font-medium">
+                {notice.unread && (
+                  <button type="button" onClick={() => onRead(notice)}
+                    style={{ color: NAVY }}
+                    data-testid={`mi-pinned-notice-read-${notice.id}`}>
+                    Marcar como lido
+                  </button>
+                )}
+                <button type="button" onClick={() => onDone(notice)}
+                  className="text-gray-600 hover:text-gray-900"
+                  data-testid={`mi-pinned-notice-done-${notice.id}`}>
+                  Concluir
+                </button>
+                <button type="button" onClick={() => onDismiss(notice)}
+                  className="text-gray-500 hover:text-red-600"
+                  data-testid={`mi-pinned-notice-dismiss-text-${notice.id}`}>
+                  Dispensar
+                </button>
+              </div>
+            </article>
+          ))}
+        </div>
+      )}
     </div>
   );
 };
@@ -1600,7 +1699,7 @@ const EmptyState = ({ onPick, onVoice, voiceStatus, audioLevel }) => (
 );
 
 export default function MiPage() {
-  const { token } = useAuth();
+  const { token, user } = useAuth();
   const call = useMiCall();
   const auth = useCallback(() => ({ headers: { Authorization: `Bearer ${token}` } }), [token]);
   const [convs, setConvs] = useState([]);
@@ -1631,6 +1730,18 @@ export default function MiPage() {
   const [agentStatus, setAgentStatus] = useState({ connected: false, devices: [] });
   const [pairCode, setPairCode] = useState("");
   const [vaultOpen, setVaultOpen] = useState(false);
+  // Avisos fixados no topo do chat: estado recolhido lembrado por
+  // usuário (backend + cache local), aviso novo reabre o bloco.
+  const noticesPrefKey = `mi-notices-collapsed:${user?.email || 'anon'}`;
+  const [notices, setNotices] = useState([]);
+  const [noticesCollapsed, setNoticesCollapsed] = useState(() => {
+    try { return localStorage.getItem(noticesPrefKey) === '1'; }
+    catch { return false; }
+  });
+  const knownNoticeIdsRef = useRef(new Set());
+  const noticesInitRef = useRef(false);
+  const noticesCollapsedRef = useRef(noticesCollapsed);
+  noticesCollapsedRef.current = noticesCollapsed;
   const fileRef = useRef(null);
   const endRef = useRef(null);
 
@@ -1699,6 +1810,80 @@ export default function MiPage() {
   const loadConvs = useCallback(async () => {
     try { setConvs((await axios.get(`${API}/mi/conversations`, auth())).data); } catch { /* ignore */ }
   }, [auth]);
+
+  // --- Avisos fixados -----------------------------------------------------
+  const persistNoticesCollapsed = useCallback((collapsed) => {
+    setNoticesCollapsed(collapsed);
+    try { localStorage.setItem(noticesPrefKey, collapsed ? '1' : '0'); }
+    catch { /* cache local é só reforço */ }
+    axios.put(`${API}/mi/notices/prefs`, { collapsed }, auth())
+      .catch(() => { /* estado local já aplicado */ });
+  }, [auth, noticesPrefKey]);
+
+  const applyNotices = useCallback((data) => {
+    const rows = data?.notices || [];
+    if (!noticesInitRef.current) {
+      // Primeira carga: vale o estado lembrado do usuário no backend.
+      noticesInitRef.current = true;
+      if (typeof data?.collapsed === 'boolean') {
+        setNoticesCollapsed(data.collapsed);
+        try {
+          localStorage.setItem(noticesPrefKey, data.collapsed ? '1' : '0');
+        } catch { /* ignore */ }
+      }
+    } else if (shouldReopenNotices({
+      knownIds: knownNoticeIdsRef.current, notices: rows,
+      collapsed: noticesCollapsedRef.current, initialized: true,
+    })) {
+      // Aviso novo com o bloco recolhido: reabre para não passar batido.
+      persistNoticesCollapsed(false);
+    }
+    knownNoticeIdsRef.current = new Set(rows.map(n => n.id));
+    setNotices(rows);
+  }, [noticesPrefKey, persistNoticesCollapsed]);
+
+  const refreshNotices = useCallback(async () => {
+    try {
+      const res = await axios.get(`${API}/mi/notices`, auth());
+      applyNotices(res.data);
+    } catch { /* avisos são reforço; não quebram o chat */ }
+  }, [auth, applyNotices]);
+
+  useEffect(() => {
+    refreshNotices();
+    const timer = setInterval(refreshNotices, 15000);
+    return () => clearInterval(timer);
+  }, [refreshNotices]);
+
+  const noticeAction = async (notice, action) => {
+    // Otimista para dispensar/concluir; o backend confirma a lista.
+    if (action !== 'read') {
+      setNotices(prev => prev.filter(n => n.id !== notice.id));
+    } else {
+      setNotices(prev => prev.map(n => (n.id === notice.id
+        ? { ...n, status: 'read', unread: false } : n)));
+    }
+    try {
+      const res = await axios.post(
+        `${API}/mi/notices/${encodeURIComponent(notice.id)}/${action}`,
+        {}, auth());
+      applyNotices(res.data);
+    } catch {
+      toast.error('Não consegui atualizar o aviso.');
+      refreshNotices();
+    }
+  };
+
+  const readAllNotices = async () => {
+    setNotices(prev => prev.map(n => ({ ...n, status: 'read', unread: false })));
+    try {
+      const res = await axios.post(`${API}/mi/notices/read-all`, {}, auth());
+      applyNotices(res.data);
+    } catch {
+      toast.error('Não consegui marcar os avisos como lidos.');
+      refreshNotices();
+    }
+  };
 
   const refreshAgent = useCallback(async () => {
     try {
@@ -2191,6 +2376,16 @@ export default function MiPage() {
               <button onClick={newConv} className="md:hidden flex items-center gap-1 text-xs font-medium" style={{ color: NAVY }} data-testid="mi-new-conversation-mobile-btn"><Plus size={14} /> Nova</button>
             </div>
           </div>
+          <PinnedNotices notices={notices} collapsed={noticesCollapsed}
+            onToggle={() => persistNoticesCollapsed(!noticesCollapsed)}
+            onRead={(notice) => noticeAction(notice, 'read')}
+            onDismiss={(notice) => noticeAction(notice, 'dismiss')}
+            onDone={(notice) => noticeAction(notice, 'done')}
+            onReadAll={readAllNotices}
+            onSuggested={(notice, prompt) => {
+              if (notice.unread) noticeAction(notice, 'read');
+              send(prompt);
+            }} />
           <div className="flex-1 min-h-0 overflow-y-auto px-4 py-6" data-testid="mi-messages" aria-label="Histórico da conversa">
             {messages.length === 0 && activeRuns.length === 0 ? <EmptyState onPick={send} onVoice={toggleVoice} voiceStatus={voice.status} audioLevel={call.audioLevel} /> : (
               <div className="max-w-3xl mx-auto space-y-5">
