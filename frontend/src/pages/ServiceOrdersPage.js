@@ -563,12 +563,28 @@ const fetchOrders = useCallback(async () => {
   const handleSync = async () => {
     setSyncing(true);
     try {
-      await axios.post(`${API}/telecontrol/sync?days=${syncDays}`, {}, getAuthHeader());
-      toast.success(`Sincronização iniciada (últimos ${syncDays} dias)`);
-      setTimeout(() => {
-        fetchOrders();
-        setSyncing(false);
-      }, 2000);
+      const { data } = await axios.post(`${API}/telecontrol/sync?days=${syncDays}`, {}, getAuthHeader());
+      toast.success(`Sincronização Hisense + HQ iniciada (últimos ${syncDays} dias). Acompanhando até terminar...`);
+      const syncId = data?.sync_id;
+      if (!syncId) { fetchOrders(); setSyncing(false); return; }
+      // Acompanha até concluir: nada de "iniciada" sem resultado.
+      for (let i = 0; i < 120; i += 1) {
+        await new Promise((r) => setTimeout(r, 5000));
+        const { data: st } = await axios.get(`${API}/telecontrol/sync/${syncId}`, getAuthHeader());
+        if (st.status === 'completed' || st.status === 'completed_with_errors' || st.status === 'failed' || st.status === 'stale') {
+          fetchOrders();
+          if (st.status === 'completed') {
+            toast.success(`Sincronização concluída: ${st.orders_synced || 0} OS novas, ${st.orders_updated || 0} atualizadas.`);
+          } else {
+            toast.error(`Sincronização ${st.status === 'failed' ? 'falhou' : 'terminou com erros'}: ${(st.errors || []).join(' | ').slice(0, 300) || 'veja o registro'} (${st.orders_synced || 0} novas, ${st.orders_updated || 0} atualizadas)`);
+          }
+          setSyncing(false);
+          return;
+        }
+      }
+      toast.error('Sincronização ainda rodando após 10 min; ela continua em segundo plano e o resultado fica registrado.');
+      fetchOrders();
+      setSyncing(false);
     } catch (error) {
       toast.error(error.response?.data?.detail || 'Erro ao sincronizar');
       setSyncing(false);

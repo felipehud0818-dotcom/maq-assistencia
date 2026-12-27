@@ -2097,6 +2097,33 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
                 except Exception as e:
                     logger.error(f"[Mi] simulate_route falhou: {e!r}")
                     actions.append({"id": aid, "type": "route", "summary": f"Não consegui calcular a rota: {getattr(e, 'detail', e)}", "status": "error"})
+            elif a["type"] == "sync_orders":
+                # Sincronizar executa direto (pedido explícito do usuário,
+                # importação idempotente): sem cartão de Confirmar que pode
+                # sumir. Registra a ação com o resultado/sync_id.
+                try:
+                    res = await mi_agent.execute(db, a, {"email": email})
+                    text = res.get("text") if isinstance(res, dict) else str(res)
+                    sync_id = res.get("sync_id") if isinstance(res, dict) else None
+                    await mongo_db["mi_actions"].insert_one({
+                        "id": aid, "user_email": email, "conversation_id": cid,
+                        "action": a, "status": "done", "result": text,
+                        "sync_id": sync_id, "created_at": now,
+                        "run_id": run_id, "task_id": run_id})
+                    answer = f"{answer}\n\n{text}".strip()
+                    actions.append({"id": aid, "type": "sync_orders",
+                                    "summary": text, "status": "done",
+                                    "sync_id": sync_id})
+                except Exception as e:
+                    logger.error(f"[Mi] sync_orders falhou: {e!r}")
+                    msg = f"Sincronização Telecontrol falhou: {getattr(e, 'detail', e)}"
+                    await mongo_db["mi_actions"].insert_one({
+                        "id": aid, "user_email": email, "conversation_id": cid,
+                        "action": a, "status": "error", "result": msg,
+                        "created_at": now, "run_id": run_id, "task_id": run_id})
+                    answer = f"{answer}\n\n{msg}".strip()
+                    actions.append({"id": aid, "type": "sync_orders",
+                                    "summary": msg, "status": "error"})
             elif a["type"] in mi_agent.CONFIRM_TYPES:
                 if a["type"] == "generate_laudo" and not a.get("photos"):
                     a["photos"] = conv_photos

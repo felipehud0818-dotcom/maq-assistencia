@@ -3662,12 +3662,19 @@ async def _mi_sync_orders():
         raise ValueError("Sincronização indisponível neste ambiente (Playwright ausente)")
     running = await db.sync_logs.find_one({"status": "running"})
     if running:
-        return "Já existe uma sincronização em andamento."
+        return {"text": "Já existe uma sincronização Hisense + HQ em andamento "
+                        f"(sync {running.get('id')}); ela continua rodando e o "
+                        "resultado fica registrado.",
+                "sync_id": running.get("id")}
     sync_id = str(uuid.uuid4())
     await db.sync_logs.insert_one({"id": sync_id, "timestamp": datetime.now(timezone.utc).isoformat(), "status": "running",
                                    "orders_synced": 0, "orders_updated": 0, "days_range": 30, "errors": []})
     asyncio.create_task(run_background_sync(sync_id, 30))
-    return "Sincronização Hisense + HQ iniciada (último mês). As ordens aparecem em alguns minutos."
+    return {"text": "Sincronização Hisense + HQ iniciada agora (último mês até "
+                    f"hoje, sync {sync_id}). Ela roda em segundo plano; ao "
+                    "terminar, o registro mostra quantas OS entraram e "
+                    "quantas foram atualizadas.",
+            "sync_id": sync_id}
 
 _mi_agent.SYNC_ORDERS = _mi_sync_orders
 

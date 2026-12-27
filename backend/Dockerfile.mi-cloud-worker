@@ -5,7 +5,7 @@ FROM mcr.microsoft.com/playwright/python:v1.58.0-noble
 
 WORKDIR /app/backend
 COPY backend/requirements.txt ./requirements.txt
-RUN pip install --no-cache-dir motor pymongo httpx openai fastapi pydantic \
+RUN pip install --no-cache-dir motor==3.3.1 pymongo==4.5.0 httpx==0.28.1 openai==1.99.9 fastapi pydantic \
     openpyxl python-docx reportlab playwright==1.58.0
 COPY backend/mi_*.py ./
 RUN mkdir -p /data/mi-cloud-profiles /data/mi-cloud-work \

@@ -105,7 +105,7 @@ ACTIONS_PROMPT = (
     "(preenche Taxa de Visita, marca paga, anexa o comprovante e lança a entrada recebida no Financeiro). Use os dados da seção "
     "'Comprovantes lidos'. Se o comprovante não deixar claro qual é a OS, procure pelo nome do pagador nas OSs; se ainda houver dúvida, "
     "pergunte o número da OS antes. Avise se o valor do comprovante for diferente da taxa já cadastrada na OS.\n"
-    '- {"type":"sync_orders"} → puxa as ordens do Telecontrol (Hisense e HQ ao mesmo tempo, do último mês até hoje).\n'
+    '- {"type":"sync_orders"} → puxa as ordens do Telecontrol (Hisense e HQ ao mesmo tempo, do último mês até hoje). Executa direto, sem cartão de confirmação.\n'
     '- {"type":"generate_laudo","os_number":"...","technical_diagnosis":"...","installation_correct":"SIM|NÃO","required_parts":"...",'
     '"technical_notes":"...","final_status":"..."} → gera o laudo com as fotos enviadas na conversa (na ordem FOTO 1..8; '
     "as que faltarem vêm da OS). Escreva technical_diagnosis ESTENDIDO, técnico e profissional, a partir do que o usuário "
@@ -115,14 +115,14 @@ ACTIONS_PROMPT = (
     "→ calcula NA HORA a rota real (Google, com trânsito): ordem otimizada, km e minutos por trecho e total, link do Maps. "
     "Não grava nada. Use sempre que pedirem para calcular/simular rota ou roteiro; nunca invente distâncias.\n"
     '- {"type":"generate_pdf","title":"...","content":"texto completo do documento"} → gera PDF novo do zero e devolve link.\n'
-    "Ações create_route/update_route/update_os/create_os/send_whatsapp/delete_os/sync_orders/generate_laudo/register_fee_payment ficam aguardando o usuário clicar em Confirmar; diga isso em uma frase. "
+    "Ações create_route/update_route/update_os/create_os/send_whatsapp/delete_os/generate_laudo/register_fee_payment ficam aguardando o usuário clicar em Confirmar; diga isso em uma frase. "
     "Nunca escreva o JSON fora do bloco <acoes>."
 )
 OS_EDITABLE = {"status", "technician", "observations", "attendance_date", "priority", "reported_defect", "technical_diagnosis",
                "required_parts", "customer_name", "phone1", "address", "number", "neighborhood", "city", "model",
                "serial_number", "product", "service_type", "visit_fee", "visit_fee_paid", "installation_correct",
                "voltage_f1f2", "voltage_f1_terra", "voltage_f2_terra", "batch"}
-CONFIRM_TYPES = {"create_route", "update_route", "update_os", "create_os", "send_whatsapp", "delete_os", "sync_orders", "generate_laudo",
+CONFIRM_TYPES = {"create_route", "update_route", "update_os", "create_os", "send_whatsapp", "delete_os", "generate_laudo",
                  "register_fee_payment", "browser_task", "whatsapp_web_task"}
 CREATE_OS = None  # injetado pelo server.py (cria OS reutilizando o endpoint)
 SYNC_ORDERS = None  # injetado pelo server.py (sync Hisense + HQ)

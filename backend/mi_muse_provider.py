@@ -59,7 +59,7 @@ def _client() -> AsyncOpenAI:
         client = AsyncOpenAI(
             api_key=api_key,
             base_url=base_url,
-            timeout=httpx.Timeout(90.0, connect=15.0),
+            timeout=90.0,  # numérico: compatível com httpx e httpx2 (openai novo)
             max_retries=2,
         )
         _client_cache.clear()
