@@ -223,6 +223,19 @@ export function voiceReducer(state, action) {
       };
     }
 
+    case 'ASK_REPEAT': {
+      // Transcrição incerta/curta demais: pede para repetir em vez de
+      // interpretar errado e sair falando uma resposta inventada.
+      if (s.status !== VOICE_STATUS.LISTENING) return { state: s, effects: [] };
+      return {
+        state: { ...s, status: VOICE_STATUS.SPEAKING, interimTranscript: '' },
+        effects: fx(
+          { type: VOICE_EFFECT.SPEAK, text: 'Não entendi direito. Pode repetir, por favor?' },
+          s.continuous ? startFx() : null,
+        ),
+      };
+    }
+
     case 'SPEECH_ENDED': {
       if (s.status !== VOICE_STATUS.SPEAKING) return { state: s, effects: [] };
       if (s.continuous) {
@@ -277,19 +290,36 @@ export function voiceCapabilities(win) {
 
 // --- Transcrição ------------------------------------------------------------
 
-// Extrai texto final/interino de um evento onresult (ou objeto equivalente).
+// Extrai texto final/interino de um evento onresult (ou objeto
+// equivalente), escolhendo a alternativa de maior confiança de cada
+// resultado (maxAlternatives > 1) e expondo a confiança do trecho final
+// para a tela não transformar transcrição incerta em turno.
 export function extractTranscript(event) {
   const results = event?.results || [];
   const start = Number.isInteger(event?.resultIndex) ? event.resultIndex : 0;
   let finalText = '';
   let interimText = '';
+  let finalConfidence = null;
   for (let i = start; i < results.length; i += 1) {
     const result = results[i];
-    const transcript = result?.[0]?.transcript || '';
-    if (result?.isFinal) finalText += transcript;
-    else interimText += transcript;
+    let best = result?.[0] || null;
+    for (let j = 1; j < (result?.length || 0); j += 1) {
+      if ((result[j]?.confidence || 0) > (best?.confidence || 0)) best = result[j];
+    }
+    const transcript = best?.transcript || '';
+    if (result?.isFinal) {
+      finalText += transcript;
+      const conf = Number(best?.confidence);
+      if (Number.isFinite(conf) && conf > 0) {
+        finalConfidence = finalConfidence === null ? conf : Math.min(finalConfidence, conf);
+      }
+    } else interimText += transcript;
   }
-  return { finalText: finalText.trim(), interimText: interimText.trim() };
+  return {
+    finalText: finalText.trim(),
+    interimText: interimText.trim(),
+    finalConfidence,
+  };
 }
 
 const NUMBER_WORDS = ['zero', 'um', 'dois', 'tres', 'quatro', 'cinco', 'seis',
@@ -304,22 +334,164 @@ const normalizeWords = (text) => String(text || '')
   // A síntese lê "3" como "três" e o reconhecimento devolve a palavra.
   .map((w) => (/^\d+$/.test(w) && NUMBER_WORDS[Number(w)]) || w);
 
-// O microfone pode captar a própria voz sintetizada saindo do alto-falante.
-// Se quase todas as palavras ouvidas estão no texto falado, é eco, não é o
-// usuário interrompendo.
+// --- Anti-eco e qualidade do turno ouvido ----------------------------------
+// Relato do Felipe: "a MI escuta sua própria voz e fica perguntando pra si
+// mesma o que acabou de falar; não escuta direito, interpreta mal e já sai
+// falando — rápida, mas errada". Causas: o eco só era filtrado DURANTE a
+// fala (transcrição final da própria voz que chegava depois do fim da
+// fala virava turno do usuário) e cada frase final era enviada na hora,
+// sem esperar o usuário terminar. Correção: memória das frases faladas
+// há pouco aplicada em qualquer estado, endpointing com silêncio de
+// verdade juntando finais consecutivos, barge-in só com fala diferente e
+// sustentada, e fragmento incerto pede repetição em vez de virar turno.
+
+export const VOICE_ENDPOINTING = {
+  // Silêncio após o último trecho final/interino antes de fechar o turno.
+  silenceMs: 1200,
+  // Fala diferente sustentada por este tempo (ou em 2+ resultados
+  // interinos crescentes) para cortar a MI: eco solto não interrompe.
+  bargeInSustainMs: 450,
+  // Janela em que uma frase falada pela MI ainda pode voltar como eco.
+  echoWindowMs: 25000,
+  // Abaixo disso, transcrição curta é incerta demais para virar turno.
+  minConfidence: 0.5,
+};
+
+// Similaridade por subsequência de palavras: a transcrição do eco costuma
+// ser um trecho (às vezes com palavras trocadas) do que ela falou.
+export function heardEchoRatio(heard, spoken) {
+  const heardWords = normalizeWords(heard);
+  const spokenWords = normalizeWords(spoken);
+  if (!heardWords.length || !spokenWords.length) return 0;
+  // Maior subsequência comum (ordem preservada) sobre o ouvido.
+  let prev = new Array(spokenWords.length + 1).fill(0);
+  for (const word of heardWords) {
+    const cur = new Array(spokenWords.length + 1).fill(0);
+    for (let j = 1; j <= spokenWords.length; j += 1) {
+      cur[j] = word === spokenWords[j - 1]
+        ? prev[j - 1] + 1
+        : Math.max(prev[j], cur[j - 1]);
+    }
+    prev = cur;
+  }
+  return prev[spokenWords.length] / heardWords.length;
+}
+
+// O microfone pode captar a própria voz sintetizada saindo do
+// alto-falante. Se a maior parte do ouvido é subsequência do que ela
+// falou (agora ou há pouco), é eco — nunca turno do usuário.
 export function isLikelyEcho(heard, spoken) {
   const heardWords = normalizeWords(heard);
   if (!heardWords.length) return true;
-  const spokenWords = new Set(normalizeWords(spoken));
-  if (!spokenWords.size) return false;
-  const overlap = heardWords.filter((w) => spokenWords.has(w)).length;
-  return overlap / heardWords.length >= 0.7;
+  if (!normalizeWords(spoken).length) return false;
+  return heardEchoRatio(heard, spoken) >= 0.65;
 }
 
 export function isBargeIn(heard, spoken) {
   const words = normalizeWords(heard);
   if (words.length < 2) return false;
   return !isLikelyEcho(heard, spoken);
+}
+
+// Comandos curtos legítimos de uma palavra; o resto de uma palavra só é
+// fragmento/ruído e não vira turno.
+const SHORT_COMMANDS = new Set([
+  'sim', 'nao', 'para', 'pare', 'cancela', 'cancelar', 'continua',
+  'continuar', 'repete', 'repetir', 'obrigado', 'obrigada', 'oi', 'ola',
+  'tchau', 'espera', 'aguarda', 'pronto', 'certo', 'entendi',
+]);
+const FILLER_WORDS = new Set(['hum', 'ah', 'eh', 'ta', 'ne', 'ai', 'oh', 'uhum']);
+
+// Classifica um trecho final ouvido: 'echo' (descarta), 'uncertain'
+// (pede repetição) ou 'turn' (pode entrar no buffer do turno).
+export function classifyHeardTurn({ text, confidence = null, recentSpoken = '' } = {}) {
+  const clean = String(text || '').trim();
+  const words = normalizeWords(clean);
+  if (!words.length) return { kind: 'echo', text: clean };
+  if (recentSpoken && isLikelyEcho(clean, recentSpoken)) {
+    return { kind: 'echo', text: clean };
+  }
+  if (words.every((w) => FILLER_WORDS.has(w))) {
+    return { kind: 'uncertain', text: clean };
+  }
+  if (words.length < 2 && !SHORT_COMMANDS.has(words[0])) {
+    return { kind: 'uncertain', text: clean };
+  }
+  if (confidence !== null && confidence !== undefined
+    && Number(confidence) < VOICE_ENDPOINTING.minConfidence
+    && words.length < 4) {
+    return { kind: 'uncertain', text: clean };
+  }
+  return { kind: 'turn', text: clean };
+}
+
+// Junta trechos finais consecutivos do mesmo turno sem duplicar a
+// sobreposição que o reconhecimento às vezes repete entre sessões.
+export function mergeTurnSegments(existing, next) {
+  const a = String(existing || '').trim();
+  const b = String(next || '').trim();
+  if (!a) return b;
+  if (!b) return a;
+  const aWords = normalizeWords(a);
+  const bWords = normalizeWords(b);
+  const maxOverlap = Math.min(aWords.length, bWords.length);
+  for (let k = maxOverlap; k > 0; k -= 1) {
+    if (aWords.slice(-k).join(' ') === bWords.slice(0, k).join(' ')) {
+      const rest = b.split(/\s+/).slice(k).join(' ');
+      return rest ? `${a} ${rest}` : a;
+    }
+  }
+  return `${a} ${b}`;
+}
+
+// Buffer de endpointing: o turno só fecha depois de silêncio de verdade
+// (VOICE_ENDPOINTING.silenceMs sem trecho novo). Interino novo enquanto
+// há trecho guardado reinicia a espera — o usuário ainda está falando.
+// Rapidez não pode custar precisão: nada é enviado no meio da frase.
+export function createTurnBuffer({
+  silenceMs = VOICE_ENDPOINTING.silenceMs,
+  onTurn = () => {},
+  setTimeoutFn = (fn, ms) => setTimeout(fn, ms),
+  clearTimeoutFn = (id) => clearTimeout(id),
+} = {}) {
+  let text = '';
+  let timer = null;
+  const disarm = () => {
+    if (timer !== null) { clearTimeoutFn(timer); timer = null; }
+  };
+  const arm = () => {
+    disarm();
+    timer = setTimeoutFn(() => {
+      timer = null;
+      const turn = text.trim();
+      text = '';
+      if (turn) onTurn(turn);
+    }, silenceMs);
+  };
+  return {
+    pushFinal(segment) {
+      const clean = String(segment || '').trim();
+      if (!clean) return;
+      text = mergeTurnSegments(text, clean);
+      arm();
+    },
+    // Interino indica fala em andamento: segura o fechamento do turno.
+    pushInterim() {
+      if (text) arm();
+    },
+    flush() {
+      disarm();
+      const turn = text.trim();
+      text = '';
+      if (turn) onTurn(turn);
+      return turn;
+    },
+    clear() {
+      disarm();
+      text = '';
+    },
+    pending: () => text,
+  };
 }
 
 // --- Texto para fala ---------------------------------------------------------

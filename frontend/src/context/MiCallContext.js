@@ -10,7 +10,8 @@ import { MiCallFab } from '../components/mi/MiCallFab';
 import {
   VOICE_STATUS, createVoiceState, voiceReducer,
   voiceCapabilities, getRecognitionConstructor, extractTranscript,
-  isLikelyEcho, isBargeIn, summarizeForSpeech,
+  isLikelyEcho, isBargeIn, classifyHeardTurn, createTurnBuffer,
+  VOICE_ENDPOINTING, summarizeForSpeech,
   classifyRecognitionError, recognitionErrorMessage, splitSpeechSentences,
   parseVoiceError, createSpeechQueue, voiceWatchdogAction, VOICE_WATCHDOG,
 } from '../lib/miVoice';
@@ -105,6 +106,14 @@ export const MiCallProvider = ({ children }) => {
   const recognitionErrorsRef = useRef(0);
   const lastStreamActivityRef = useRef(0);
   const statusSinceRef = useRef(Date.now());
+  // Anti-eco: frases que a MI falou há pouco. A transcrição final da
+  // própria voz pode chegar DEPOIS do fim da fala; sem esta memória ela
+  // virava "pergunta do usuário" e a MI respondia a si mesma.
+  const recentSpokenRef = useRef([]); // [{text, at}]
+  const turnBufferRef = useRef(null); // endpointing do turno do usuário
+  const bargeCandidateRef = useRef(null); // {text, since, hits}
+  const lastAskRepeatRef = useRef(0);
+  const micStreamRef = useRef(null); // stream só p/ cancelamento de eco
 
   // --- Conversa -----------------------------------------------------------
 
@@ -155,6 +164,47 @@ export const MiCallProvider = ({ children }) => {
 
   // --- Motor de voz (único; movido da tela da MI sem duplicar) ------------
 
+  const recentSpokenText = useCallback(() => {
+    const cutoff = Date.now() - VOICE_ENDPOINTING.echoWindowMs;
+    recentSpokenRef.current = recentSpokenRef.current
+      .filter((entry) => entry.at >= cutoff);
+    return recentSpokenRef.current.map((entry) => entry.text).join(' ');
+  }, []);
+
+  // Buffer de endpointing: junta finais consecutivos e só fecha o turno
+  // após silêncio de verdade — nada de responder no meio da frase.
+  const getTurnBuffer = useCallback(() => {
+    if (!turnBufferRef.current) {
+      turnBufferRef.current = createTurnBuffer({
+        onTurn: (text) => dispatchVoiceRef.current?.({ type: 'FINAL', text }),
+      });
+    }
+    return turnBufferRef.current;
+  }, []);
+
+  // Microfone com cancelamento de eco/ruído do próprio navegador. O
+  // stream não é gravado nem enviado; ele só mantém o pipeline de áudio
+  // com AEC ativo durante a chamada. Sem suporte, segue sem ele.
+  const acquireMicStream = useCallback(async () => {
+    if (micStreamRef.current || !navigator.mediaDevices?.getUserMedia) return;
+    try {
+      micStreamRef.current = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
+    } catch { /* reconhecimento continua sem o stream auxiliar */ }
+  }, []);
+
+  const releaseMicStream = useCallback(() => {
+    try {
+      micStreamRef.current?.getTracks().forEach((track) => track.stop());
+    } catch { /* já parado */ }
+    micStreamRef.current = null;
+  }, []);
+
   const stopRecognition = useCallback(() => {
     if (restartTimerRef.current) { clearTimeout(restartTimerRef.current); restartTimerRef.current = null; }
     try { recognitionRef.current?.stop(); } catch { /* já parado */ }
@@ -193,8 +243,10 @@ export const MiCallProvider = ({ children }) => {
     const recognition = new Recognition();
     recognition.lang = 'pt-BR';
     recognition.interimResults = true;
-    recognition.continuous = false; // uma frase por sessão; reabrimos nós
-    recognition.maxAlternatives = 1;
+    // Sessão contínua: finais consecutivos do mesmo turno são juntados
+    // pelo buffer de endpointing, sem perder o começo da frase seguinte.
+    recognition.continuous = true;
+    recognition.maxAlternatives = 3;
     recognition.onstart = () => {
       recognitionActiveRef.current = true;
       recognitionStartedAtRef.current = Date.now();
@@ -202,21 +254,72 @@ export const MiCallProvider = ({ children }) => {
     recognition.onresult = (event) => {
       recognitionLastResultAtRef.current = Date.now();
       recognitionErrorsRef.current = 0;
-      const { finalText, interimText } = extractTranscript(event);
+      const { finalText, interimText, finalConfidence } = extractTranscript(event);
       const current = voiceRef.current.status;
+      const recent = recentSpokenText();
+      const buffer = getTurnBuffer();
       if (current === VOICE_STATUS.SPEAKING) {
-        // Ouvido de interrupção: ignora o eco da própria voz sintetizada.
-        if (finalText && !isLikelyEcho(finalText, spokenTextRef.current)) {
-          dispatchVoiceRef.current?.({ type: 'FINAL', text: finalText });
-        } else if (interimText && isBargeIn(interimText, spokenTextRef.current)) {
-          dispatchVoiceRef.current?.({ type: 'BARGE_IN' });
-          dispatchVoiceRef.current?.({ type: 'INTERIM', text: interimText });
+        // Ouvido de interrupção com anti-eco: a própria voz nunca gera
+        // turno. Barge-in só com fala claramente diferente e sustentada
+        // (interinos crescentes), cortando o áudio e ouvindo o restante.
+        if (interimText && isBargeIn(interimText, recent)) {
+          const now = Date.now();
+          const candidate = bargeCandidateRef.current;
+          if (candidate && interimText.length >= candidate.text.length) {
+            candidate.text = interimText;
+            candidate.hits += 1;
+          } else {
+            bargeCandidateRef.current = { text: interimText, since: now, hits: 1 };
+          }
+          const c = bargeCandidateRef.current;
+          if (c.hits >= 2 || now - c.since >= VOICE_ENDPOINTING.bargeInSustainMs) {
+            bargeCandidateRef.current = null;
+            dispatchVoiceRef.current?.({ type: 'BARGE_IN' });
+            dispatchVoiceRef.current?.({ type: 'INTERIM', text: interimText });
+          }
+          return;
+        }
+        if (interimText) bargeCandidateRef.current = null; // era eco
+        if (finalText) {
+          const heard = classifyHeardTurn({
+            text: finalText, confidence: finalConfidence, recentSpoken: recent,
+          });
+          const words = finalText.trim().split(/\s+/).length;
+          // Final diferente e substancial durante a fala também é
+          // interrupção; fragmento solto é tratado como eco/ruído.
+          if (heard.kind === 'turn' && words >= 3) {
+            bargeCandidateRef.current = null;
+            dispatchVoiceRef.current?.({ type: 'BARGE_IN' });
+            buffer.pushFinal(finalText);
+          }
         }
         return;
       }
       if (current !== VOICE_STATUS.LISTENING) return;
-      if (finalText) dispatchVoiceRef.current?.({ type: 'FINAL', text: finalText });
-      else if (interimText) dispatchVoiceRef.current?.({ type: 'INTERIM', text: interimText });
+      if (interimText && !isLikelyEcho(interimText, recent)) {
+        buffer.pushInterim(); // usuário ainda falando: segura o turno
+        dispatchVoiceRef.current?.({ type: 'INTERIM', text: interimText });
+      }
+      if (finalText) {
+        const heard = classifyHeardTurn({
+          text: finalText, confidence: finalConfidence, recentSpoken: recent,
+        });
+        if (heard.kind === 'echo') return; // própria voz: nunca vira turno
+        if (heard.kind === 'uncertain') {
+          if (buffer.pending()) { buffer.pushFinal(finalText); return; }
+          // Incerto/curto demais: pede repetição em vez de interpretar
+          // errado. Cooldown evita loop de pedidos.
+          if (Date.now() - lastAskRepeatRef.current > 8000) {
+            lastAskRepeatRef.current = Date.now();
+            streamSpeechRef.current = {
+              buffer: '', spoken: 1, finished: true, cancelled: false,
+            };
+            dispatchVoiceRef.current?.({ type: 'ASK_REPEAT' });
+          }
+          return;
+        }
+        buffer.pushFinal(finalText);
+      }
     };
     recognition.onerror = (event) => {
       recognitionErrorsRef.current += 1;
@@ -239,7 +342,7 @@ export const MiCallProvider = ({ children }) => {
     } catch {
       recognitionActiveRef.current = false;
     }
-  }, []);
+  }, [recentSpokenText, getTurnBuffer]);
 
   // Voz da MI na chamada é SEMPRE ElevenLabs (regra do Felipe): sem
   // pular frase e sem cair para a voz do navegador. A fila busca o áudio
@@ -364,6 +467,10 @@ export const MiCallProvider = ({ children }) => {
     const spoken = String(sentence || '').trim();
     if (!spoken) return;
     spokenTextRef.current = `${spokenTextRef.current} ${spoken}`.trim();
+    recentSpokenRef.current = [
+      ...recentSpokenRef.current.slice(-11),
+      { text: spoken, at: Date.now() },
+    ];
     const queue = getSpeechQueue();
     queue.enqueue(spoken);
     speechQueueRef.current = queue.size();
@@ -667,6 +774,10 @@ export const MiCallProvider = ({ children }) => {
   const endCall = useCallback(() => {
     callOpenRef.current = false;
     callGenerationRef.current += 1; // resultado tardio não reabre contexto
+    turnBufferRef.current?.clear();
+    bargeCandidateRef.current = null;
+    recentSpokenRef.current = [];
+    releaseMicStream();
     dispatchVoiceRef.current?.({ type: 'DEACTIVATE' });
     setCallOpen(false);
     setMinimized(false);
@@ -674,7 +785,7 @@ export const MiCallProvider = ({ children }) => {
     setCallMessages([]);
     setStreamText('');
     setVoiceReason(null);
-  }, []);
+  }, [releaseMicStream]);
 
   // Inicia (ou expande) a chamada de qualquer tela, amarrada à conversa
   // aberta na tela da MI: chat novo (null) começa contexto novo na hora,
@@ -699,6 +810,7 @@ export const MiCallProvider = ({ children }) => {
     setCallOpen(true);
     setMinimized(false);
     if (!caps.recognition) return;
+    acquireMicStream();
     // Chamada pausada pela ElevenLabs: expandir não descarta a frase da
     // fila; quem retoma é o "Tentar de novo" na tela da chamada.
     if (speechQueueObjRef.current?.paused()) return;
@@ -706,13 +818,16 @@ export const MiCallProvider = ({ children }) => {
       || voiceRef.current.status === VOICE_STATUS.ERROR) {
       dispatchVoiceRef.current?.({ type: 'ACTIVATE' });
     }
-  }, [caps.recognition]);
+  }, [caps.recognition, acquireMicStream]);
 
   // Botão "nova conversa" dentro da chamada: contexto novo na hora, sem
   // encerrar a chamada. O reinício automático ao iniciar a voz num chat
   // novo continua valendo; este botão é o atalho manual.
   const startNewConversation = useCallback(() => {
     callGenerationRef.current += 1;
+    turnBufferRef.current?.clear();
+    bargeCandidateRef.current = null;
+    recentSpokenRef.current = [];
     cancelSpeech();
     adoptConversation(null);
     setCallMessages([]);

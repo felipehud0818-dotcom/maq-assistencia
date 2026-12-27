@@ -220,6 +220,101 @@ console.log(JSON.stringify(out));
         self.assertEqual(out["watchdog"],
                          ["SEND_FAILED", None, None, None])
 
+    def test_voice_anti_echo_endpointing_uncertain_barge(self):
+        # Relato do Felipe: a MI ouvia a própria voz e respondia a si
+        # mesma; interpretava mal e já saía falando. Eco tardio (após o
+        # fim da fala) é descartado, o turno espera silêncio juntando
+        # finais, fragmento incerto pede repetição e barge-in real passa.
+        voice = (REPO / "frontend" / "src" / "lib" / "miVoice.js").as_uri()
+        ctx = (REPO / "frontend" / "src" / "context"
+               / "MiCallContext.js").read_text(encoding="utf-8")
+        out = self.run_js("""
+import { createVoiceState, voiceReducer, classifyHeardTurn,
+  createTurnBuffer, mergeTurnSegments, isBargeIn, isLikelyEcho,
+  extractTranscript, VOICE_ENDPOINTING } from %s;
+const out = {};
+const spoken = 'São três ordens aguardando peças na Hisense hoje.';
+// Eco exato, eco parcial e eco com palavra trocada: descartados mesmo
+// ouvidos DEPOIS que ela terminou de falar (estado ouvindo).
+out.echoKinds = [
+  classifyHeardTurn({ text: spoken, recentSpoken: spoken }).kind,
+  classifyHeardTurn({ text: 'aguardando peças na Hisense',
+    recentSpoken: spoken }).kind,
+  classifyHeardTurn({ text: 'são três ordens aguardando pessas',
+    recentSpoken: spoken }).kind,
+];
+// Fala real do usuário não é eco; fragmento/confiança baixa é incerto;
+// comando curto legítimo vira turno.
+out.turnKinds = [
+  classifyHeardTurn({ text: 'e quantas são da HQ?', recentSpoken: spoken }).kind,
+  classifyHeardTurn({ text: 'hum', recentSpoken: spoken }).kind,
+  classifyHeardTurn({ text: 'geladeira', confidence: 0.3,
+    recentSpoken: spoken }).kind,
+  classifyHeardTurn({ text: 'sim', recentSpoken: spoken }).kind,
+  classifyHeardTurn({ text: 'para', recentSpoken: spoken }).kind,
+];
+// Barge-in real: fala diferente passa; eco não interrompe.
+out.barge = [
+  isBargeIn('espera, muda para amanhã', spoken),
+  isBargeIn('aguardando peças na Hisense', spoken),
+  isLikelyEcho('são três ordens', spoken),
+];
+// Endpointing com timers falsos: finais consecutivos juntam, interino
+// segura o fechamento e o turno só sai após o silêncio.
+{
+  let timerFn = null; const turns = [];
+  const buffer = createTurnBuffer({
+    silenceMs: VOICE_ENDPOINTING.silenceMs,
+    setTimeoutFn: (fn) => { timerFn = fn; return 1; },
+    clearTimeoutFn: () => { timerFn = null; },
+    onTurn: (t) => turns.push(t),
+  });
+  buffer.pushFinal('quero saber das ordens');
+  buffer.pushInterim(); // ainda falando: não fecha no meio da frase
+  buffer.pushFinal('da Hisense de hoje');
+  out.pendingBeforeSilence = [buffer.pending(), [...turns]];
+  timerFn(); // silêncio cumprido
+  out.turnsAfterSilence = turns;
+  out.mergeOverlap = mergeTurnSegments('ordens da Hisense', 'da Hisense hoje');
+}
+// ASK_REPEAT: ouvindo -> falando o pedido de repetição, sem enviar turno.
+{
+  let s = voiceReducer(createVoiceState(), { type: 'ACTIVATE' }).state;
+  const r = voiceReducer(s, { type: 'ASK_REPEAT' });
+  out.askRepeat = [r.state.status, r.effects.map((e) => e.type),
+    r.effects[0].text.includes('repetir')];
+}
+// Alternativa de maior confiança e confiança do final exposta.
+out.transcript = extractTranscript({ resultIndex: 0, results: [
+  Object.assign(
+    [{ transcript: 'ordens da hisense', confidence: 0.4 },
+     { transcript: 'ordens da Hisense', confidence: 0.9 }],
+    { isFinal: true })] });
+console.log(JSON.stringify(out));
+""" % json.dumps(voice))
+        self.assertEqual(out["echoKinds"], ["echo"] * 3)
+        self.assertEqual(out["turnKinds"],
+                         ["turn", "uncertain", "uncertain", "turn", "turn"])
+        self.assertEqual(out["barge"], [True, False, True])
+        self.assertEqual(out["pendingBeforeSilence"],
+                         ["quero saber das ordens da Hisense de hoje", []])
+        self.assertEqual(out["turnsAfterSilence"],
+                         ["quero saber das ordens da Hisense de hoje"])
+        self.assertEqual(out["mergeOverlap"], "ordens da Hisense hoje")
+        self.assertEqual(out["askRepeat"],
+                         ["speaking", ["speak", "start-recognition"], True])
+        self.assertEqual(out["transcript"]["finalText"],
+                         "ordens da Hisense")
+        self.assertAlmostEqual(out["transcript"]["finalConfidence"], 0.9)
+        # Motor da chamada: AEC no microfone, memória anti-eco aplicada
+        # também ouvindo, endpointing e barge-in sustentado.
+        for needle in ("echoCancellation: true", "noiseSuppression: true",
+                       "autoGainControl: true", "recentSpokenRef",
+                       "classifyHeardTurn", "createTurnBuffer",
+                       "bargeCandidateRef", "ASK_REPEAT",
+                       "recognition.continuous = true"):
+            self.assertIn(needle, ctx)
+
     def test_screen_helpers(self):
         screen = (REPO / "frontend" / "src" / "lib" / "miScreen.js").as_uri()
         out = self.run_js("""
