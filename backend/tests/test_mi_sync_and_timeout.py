@@ -46,5 +46,6 @@ def test_worker_fixa_versoes_httpx_e_openai():
 
 def test_mi_module_executa_sync_e_registra_resultado():
     src = (ROOT / "mi_module.py").read_text()
-    assert 'elif a["type"] == "sync_orders":' in src
+    assert 'elif a["type"] in mi_agent.DIRECT_TYPES:' in src
+    assert '"sync_orders"' in src and '"browser_task"' in src
     assert '"status": "done"' in src

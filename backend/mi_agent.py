@@ -115,6 +115,11 @@ ACTIONS_PROMPT = (
     "→ calcula NA HORA a rota real (Google, com trânsito): ordem otimizada, km e minutos por trecho e total, link do Maps. "
     "Não grava nada. Use sempre que pedirem para calcular/simular rota ou roteiro; nunca invente distâncias.\n"
     '- {"type":"generate_pdf","title":"...","content":"texto completo do documento"} → gera PDF novo do zero e devolve link.\n'
+    '- {"type":"browser_task","task":"descrição completa do que verificar/fazer e trazer","domains":["dominio.com.br"]} '
+    "→ executa DIRETO no navegador da MI (nuvem ou PC, conforme roteamento), sem cartão de confirmação: o usuário já pediu a "
+    "execução. Nunca diga que deixou proposta aberta, que falta confirmar cartão, nem que não tem acesso ao site tendo o "
+    "navegador da MI. Ação sensível dentro do site (enviar, salvar, excluir, pagar) pausa para aprovação no próprio executor. "
+    "Telecontrol Hisense/HQ: domains [\"posvenda.telecontrol.com.br\"].\n"
     "Ações create_route/update_route/update_os/create_os/send_whatsapp/delete_os/generate_laudo/register_fee_payment ficam aguardando o usuário clicar em Confirmar; diga isso em uma frase. "
     "Nunca escreva o JSON fora do bloco <acoes>."
 )
@@ -122,8 +127,14 @@ OS_EDITABLE = {"status", "technician", "observations", "attendance_date", "prior
                "required_parts", "customer_name", "phone1", "address", "number", "neighborhood", "city", "model",
                "serial_number", "product", "service_type", "visit_fee", "visit_fee_paid", "installation_correct",
                "voltage_f1f2", "voltage_f1_terra", "voltage_f2_terra", "batch"}
+# browser_task NÃO exige cartão: pedir a execução já é a autorização, e
+# ação sensível dentro do site pausa para aprovação no próprio executor
+# (mi_browser_tools.action_requires_approval). Cartão prévio só gerava
+# proposta órfã que o usuário não achava para confirmar.
 CONFIRM_TYPES = {"create_route", "update_route", "update_os", "create_os", "send_whatsapp", "delete_os", "generate_laudo",
-                 "register_fee_payment", "browser_task", "whatsapp_web_task"}
+                 "register_fee_payment", "whatsapp_web_task"}
+# Executam direto no pedido explícito do usuário, sem cartão.
+DIRECT_TYPES = {"sync_orders", "browser_task"}
 CREATE_OS = None  # injetado pelo server.py (cria OS reutilizando o endpoint)
 SYNC_ORDERS = None  # injetado pelo server.py (sync Hisense + HQ)
 BASE = (-19.8881334, -43.9420748)
@@ -139,6 +150,124 @@ def parse_actions(answer: str):
     except Exception:
         acts = []
     return (answer[:m.start()] + answer[m.end():]).strip(), [a for a in acts if isinstance(a, dict) and a.get("type")]
+
+
+# --- Execução direta no navegador: guardas contra proposta órfã --------
+# Regressão 27/12: a MI disse que deixou proposta aberta aguardando
+# Confirmar, o cartão nunca apareceu, o usuário confirmou no texto e a
+# MI respondeu que não tinha acesso ao Telecontrol. Estas guardas puras
+# ligam confirmação textual à proposta pendente/órfã e sintetizam a
+# tarefa quando o modelo só narra em vez de executar.
+
+_TEXT_CONFIRM = re.compile(
+    r"^\s*(sim[,.!]?\s*)?(confirmo|confirmar|confirmado|pode\s+executar|"
+    r"executa(\s+agora)?|pode\s+fazer|faz\s+ai|manda\s+ver|prossegue|"
+    r"pode\s+prosseguir|autorizo|autorizado)[\s!.]*$")
+_CARD_ASK = re.compile(
+    r"\b(cade|onde\s+(esta|ta|ficou)|nao\s+apareceu|nao\s+vejo)\b"
+    r"[^?.!]{0,30}\b(card|cartao|confirmar|proposta)\b"
+    r"|\b(card|cartao)\b[^?.!]{0,20}\?")
+_ORPHAN_CLAIM = re.compile(
+    r"(proposta\s+(nova\s+)?aberta|deixei\s+(a\s+)?proposta|"
+    r"confirmar\s+no\s+cartao|clicar\s+em\s+confirmar|"
+    r"cartao\s+para\s+voce|aguardando\s+(sua\s+)?confirmacao|"
+    r"falta\s+voce\s+(clicar|confirmar))")
+_NO_ACCESS_CLAIM = re.compile(
+    r"(nao\s+tenho\s+(o\s+)?acesso|sem\s+acesso\s+ao|"
+    r"nesta\s+conversa\s+eu\s+nao|nao\s+consigo\s+acessar|"
+    r"precisa\s+consultar\s+o\s+sistema\s+em\s+vez|"
+    r"passo\s+a\s+passo\s+para\s+voce\s+extrair)")
+_BROWSER_SITE = re.compile(
+    r"\b(telecontrol|portal|site|navegador|posvenda)\b|https?://|"
+    r"\b[a-z0-9-]+\.(com\.br|com|net|org)\b")
+_BROWSER_VERB = re.compile(
+    r"\b(verifique|verificar|confira|conferir|consulte|consultar|"
+    r"liste|listar|compare|comparar|comparativo|baixe|baixar|"
+    r"acesse|acessar|entre|abra|abrir|puxe|puxar|traga|trazer|"
+    r"execute|executar|sincronize|sincronizar|confere|verifica|"
+    r"consulta|baixa)\b")
+
+
+def is_text_confirmation(text: str) -> bool:
+    """“confirmo”/“pode executar” curto: confirma a proposta pendente."""
+    return bool(_TEXT_CONFIRM.match(_n(text)))
+
+
+def asks_where_card(text: str) -> bool:
+    return bool(_CARD_ASK.search(_n(text)))
+
+
+def claims_orphan_proposal(answer: str) -> bool:
+    return bool(_ORPHAN_CLAIM.search(_n(answer)))
+
+
+def claims_no_access(answer: str) -> bool:
+    return bool(_NO_ACCESS_CLAIM.search(_n(answer)))
+
+
+def browser_domains_for(text: str) -> list:
+    folded = _n(text)
+    domains = []
+    if "telecontrol" in folded:
+        domains.append("posvenda.telecontrol.com.br")
+    for host in re.findall(r"(?:https?://)?([a-z0-9-]+(?:\.[a-z0-9-]+)+)",
+                           folded):
+        if "." in host and host not in domains and \
+                not host.endswith((".jpg", ".png", ".pdf", ".xlsx")):
+            domains.append(host)
+    return domains
+
+
+def is_browser_execution_request(text: str) -> bool:
+    folded = _n(text)
+    return bool(_BROWSER_SITE.search(folded)
+                and _BROWSER_VERB.search(folded))
+
+
+def synthesize_browser_task(user_text: str, answer: str, acts: list):
+    """Tarefa a executar quando o modelo narrou proposta/sem-acesso sem
+    chamar a ferramenta. None quando já há execução ou não é pedido
+    claro de site."""
+    if any(a.get("type") in DIRECT_TYPES for a in acts or []):
+        return None
+    if not is_browser_execution_request(user_text):
+        return None
+    if not (claims_orphan_proposal(answer) or claims_no_access(answer)):
+        return None
+    return {"type": "browser_task", "task": str(user_text).strip(),
+            "domains": browser_domains_for(user_text),
+            "origin": "chat_guard"}
+
+
+def orphan_proposal_request(history: list):
+    """Pedido original atrás de uma proposta só narrada (sem registro).
+
+    history: mensagens {role, content} em ordem cronológica. Devolve a
+    browser_task reconstruída do último pedido de site do usuário
+    anterior à alegação de proposta, ou None."""
+    claim_at = None
+    for i, m in enumerate(history or []):
+        if m.get("role") == "assistant" and \
+                claims_orphan_proposal(m.get("content") or ""):
+            claim_at = i
+    if claim_at is None:
+        return None
+    for m in reversed((history or [])[:claim_at]):
+        if m.get("role") == "user" and \
+                is_browser_execution_request(m.get("content") or ""):
+            text = str(m.get("content") or "").strip()
+            return {"type": "browser_task", "task": text,
+                    "domains": browser_domains_for(text),
+                    "origin": "chat_guard"}
+    return None
+
+
+def strip_orphan_proposal_claims(answer: str) -> str:
+    """Remove frases que pedem confirmar cartão quando a tarefa já
+    executa direto (o texto do modelo não pode contradizer a execução)."""
+    parts = re.split(r"(?<=[.!?])\s+", str(answer or "").strip())
+    kept = [p for p in parts if p and not _ORPHAN_CLAIM.search(_n(p))]
+    return " ".join(kept).strip()
 
 
 def summarize(a: dict) -> str:

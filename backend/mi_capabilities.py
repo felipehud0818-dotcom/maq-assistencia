@@ -206,9 +206,10 @@ CAPABILITY_TOOLS: Dict[str, list] = {
             ["acao"]),
     ],
     "navegador": [
-        _fn("executar_no_navegador", "Propõe tarefa em site externo (navegador "
-            "em nuvem ou PC local, alvo auto/cloud/local). Só executa após o "
-            "usuário confirmar o cartão.",
+        _fn("executar_no_navegador", "Executa tarefa em site externo DIRETO "
+            "(navegador em nuvem ou PC local, alvo auto/cloud/local), sem "
+            "cartão de confirmação: o usuário já pediu a execução. Passo "
+            "sensível dentro do site pausa para aprovação no executor.",
             {"tarefa": _STR, "dominios": {"type": "array", "items": _STR},
              "alvo": {"type": "string", "enum": ["auto", "cloud", "local"]},
              "max_passos": {"type": "integer", "minimum": 5, "maximum": 200}},
@@ -272,9 +273,12 @@ GROUP_PROMPTS = {
     "navegador": "NAVEGADOR: para tarefas em sites externos use "
                  "executar_no_navegador com os domínios autorizados; alvo auto "
                  "usa a nuvem quando disponível e o PC local como reserva. "
-                 "Nunca diga que está sem permissão: proponha e explique a "
-                 "confirmação. Se existir integração própria (ex.: sync_orders), "
-                 "prefira-a.",
+                 "Executa direto no pedido: nunca peça confirmar cartão, "
+                 "nunca diga que deixou proposta aberta nem que não tem "
+                 "acesso ao site tendo o navegador da MI; se o executor "
+                 "estiver indisponível, a tarefa enfileira com o motivo "
+                 "exato. Se existir integração própria (ex.: sync_orders), "
+                 "prefira-a quando atender ao pedido.",
 }
 
 _INTENT_PATTERNS = {
@@ -861,8 +865,12 @@ async def executar_no_navegador(ctx, a):
               "domains": domains, "target": str(a.get("alvo") or "auto"),
               "max_steps": a.get("max_passos")}
     ctx.proposed.append(action)
-    return {"proposta_registrada": True, "aguarda_confirmacao": True,
-            "alvo": action["target"]}
+    return {"tarefa_registrada": True, "executa_direto": True,
+            "aguarda_confirmacao": False, "alvo": action["target"],
+            "nota": "Executa direto no navegador da MI (nuvem ou PC, "
+                    "conforme roteamento); não peça confirmar cartão "
+                    "nem diga que não tem acesso ao site. Passo "
+                    "sensível dentro do site pausa para aprovação."}
 
 
 async def whatsapp_web(ctx, a):

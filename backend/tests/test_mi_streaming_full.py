@@ -467,8 +467,8 @@ def test_stream_data_route_with_tool(monkeypatch):
 def test_stream_approval_required(monkeypatch):
     client, mongo, _db = build_app(monkeypatch)
     calls = []
-    action = {"type": "browser_task", "task": "Consultar a OS no Telecontrol",
-              "domains": ["posvenda.telecontrol.com.br"]}
+    action = {"type": "update_os", "os_number": "28013",
+              "fields": {"status": "Concluído"}}
     scripted_provider(monkeypatch, [
         [{"type": "commentary", "text": COMMENTARY},
          completed_event("resp_1", function_calls=[
@@ -493,13 +493,13 @@ def test_stream_approval_required(monkeypatch):
     approvals = [d for e, d in events if e == "approval.required"]
     assert len(approvals) == 1
     assert approvals[0]["action"]["status"] == "pending"
-    assert approvals[0]["action_type"] == "browser_task"
+    assert approvals[0]["action_type"] == "update_os"
     completed = [d for e, d in events if e == "run.completed"][0]
     cards = [c for c in completed["message"]["actions"]
              if c["status"] == "pending"]
     assert len(cards) == 1 and cards[0]["id"] == approvals[0]["action_id"]
     assert mongo["mi_actions"].docs[0]["status"] == "pending"
-    assert mongo["mi_actions"].docs[0]["action"]["type"] == "browser_task"
+    assert mongo["mi_actions"].docs[0]["action"]["type"] == "update_os"
 
 
 def test_stream_simple_route_and_legacy_chat_unchanged(monkeypatch):

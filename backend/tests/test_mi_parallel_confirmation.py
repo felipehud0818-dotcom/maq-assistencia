@@ -412,8 +412,9 @@ def test_approval_bound_to_its_task(monkeypatch):
     calls = []
 
     def action_rounds(task_text):
-        action = {"type": "browser_task", "task": task_text,
-                  "domains": ["posvenda.telecontrol.com.br"]}
+        action = {"type": "update_os",
+                  "os_number": task_text.rsplit(" ", 1)[-1],
+                  "fields": {"status": "Concluído"}}
         return [
             [completed_event("r1", function_calls=[
                 {"id": "fc1", "call_id": "c1", "name": "propor_acao",

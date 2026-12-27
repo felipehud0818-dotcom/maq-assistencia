@@ -1734,6 +1734,7 @@ export default function MiPage() {
   // usuário (backend + cache local), aviso novo reabre o bloco.
   const noticesPrefKey = `mi-notices-collapsed:${user?.email || 'anon'}`;
   const [notices, setNotices] = useState([]);
+  const [pendingActions, setPendingActions] = useState([]);
   const [noticesCollapsed, setNoticesCollapsed] = useState(() => {
     try { return localStorage.getItem(noticesPrefKey) === '1'; }
     catch { return false; }
@@ -1800,6 +1801,7 @@ export default function MiPage() {
     try {
       const res = await axios.post(`${API}/mi/actions/${aid}/${decision}`, {}, auth());
       setMessages(prev => prev.map(m => ({ ...m, actions: (m.actions || []).map(a => a.id === aid ? { ...a, ...res.data } : a) })));
+      setPendingActions(prev => prev.filter(a => a.id !== aid));
       refreshTasks();
       if (res.data.status === 'error') toast.error(res.data.result); else toast.success(res.data.result);
     } catch (e) {
@@ -2114,6 +2116,12 @@ export default function MiPage() {
       setBgTasks(res.data?.tasks || []);
       if (res.data?.limit) setTasksLimit(res.data.limit);
     } catch { /* tarefas são informativas; não quebram o chat */ }
+    try {
+      // Cartões pendentes duráveis: sobrevivem a reload/troca de
+      // conversa e ficam visíveis até confirmar/recusar.
+      const res = await axios.get(`${API}/mi/actions/pending`, auth());
+      setPendingActions(res.data?.actions || []);
+    } catch { /* pendentes são informativos; não quebram o chat */ }
   }, [auth]);
 
   useEffect(() => {
@@ -2476,6 +2484,25 @@ export default function MiPage() {
               </div>
             )}
           </div>
+          {pendingActions.length > 0 && (
+            <div className="mx-3 mb-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 shrink-0"
+              data-testid="mi-pending-actions">
+              <p className="text-xs font-semibold text-amber-900">
+                Aguardando sua confirmação ({pendingActions.length})
+              </p>
+              {pendingActions.map(a => (
+                <div key={a.id} className="mt-1 flex flex-wrap items-center gap-2">
+                  <p className="text-xs text-amber-900 flex-1 min-w-[180px]">{a.summary}</p>
+                  <button type="button" onClick={() => decide(a.id, 'confirm')}
+                    className="rounded px-2 py-1 text-[11px] text-white" style={{ background: NAVY }}
+                    data-testid={`mi-pending-action-confirm-${a.id}`}>Confirmar</button>
+                  <button type="button" onClick={() => decide(a.id, 'cancel')}
+                    className="rounded border border-gray-300 bg-white px-2 py-1 text-[11px] text-gray-700"
+                    data-testid={`mi-pending-action-cancel-${a.id}`}>Cancelar</button>
+                </div>
+              ))}
+            </div>
+          )}
           {[...(agentStatus?.resumable_tasks || []),
             ...(agentStatus?.waiting_user || [])].slice(0, 1).map(task => (
             <div key={task.id} className="mx-3 mb-2 rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 flex flex-wrap items-center gap-2 shrink-0"

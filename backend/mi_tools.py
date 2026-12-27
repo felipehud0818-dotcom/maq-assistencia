@@ -22,7 +22,7 @@ OS_BRIEF = ["os_number", "customer_name", "status", "source", "brand", "product"
             "reported_defect", "visit_fee", "visit_fee_paid", "phone1", "updated_at"]
 PRODUCT_FIELDS = {"_id": 0, "code": 1, "name": 1, "category": 1, "brand": 1, "model": 1, "unit": 1, "cost": 1,
                   "sale_price": 1, "min_stock": 1, "current_stock": 1, "location": 1, "default_supplier": 1}
-ACTION_TYPES = mi_agent.CONFIRM_TYPES | {"remember", "generate_pdf", "edit_docx", "simulate_route"}
+ACTION_TYPES = mi_agent.CONFIRM_TYPES | mi_agent.DIRECT_TYPES | {"remember", "generate_pdf", "edit_docx", "simulate_route"}
 _cache = {"routes": (0.0, []), "products": (0.0, [])}
 
 
@@ -85,7 +85,8 @@ TOOLS = [
     _fn("mensagens_whatsapp", "Últimas mensagens do WhatsApp Web (monitor da MI), opcionalmente de um telefone ou da OS. A API oficial está desativada.",
         {"telefone": _STR, "os_numero": _STR, "limite": _LIMIT}),
     _fn("propor_acao", "Propõe uma ação que ALTERA dados ou executa algo (criar/editar OS ou roteiro, enviar WhatsApp, "
-        "sincronizar Telecontrol, laudo, taxa paga, PDF, memória...). Nada é executado sem o usuário confirmar. "
+        "sincronizar Telecontrol, laudo, taxa paga, PDF, memória...). Ação que altera dados só executa após o usuário confirmar; "
+        "browser_task e sync_orders executam DIRETO no pedido (sem cartão), com aprovação só para passo sensível dentro do site. "
         "O objeto segue os mesmos formatos de AÇÕES descritos nas instruções.",
         {"acao": {"type": "object", "description": "ex.: {\"type\":\"update_os\",\"os_number\":\"123\",\"fields\":{...}}"}}, ["acao"]),
 ]
@@ -263,10 +264,17 @@ async def propor_acao(ctx, a):
     act = a.get("acao") or {}
     if not isinstance(act, dict) or act.get("type") not in ACTION_TYPES:
         return {"erro": f"tipo de ação desconhecido: {act.get('type') if isinstance(act, dict) else act}"}
-    if act["type"] in mi_agent.CONFIRM_TYPES and (ctx.payload or {}).get("role") in ("technician", "tecnico"):
+    if act["type"] in (mi_agent.CONFIRM_TYPES | {"browser_task"}) and (ctx.payload or {}).get("role") in ("technician", "tecnico"):
         return {"erro": "técnicos não podem propor esta ação"}
     ctx.proposed.append(act)
-    return {"proposta_registrada": True, "aguarda_confirmacao": act["type"] in mi_agent.CONFIRM_TYPES}
+    direct = act["type"] in mi_agent.DIRECT_TYPES
+    return {"proposta_registrada": not direct,
+            "tarefa_registrada": direct,
+            "executa_direto": direct,
+            "aguarda_confirmacao": act["type"] in mi_agent.CONFIRM_TYPES,
+            "nota": ("Executa direto no navegador da MI (nuvem ou PC); "
+                     "não peça confirmar cartão nem diga que não tem "
+                     "acesso ao site." if direct else None)}
 
 
 MASTERMAQ_TOOLS = list(TOOLS)

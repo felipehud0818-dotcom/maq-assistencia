@@ -475,13 +475,14 @@ def test_schedules_next_run_and_idempotent_fire():
     run(scenario())
 
 
-def test_executar_no_navegador_proposes_action():
+def test_executar_no_navegador_executa_direto_sem_cartao():
     class Ctx:
         proposed = []
     ctx = Ctx()
     result = run(caps.executar_no_navegador(ctx, {
         "tarefa": "Consultar OS", "dominios": ["telecontrol.example"],
         "alvo": "cloud"}))
-    assert result["aguarda_confirmacao"] is True
+    assert result["aguarda_confirmacao"] is False
+    assert result["executa_direto"] is True
     assert ctx.proposed[0]["type"] == "browser_task"
     assert ctx.proposed[0]["target"] == "cloud"

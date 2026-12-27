@@ -45,14 +45,17 @@ TOOLS_PROMPT = (
     "ou roteiros, CONSULTE as ferramentas antes de responder; para perguntas complexas, planeje e encadeie várias consultas. "
     "NUNCA invente OSs, status, peças, valores ou resultados: se a ferramenta não trouxer, diga que não encontrou. "
     "Para QUALQUER alteração ou execução (criar/editar OS ou roteiro, WhatsApp, Telecontrol, laudo, taxa paga, PDF, memória) "
-    "use a ferramenta propor_acao com o objeto da ação (mesmos formatos de AÇÕES); ela só executa após o usuário confirmar. "
+    "use a ferramenta propor_acao com o objeto da ação (mesmos formatos de AÇÕES); alteração de dados só executa após o "
+    "usuário confirmar, mas browser_task e sync_orders executam DIRETO no pedido, sem cartão. "
     "Manuais técnicos confidenciais não são enviados ao provedor externo; não tente reproduzir seu conteúdo. "
     "Com ferramentas disponíveis, não escreva o bloco <acoes>. "
     "TAREFAS EM SITES EXTERNOS (Telecontrol Hisense/HQ, portais de fabricantes, qualquer site): use propor_acao com "
     "{\"type\":\"browser_task\",\"task\":\"descrição completa e objetiva do que fazer e do que trazer\",\"domains\":[\"dominio.com.br\"]} "
     "(Telecontrol Hisense/HQ: domains [\"posvenda.telecontrol.com.br\"]); "
-    "por padrão executa no navegador da MI em nuvem (segundo plano, mesmo com o PC desligado e pedindo pelo celular); o PC local só entra para WhatsApp Web (sempre local), Telecontrol sem sessão em nuvem autorizada, ou se o usuário pedir explicitamente o PC. Nunca diga que está 'sem permissão': "
-    "proponha a browser_task e explique que, ao confirmar o cartão, ela executa onde o cartão indica (navegador da MI ou seu PC); se o worker de nuvem estiver desligado, ela fica enfileirada com aviso do que falta configurar, nunca cai para o celular do usuário. Se existir uma ação própria (ex.: sync_orders para "
+    "executa DIRETO no pedido, sem cartão de confirmação: por padrão no navegador da MI em nuvem (segundo plano, mesmo com o PC desligado e pedindo pelo celular); o PC local só entra para WhatsApp Web (sempre local), Telecontrol sem sessão em nuvem autorizada, ou se o usuário pedir explicitamente o PC. "
+    "Nunca diga que deixou proposta aberta, que falta confirmar cartão, que está 'sem permissão' ou que não tem acesso ao site tendo o navegador da MI, e nunca ofereça passo a passo manual no lugar da execução pedida. "
+    "Aprovação só para passo sensível dentro do site (enviar/salvar/excluir/pagar), que pausa no próprio executor; leitura/verificação pedida nunca pede aprovação prévia. "
+    "Se o worker de nuvem estiver desligado, a tarefa fica enfileirada com aviso do que falta configurar, nunca cai para o celular do usuário. Se existir uma ação própria (ex.: sync_orders para "
     "puxar ordens do Telecontrol por integração), prefira-a quando atender ao pedido."
 )
 OS_FIELDS = [
@@ -902,8 +905,23 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
         await mongo_db["mi_actions"].update_one({"id": aid}, {"$set": {"status": status, "result": result, **(urls or {})}})
         await msgs.update_one({"actions.id": aid}, {"$set": {"actions.$.status": status, "actions.$.result": result, **extra}})
 
-    @api_router.post("/mi/actions/{aid}/{decision}")
-    async def decide_action(aid: str, decision: str, payload: dict = Depends(require_admin)):
+    @api_router.get("/mi/actions/pending")
+    async def pending_actions(payload: dict = Depends(require_admin)):
+        """Cartões pendentes duráveis do usuário: sobrevivem a reload e
+        a trocar de conversa; nunca somem sem confirmar/recusar."""
+        rows = await mongo_db["mi_actions"].find(
+            {"user_email": payload["email"], "status": "pending"},
+            {"_id": 0}).sort("created_at", -1).to_list(50)
+        return {"actions": [{
+            "id": r["id"], "type": (r.get("action") or {}).get("type"),
+            "summary": mi_agent.summarize(r.get("action") or {}),
+            "status": "pending",
+            "conversation_id": r.get("conversation_id"),
+            "task_id": r.get("task_id"), "run_id": r.get("run_id"),
+            "task_title": r.get("task_title"),
+            "created_at": r.get("created_at")} for r in rows]}
+
+    async def _decide_action(aid: str, decision: str, payload: dict):
         if decision not in ("confirm", "cancel"):
             raise HTTPException(status_code=400, detail="Decisão inválida. Use confirm ou cancel.")
 
@@ -969,6 +987,10 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
                 "task_id": urls.get("task_id") or owner_run,
                 "run_id": owner_run,
                 "task_title": act.get("task_title") or owner_title}
+
+    @api_router.post("/mi/actions/{aid}/{decision}")
+    async def decide_action(aid: str, decision: str, payload: dict = Depends(require_admin)):
+        return await _decide_action(aid, decision, payload)
 
     @api_router.get("/mi/settings")
     async def get_mi_settings(_: dict = Depends(require_admin)):
@@ -1555,6 +1577,74 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
                         and is_fast_path_message(
                             text, has_attachment=bool(attachments),
                             has_photos=bool(photo_ids)))
+        # Confirmação no texto / “cadê o card?”: liga à proposta
+        # pendente durável da conversa (ou à proposta só narrada, sem
+        # registro) e executa — nunca responde que não tem acesso.
+        if not attachments and (mi_agent.is_text_confirmation(text)
+                                or mi_agent.asks_where_card(text)):
+            _pend = await mongo_db["mi_actions"].find(
+                {"user_email": email, "conversation_id": cid,
+                 "status": "pending"}, {"_id": 0}).sort(
+                     "created_at", -1).to_list(1)
+            if _pend and mi_agent.asks_where_card(text) and \
+                    not mi_agent.is_text_confirmation(text):
+                _p = _pend[0]
+                _card = {"id": _p["id"],
+                         "type": (_p.get("action") or {}).get("type"),
+                         "summary": mi_agent.summarize(
+                             _p.get("action") or {}),
+                         "status": "pending",
+                         "task_id": _p.get("task_id"),
+                         "run_id": _p.get("run_id"),
+                         "task_title": _p.get("task_title")}
+                return await _deterministic_reply(
+                    "O cartão está aqui, aguardando sua confirmação:",
+                    [_card], kind="pending_card")
+            if _pend:
+                _res = await _decide_action(_pend[0]["id"], "confirm",
+                                            payload)
+                _card = {"id": _pend[0]["id"],
+                         "type": (_pend[0].get("action") or {}).get("type"),
+                         "summary": mi_agent.summarize(
+                             _pend[0].get("action") or {}),
+                         **_res}
+                return await _deterministic_reply(
+                    f"Confirmado. {_res.get('result') or 'Executando.'}",
+                    [_card], kind="text_confirmation")
+            _orphan = mi_agent.orphan_proposal_request(
+                list(reversed(history)))
+            if _orphan:
+                _orphan["conversation_id"] = cid
+                _aid = str(uuid.uuid4())
+                try:
+                    _res = await mi_agent.execute(
+                        db, _orphan,
+                        {"email": email, "role": payload.get("role")})
+                    _txt = _res.get("text") if isinstance(_res, dict) \
+                        else str(_res)
+                    _status = "done"
+                except Exception as e:
+                    logger.error(f"[Mi] proposta órfã falhou: {e!r}")
+                    _txt = (f"Tarefa no navegador da MI falhou: "
+                            f"{getattr(e, 'detail', e)}")
+                    _status = "error"
+                    _res = {}
+                await mongo_db["mi_actions"].insert_one({
+                    "id": _aid, "user_email": email,
+                    "conversation_id": cid, "action": _orphan,
+                    "status": _status, "result": _txt,
+                    "created_at": now, "run_id": run_id,
+                    "task_id": _res.get("task_id") or run_id})
+                _card = {"id": _aid, "type": "browser_task",
+                         "summary": mi_agent.summarize(_orphan),
+                         "result": _txt, "status": _status,
+                         "task_id": _res.get("task_id") or run_id,
+                         "run_id": run_id,
+                         "executor": _res.get("executor"),
+                         "executor_label": _res.get("executor_label")}
+                return await _deterministic_reply(
+                    f"Confirmado. {_txt}", [_card],
+                    kind="text_confirmation")
         _active_tasks = _tasks.active_for_user(email, cid)
         _followup = mi_parallel.classify_followup(
             text, _active_tasks, intent,
@@ -2063,6 +2153,17 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
 
         answer, acts = mi_agent.parse_actions(answer)
         acts = acts + ctx.proposed
+        # Guarda anti-proposta-órfã: pedido claro de site + modelo só
+        # narrando proposta/sem-acesso sem chamar a ferramenta vira
+        # tarefa de navegador de verdade, executada direto abaixo.
+        _synth = mi_agent.synthesize_browser_task(text, answer, acts)
+        if _synth:
+            logger.warning("[Mi] proposta órfã/sem-acesso substituída "
+                           "por execução direta no navegador")
+            acts = acts + [_synth]
+            answer = mi_agent.strip_orphan_proposal_claims(answer)
+            if mi_agent.claims_no_access(answer):
+                answer = ""
         actions = []
         if acts:
             await progress("approval", "Preparando ações e aprovações", f"{len(acts)} ação(ões) identificada(s); nenhuma ação sensível será executada sem autorização.")
@@ -2097,40 +2198,65 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
                 except Exception as e:
                     logger.error(f"[Mi] simulate_route falhou: {e!r}")
                     actions.append({"id": aid, "type": "route", "summary": f"Não consegui calcular a rota: {getattr(e, 'detail', e)}", "status": "error"})
-            elif a["type"] == "sync_orders":
-                # Sincronizar executa direto (pedido explícito do usuário,
-                # importação idempotente): sem cartão de Confirmar que pode
-                # sumir. Registra a ação com o resultado/sync_id.
+            elif a["type"] in mi_agent.DIRECT_TYPES:
+                # Executa direto no pedido explícito (sincronizar e tarefa
+                # de navegador): sem cartão de Confirmar que pode sumir e
+                # virar proposta órfã. Passo sensível dentro do site
+                # pausa para aprovação no próprio executor. Registra a
+                # ação com resultado e identificador da tarefa/sync.
+                if a["type"] == "browser_task":
+                    a["conversation_id"] = cid
+                    answer = mi_agent.strip_orphan_proposal_claims(answer)
                 try:
-                    res = await mi_agent.execute(db, a, {"email": email})
+                    res = await mi_agent.execute(
+                        db, a, {"email": email,
+                                "role": payload.get("role")})
                     text = res.get("text") if isinstance(res, dict) else str(res)
                     sync_id = res.get("sync_id") if isinstance(res, dict) else None
+                    exec_task_id = res.get("task_id") if isinstance(res, dict) else None
                     await mongo_db["mi_actions"].insert_one({
                         "id": aid, "user_email": email, "conversation_id": cid,
                         "action": a, "status": "done", "result": text,
                         "sync_id": sync_id, "created_at": now,
-                        "run_id": run_id, "task_id": run_id})
+                        "run_id": run_id,
+                        "task_id": exec_task_id or run_id,
+                        "task_title": task_title_text})
                     answer = f"{answer}\n\n{text}".strip()
-                    actions.append({"id": aid, "type": "sync_orders",
-                                    "summary": text, "status": "done",
-                                    "sync_id": sync_id})
+                    actions.append({
+                        "id": aid, "type": a["type"],
+                        "summary": mi_agent.summarize(a)
+                        if a["type"] == "browser_task" else text,
+                        "result": text, "status": "done",
+                        "sync_id": sync_id,
+                        "task_id": exec_task_id or run_id,
+                        "run_id": run_id,
+                        "task_title": task_title_text,
+                        "executor": res.get("executor")
+                        if isinstance(res, dict) else None,
+                        "executor_label": res.get("executor_label")
+                        if isinstance(res, dict) else None})
                 except Exception as e:
-                    logger.error(f"[Mi] sync_orders falhou: {e!r}")
-                    msg = f"Sincronização Telecontrol falhou: {getattr(e, 'detail', e)}"
+                    logger.error(f"[Mi] {a['type']} falhou: {e!r}")
+                    label = ("Sincronização Telecontrol"
+                             if a["type"] == "sync_orders"
+                             else "Tarefa no navegador da MI")
+                    msg = f"{label} falhou: {getattr(e, 'detail', e)}"
                     await mongo_db["mi_actions"].insert_one({
                         "id": aid, "user_email": email, "conversation_id": cid,
                         "action": a, "status": "error", "result": msg,
-                        "created_at": now, "run_id": run_id, "task_id": run_id})
+                        "created_at": now, "run_id": run_id,
+                        "task_id": run_id,
+                        "task_title": task_title_text})
                     answer = f"{answer}\n\n{msg}".strip()
-                    actions.append({"id": aid, "type": "sync_orders",
-                                    "summary": msg, "status": "error"})
+                    actions.append({"id": aid, "type": a["type"],
+                                    "summary": msg, "status": "error",
+                                    "task_id": run_id, "run_id": run_id,
+                                    "task_title": task_title_text})
             elif a["type"] in mi_agent.CONFIRM_TYPES:
                 if a["type"] == "generate_laudo" and not a.get("photos"):
                     a["photos"] = conv_photos
                 if a["type"] == "register_fee_payment" and not a.get("receipt_photo") and body.photo_ids:
                     a["receipt_photo"] = body.photo_ids[0]
-                if a["type"] == "browser_task":
-                    a["conversation_id"] = cid
                 a["run_id"] = run_id
                 a["chat_task_id"] = run_id
                 await mongo_db["mi_actions"].insert_one({
