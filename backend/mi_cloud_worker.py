@@ -1057,9 +1057,10 @@ def main() -> int:
     _cfg = muse.provider_config()
     logger.info(
         "Meta Model API: modelo=%s (padrão=%s) base_url=%s (padrão=%s) "
-        "chave_configurada=%s",
+        "chave_configurada=%s variaveis_openai_presentes=%s",
         _cfg["model"], _cfg["model_is_default"], _cfg["base_url"],
-        _cfg["base_url_is_default"], _cfg["api_key_configured"])
+        _cfg["base_url_is_default"], _cfg["api_key_configured"],
+        _cfg.get("openai_env_overrides") or [])
     if not _cfg["api_key_configured"]:
         logger.error("META_MUSE_API_KEY não definida neste ambiente; "
                      "defina a mesma chave do Emergent.")

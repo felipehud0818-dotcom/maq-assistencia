@@ -44,8 +44,32 @@ class MuseAPIError(RuntimeError):
         self.base_url = base_url
 
 
+_INVISIBLE = dict.fromkeys(map(ord, "​‌‍﻿⁠"), None)
+
+
+def clean_env_value(value: Optional[str]) -> str:
+    """Limpa valor de variável colado em painel (Railway/Emergent).
+
+    Painéis aceitam o valor com aspas, quebra de linha no meio, espaço no
+    fim e caracteres invisíveis de copiar/colar. Com a mesma chave/modelo
+    do Emergent, o worker já retornou 404 model_not_found: um resíduo
+    desses no valor muda o pedido sem aparecer na tela. Modelo, URL e
+    chave nunca contêm espaço nem aspas legítimas, então tudo isso sai.
+    """
+    cleaned = str(value or "").translate(_INVISIBLE)
+    cleaned = "".join(cleaned.split())
+    while len(cleaned) >= 2 and cleaned[0] == cleaned[-1] \
+            and cleaned[0] in ("'", '"'):
+        cleaned = "".join(cleaned[1:-1].split())
+    return cleaned.strip("'\"")
+
+
+def _api_key() -> str:
+    return clean_env_value(os.getenv("META_MUSE_API_KEY"))
+
+
 def _model() -> str:
-    return (os.getenv("META_MUSE_MODEL") or DEFAULT_MODEL).strip()
+    return clean_env_value(os.getenv("META_MUSE_MODEL")) or DEFAULT_MODEL
 
 
 def effective_model() -> str:
@@ -53,7 +77,8 @@ def effective_model() -> str:
 
 
 def effective_base_url() -> str:
-    return (os.getenv("META_MUSE_BASE_URL") or DEFAULT_BASE_URL).strip().rstrip("/")
+    return (clean_env_value(os.getenv("META_MUSE_BASE_URL"))
+            or DEFAULT_BASE_URL).rstrip("/")
 
 
 def provider_config() -> Dict[str, Any]:
@@ -67,17 +92,24 @@ def provider_config() -> Dict[str, Any]:
     return {
         "model": model,
         "base_url": base_url,
-        "api_key_configured": bool((os.getenv("META_MUSE_API_KEY") or "").strip()),
+        "api_key_configured": bool(_api_key()),
         "model_is_default": model == DEFAULT_MODEL,
         "base_url_is_default": base_url == DEFAULT_BASE_URL,
         "default_model": DEFAULT_MODEL,
         "default_base_url": DEFAULT_BASE_URL,
+        # Nomes (nunca valores) de variáveis OPENAI_* presentes: o SDK as
+        # lê do ambiente e manda organização/projeto como header mesmo com
+        # chave/base URL explícitas — diferença invisível entre ambientes.
+        "openai_env_overrides": [
+            name for name in ("OPENAI_ORG_ID", "OPENAI_PROJECT_ID",
+                              "OPENAI_BASE_URL", "OPENAI_CUSTOM_HEADERS")
+            if (os.getenv(name) or "").strip()],
     }
 
 
 def _sanitize(text: Any, limit: int = 300) -> str:
     value = str(text or "")
-    key = (os.getenv("META_MUSE_API_KEY") or "").strip()
+    key = _api_key()
     if key:
         value = value.replace(key, "[chave oculta]")
     value = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._\-]{8,}", r"\1[oculto]", value)
@@ -178,29 +210,132 @@ def _is_not_found(exc: Exception, model: str) -> bool:
         "model_not_found", "endpoint_not_found")
 
 
-async def _responses_create(client: Any, request: Dict[str, Any]) -> Any:
-    """Chama responses.create com fallback único de modelo em NotFound.
+def _request_shape(request: Dict[str, Any]) -> str:
+    """Forma do pedido para log: sem chave, sem conteúdo, sem instruções."""
+    tools = request.get("tools") or []
+    tool_types = [str(t.get("type") or "?") for t in tools
+                  if isinstance(t, dict)]
+    reasoning = request.get("reasoning") or {}
+    return (
+        f"modelo={request.get('model')} base_url={effective_base_url()} "
+        f"ferramentas={tool_types} "
+        f"parametros={sorted(request.keys())} "
+        f"reasoning={reasoning.get('effort') if isinstance(reasoning, dict) else reasoning} "
+        f"stream={bool(request.get('stream'))} "
+        f"previous_response_id={bool(request.get('previous_response_id'))} "
+        f"max_output_tokens={request.get('max_output_tokens')}")
 
-    Se o modelo configurado retorna 404 e difere do padrão, tenta uma vez
-    com o padrão e registra. Se já é o padrão, o erro nomeado orienta
-    conferir a chave e a base URL.
+
+def _chat_form(request: Dict[str, Any]) -> Dict[str, Any]:
+    """Forma do pedido igual à do chat que funciona no Emergent.
+
+    O chat usa reasoning baixo/mínimo, sem parallel_tool_calls forçado e
+    schemas de ferramenta fechados (additionalProperties=False). O worker
+    em nuvem pedia reasoning médio + parallel_tool_calls com schemas
+    abertos e recebia 404 model_not_found com a mesma chave/modelo/URL.
     """
-    model = str(request.get("model") or effective_model())
+    form = dict(request)
+    form.pop("parallel_tool_calls", None)
+    reasoning = form.get("reasoning")
+    if isinstance(reasoning, dict) and reasoning.get("effort") not in (
+            None, "none", "minimal", "low"):
+        form["reasoning"] = {"effort": "low"}
+    tools = []
+    for tool in form.get("tools") or []:
+        tool = dict(tool)
+        params = tool.get("parameters")
+        if isinstance(params, dict):
+            params = dict(params)
+            params.setdefault("additionalProperties", False)
+            tool["parameters"] = params
+        tools.append(tool)
+    if tools:
+        form["tools"] = tools
+    return form
+
+
+def _minimal_form(request: Dict[str, Any]) -> Dict[str, Any]:
+    """Forma mínima: sem reasoning/tool_choice/paralelo, entrada em partes."""
+    form = _chat_form(request)
+    form.pop("reasoning", None)
+    form.pop("tool_choice", None)
+    inputs = []
+    for item in form.get("input") or []:
+        if isinstance(item, dict) and isinstance(item.get("content"), str):
+            item = dict(item, content=[{
+                "type": "input_text", "text": item["content"]}])
+        inputs.append(item)
+    if inputs:
+        form["input"] = inputs
+    return form
+
+
+def _fallback_forms(request: Dict[str, Any],
+                    model: str) -> List[tuple]:
+    """Formas alternativas, sem repetir pedido idêntico ao original."""
+    candidates = []
+    if model != DEFAULT_MODEL:
+        candidates.append(("modelo_padrao", dict(request, model=DEFAULT_MODEL)))
+    base = dict(request, model=DEFAULT_MODEL) if model != DEFAULT_MODEL \
+        else dict(request)
+    candidates.append(("forma_chat", _chat_form(base)))
+    candidates.append(("forma_minima", _minimal_form(base)))
+    forms, seen = [], {json.dumps(request, sort_keys=True, default=str)}
+    for name, form in candidates:
+        key = json.dumps(form, sort_keys=True, default=str)
+        if key not in seen:
+            seen.add(key)
+            forms.append((name, form))
+    return forms
+
+
+async def _responses_create(client: Any, request: Dict[str, Any]) -> Any:
+    """Chama responses.create com fallback em 404 model_not_found.
+
+    Com a mesma chave, modelo e URL, o chat funciona no Emergent e o
+    worker em nuvem recebia 404 model_not_found: a diferença está na
+    forma do pedido ou em resíduo de variável. Em model_not_found, tenta
+    uma vez cada forma alternativa (modelo padrão, forma do chat, forma
+    mínima), registra qual funcionou e só então devolve o erro nomeado.
+    Outros erros (chave, endpoint, limite) não têm fallback.
+    """
+    model = clean_env_value(str(request.get("model") or "")) \
+        or effective_model()
+    request = dict(request, model=model)
+    logger.info("[MI Muse] pedido forma=original %s", _request_shape(request))
     try:
         return await client.responses.create(**request)
     except (MuseConfigurationError, ValueError):
         raise
     except Exception as exc:
-        if model != DEFAULT_MODEL and _is_not_found(exc, model):
+        fields = _error_fields(exc)
+        if _classify_error(fields, model) != "model_not_found":
+            raise describe_api_error(exc, model) from exc
+        last_exc, tried = exc, ["original"]
+        for name, form in _fallback_forms(request, model):
+            tried.append(name)
             logger.warning(
-                "[MI Muse] Modelo '%s' retornou NotFound; tentando uma vez "
-                "com o padrão '%s'.", model, DEFAULT_MODEL)
-            retry = dict(request, model=DEFAULT_MODEL)
+                "[MI Muse] 404 model_not_found na forma %s; tentando %s. %s",
+                tried[-2], name, _request_shape(form))
             try:
-                return await client.responses.create(**retry)
+                result = await client.responses.create(**form)
             except Exception as retry_exc:
-                raise describe_api_error(retry_exc, DEFAULT_MODEL) from retry_exc
-        raise describe_api_error(exc, model) from exc
+                last_exc = retry_exc
+                if _classify_error(_error_fields(retry_exc),
+                                   str(form.get("model") or model)) \
+                        != "model_not_found":
+                    raise describe_api_error(
+                        retry_exc, str(form.get("model") or model)) \
+                        from retry_exc
+                continue
+            logger.warning(
+                "[MI Muse] forma %s funcionou após 404 model_not_found; "
+                "a forma original era recusada neste ambiente.", name)
+            return result
+        error = describe_api_error(last_exc, model)
+        error.args = (str(error) + " Formas tentadas: "
+                      + ", ".join(tried) + ".",)
+        raise error from last_exc
 
 
 def validate_reasoning_effort(value: Optional[str]) -> Optional[str]:
@@ -217,7 +352,7 @@ def _client() -> AsyncOpenAI:
     # The client is cached per (base_url, key fingerprint) so connection pools
     # are reused; the secret itself is never logged or returned.
     import hashlib
-    api_key = (os.getenv("META_MUSE_API_KEY") or "").strip()
+    api_key = _api_key()
     if not api_key:
         raise MuseConfigurationError("Configure META_MUSE_API_KEY no ambiente do backend.")
     base_url = effective_base_url()
@@ -336,11 +471,16 @@ def responses_tools(tools: Optional[List[Dict[str, Any]]]) -> List[Dict[str, Any
     for tool in tools or []:
         if tool.get("type") == "function" and isinstance(tool.get("function"), dict):
             fn = tool["function"]
+            parameters = dict(fn.get("parameters")
+                              or {"type": "object", "properties": {}})
+            # Schema fechado igual ao das ferramentas do chat; as do
+            # navegador em nuvem iam abertas (sem additionalProperties).
+            parameters.setdefault("additionalProperties", False)
             converted.append({
                 "type": "function",
                 "name": fn["name"],
                 "description": fn.get("description", ""),
-                "parameters": fn.get("parameters") or {"type": "object", "properties": {}},
+                "parameters": parameters,
                 "strict": False,
             })
         else:

@@ -22,7 +22,8 @@ def test_responses_tools_converts_legacy_function_schema():
         "type": "function",
         "name": "buscar_os",
         "description": "Pesquisa OS",
-        "parameters": {"type": "object", "properties": {"texto": {"type": "string"}}},
+        "parameters": {"type": "object", "properties": {"texto": {"type": "string"}},
+                       "additionalProperties": False},
         "strict": False,
     }]
 
@@ -254,3 +255,108 @@ def test_notfound_on_default_model_names_key_and_base_url(monkeypatch):
     assert calls == [muse.DEFAULT_MODEL]  # sem fallback inútil
     assert "META_MUSE_API_KEY" in str(caught.value)
     assert "META_MUSE_BASE_URL" in str(caught.value)
+
+
+def test_clean_env_value_removes_quotes_newlines_and_invisible():
+    assert muse.clean_env_value('  "muse-spark-1.3"\n') == "muse-spark-1.3"
+    assert muse.clean_env_value("'https://api.meta.ai/v1/'") == \
+        "https://api.meta.ai/v1/"
+    assert muse.clean_env_value("cha​ve\ncom quebra ") == "chavecomquebra"
+    assert muse.clean_env_value("") == "" and muse.clean_env_value(None) == ""
+
+
+def test_env_with_residue_still_resolves_default_model_and_url(monkeypatch):
+    monkeypatch.setenv("META_MUSE_MODEL", ' "muse-spark-1.3"\n')
+    monkeypatch.setenv("META_MUSE_BASE_URL", "'https://api.meta.ai/v1/' ")
+    monkeypatch.setenv("META_MUSE_API_KEY", ' "segredo"\n')
+    cfg = muse.provider_config()
+    assert cfg["model"] == "muse-spark-1.3" and cfg["model_is_default"]
+    assert cfg["base_url"] == "https://api.meta.ai/v1"
+    assert cfg["base_url_is_default"] and cfg["api_key_configured"]
+    assert "segredo" not in str(cfg)
+
+
+def test_browser_tools_get_closed_schema_like_chat_tools():
+    import mi_browser_tools
+    converted = muse.responses_tools(mi_browser_tools.browser_tools())
+    assert converted and all(
+        t["parameters"].get("additionalProperties") is False
+        for t in converted)
+
+
+def test_model_not_found_falls_back_to_chat_form(monkeypatch):
+    # Reproduz o worker: reasoning médio + parallel_tool_calls + schema
+    # aberto recebe 404; a forma do chat (reasoning baixo, sem paralelo,
+    # schema fechado) funciona com a mesma chave/modelo/URL.
+    import asyncio
+    calls = []
+
+    class FakeResponses:
+        async def create(self, **kwargs):
+            calls.append(kwargs)
+            if kwargs.get("parallel_tool_calls") or \
+                    (kwargs.get("reasoning") or {}).get("effort") == "medium":
+                raise _FakeAPIError(404, code="model_not_found",
+                                    message="model not found")
+            return {"id": "resp_ok", "status": "completed",
+                    "output_text": "ok"}
+
+    class FakeClient:
+        responses = FakeResponses()
+
+    monkeypatch.setattr(muse, "_client", lambda: FakeClient())
+    monkeypatch.delenv("META_MUSE_MODEL", raising=False)
+    result = asyncio.run(muse.create_chat_response(
+        [{"role": "user", "content": "observação da página"}],
+        "Instruções do navegador",
+        tools=[{"type": "function", "function": {
+            "name": "browser_open", "description": "Abrir URL",
+            "parameters": {"type": "object",
+                           "properties": {"url": {"type": "string"}},
+                           "required": ["url"]}}}],
+        reasoning_effort="medium", max_output_tokens=3000))
+    assert result["message"] == "ok"
+    assert len(calls) == 2
+    assert calls[1]["model"] == muse.DEFAULT_MODEL
+    assert "parallel_tool_calls" not in calls[1]
+    assert calls[1]["reasoning"] == {"effort": "low"}
+    assert calls[1]["tools"][0]["parameters"]["additionalProperties"] is False
+
+
+def test_model_not_found_all_forms_fail_names_tried_forms(monkeypatch):
+    import asyncio
+    import pytest
+    calls = []
+
+    class FakeResponses:
+        async def create(self, **kwargs):
+            calls.append(kwargs)
+            raise _FakeAPIError(404, code="model_not_found",
+                                message="model not found")
+
+    class FakeClient:
+        responses = FakeResponses()
+
+    monkeypatch.setattr(muse, "_client", lambda: FakeClient())
+    monkeypatch.delenv("META_MUSE_MODEL", raising=False)
+    with pytest.raises(muse.MuseAPIError) as caught:
+        asyncio.run(muse.create_chat_response(
+            [{"role": "user", "content": "oi"}], "Instruções",
+            tools=[{"type": "function", "function": {
+                "name": "browser_open",
+                "parameters": {"type": "object", "properties": {}}}}],
+            reasoning_effort="medium"))
+    assert len(calls) == 3  # original, forma_chat, forma_minima
+    assert "forma_chat" in str(caught.value)
+    assert "forma_minima" in str(caught.value)
+
+
+def test_request_shape_log_has_no_key_or_content(monkeypatch):
+    monkeypatch.setenv("META_MUSE_API_KEY", "segredo-que-nao-pode-vazar")
+    shape = muse._request_shape({
+        "model": "muse-spark-1.3", "instructions": "segredo instrução",
+        "input": [{"role": "user", "content": "conteúdo privado"}],
+        "tools": [{"type": "function", "name": "browser_open"}],
+        "reasoning": {"effort": "medium"}, "max_output_tokens": 3000})
+    assert "muse-spark-1.3" in shape and "function" in shape
+    assert "segredo" not in shape and "conteúdo privado" not in shape
