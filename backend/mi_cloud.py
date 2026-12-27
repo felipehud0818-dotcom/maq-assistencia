@@ -631,3 +631,112 @@ async def queue_browser_task(mongo_db, payload: dict, task: str, domains: list,
             "reason": decision["reason"], "warning": warning,
             "background": True, "agent_online": online,
             "queued_reason": warning}
+
+
+# ---------------------------------------------------------------------------
+# Bloqueio do portal na nuvem (403/WAF) -> reencaminhar ao PC pareado
+# ---------------------------------------------------------------------------
+
+_BLOCK_TEXT = re.compile(
+    r"(403\s*forbidden|access denied|acesso negado|forbidden|"
+    r"request blocked|bloqueado pelo|waf|cloudflare.*(blocked|denied))",
+    re.IGNORECASE)
+
+
+def detect_cloud_block(observation: dict, domains=None) -> Optional[str]:
+    """403/WAF do portal contra o acesso da nuvem, ou None.
+
+    Só bloqueia quando a página é de erro (status 403 ou texto de
+    bloqueio sem elementos úteis); página normal que menciona 403
+    num texto qualquer não reencaminha.
+    """
+    obs = observation or {}
+    status = obs.get("http_status")
+    text = f"{obs.get('title') or ''} {obs.get('text') or ''}"
+    elements = obs.get("elements") or []
+    if status == 403:
+        blocked = True
+    elif _BLOCK_TEXT.search(text) and len(elements) <= 2:
+        blocked = True
+    else:
+        blocked = False
+    if not blocked:
+        return None
+    kinds = classify_domains(domains or [obs.get("url") or ""])
+    site = "Telecontrol" if kinds["telecontrol"] else "portal"
+    return (f"O {site} recusou o acesso do navegador em nuvem "
+            "(403/WAF: portais costumam bloquear endereços de "
+            "servidor).")
+
+
+def telecontrol_os_listing(text: str, domains=None) -> bool:
+    """Pedido de listar/comparar OS Hisense/HQ que a sincronização cobre."""
+    folded = _fold(text)
+    kinds = classify_domains(domains or [])
+    telecontrol = kinds["telecontrol"] or "telecontrol" in folded
+    if not telecontrol:
+        return False
+    listing = re.search(
+        r"\b(listar|liste|comparar|compare|comparativo|verificar|"
+        r"verifique|conferir|confira|quais|quantas|sincronizar|"
+        r"sincronize|puxar|puxe)\b", folded)
+    orders = re.search(r"\b(os|oss|ordens|hisense|hq)\b", folded)
+    return bool(listing and orders)
+
+
+async def reroute_to_local(mongo_db, cloud_task: dict,
+                           reason: str) -> Dict[str, Any]:
+    """Reencaminha a tarefa bloqueada na nuvem para o PC pareado.
+
+    Idempotente por tarefa de origem: repetir não duplica. Mantém
+    objetivo, domínios, conversa e checkpoint no texto da tarefa
+    local. PC offline: fica enfileirada para o PC, com aviso claro.
+    """
+    import mi_local_agent
+    cloud_id = cloud_task.get("id")
+    existing = await mongo_db["mi_edge_tasks"].find_one(
+        {"rerouted_from": cloud_id}, {"_id": 0})
+    online = await local_online(mongo_db, cloud_task.get("user_email"))
+    if existing:
+        return {"task_id": existing["id"], "pc_online": online,
+                "already": True,
+                "message": _reroute_message(reason, online, cloud_task)}
+    objective = str(cloud_task.get("task") or "").strip()
+    checkpoint = cloud_task.get("checkpoint") or {}
+    context = ""
+    if checkpoint.get("url"):
+        context = f"\nContexto salvo da nuvem: parou em {checkpoint['url']}."
+    tid = await mi_local_agent.queue_task(
+        mongo_db, {"email": cloud_task.get("user_email")},
+        objective + context, cloud_task.get("domains") or [],
+        cloud_task.get("conversation_id"),
+        max_steps=cloud_task.get("max_steps"),
+        target="local", executor="local")
+    await mongo_db["mi_edge_tasks"].update_one(
+        {"id": tid}, {"$set": {"rerouted_from": cloud_id,
+                               "reroute_reason": reason[:500]}})
+    await mongo_db["mi_edge_tasks"].update_one(
+        {"id": cloud_id},
+        {"$set": {"rerouted_to": tid, "executor": "pc",
+                  "executor_label": executor_label("pc")}})
+    return {"task_id": tid, "pc_online": online, "already": False,
+            "message": _reroute_message(reason, online, cloud_task)}
+
+
+def _reroute_message(reason: str, pc_online: bool, cloud_task: dict) -> str:
+    if pc_online:
+        where = ("Reencaminhei a tarefa automaticamente para o seu "
+                 "PC pareado, onde o portal abre com a sua sessão; "
+                 "ela continua de lá com o mesmo objetivo.")
+    else:
+        where = ("Reencaminhei a tarefa para o seu PC pareado, mas "
+                 "ele está offline agora: ela ficou enfileirada e "
+                 "roda sozinha quando o PC conectar.")
+    extra = ""
+    if telecontrol_os_listing(cloud_task.get("task") or "",
+                              cloud_task.get("domains")):
+        extra = (" Para listar/comparar OS Hisense/HQ, a "
+                 "sincronização direta também resolve: peça "
+                 "'sincroniza as ordens do Telecontrol' que ela "
+                 "puxa do último mês e mostra quantas entraram.")
+    return f"{reason} {where}{extra}"

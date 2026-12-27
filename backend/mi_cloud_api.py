@@ -520,6 +520,24 @@ def setup_cloud_worker_routes(api_router, mongo_db) -> None:
             "cloud")
         return {"active": active}
 
+    @api_router.post("/mi/cloud-worker/reroute-local")
+    async def worker_reroute_local(request: Request):
+        """403/WAF na nuvem: backend reencaminha a tarefa ao PC pareado."""
+        _auth(request)
+        body = await _body(request)
+
+        async def execute():
+            task = await mongo_db["mi_edge_tasks"].find_one(
+                {"id": str(body.get("task_id") or "")}, {"_id": 0})
+            if not task:
+                raise HTTPException(status_code=404,
+                                    detail="Tarefa não encontrada.")
+            return await mi_cloud.reroute_to_local(
+                mongo_db, task, str(body.get("reason") or "")[:500])
+        return await _dedupe(
+            mongo_db, body.get("op_id") or
+            f"reroute:{body.get('task_id')}", execute)
+
     @api_router.post("/mi/cloud-worker/push-task-event")
     async def worker_push_task_event(request: Request):
         _auth(request)

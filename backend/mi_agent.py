@@ -273,8 +273,10 @@ def strip_orphan_proposal_claims(answer: str) -> str:
 def summarize(a: dict) -> str:
     t = a.get("type")
     if t == "create_route":
+        from routes_module import create_route, RouteCreate
         return f"Criar roteiro \"{a.get('name') or 'Roteiro'}\" — {a.get('technician')}, {a.get('date')}, OSs {', '.join(map(str, a.get('os_numbers') or []))}"
     if t == "update_route":
+        from routes_module import update_route, RouteUpdate
         extra = [f"{k}={v}" for k, v in (a.get("fields") or {}).items()]
         if a.get("add_os"):
             extra.append("+OS " + ", ".join(map(str, a["add_os"])))
@@ -417,7 +419,6 @@ async def _register_fee_payment(db, a: dict) -> str:
 
 async def execute(db, a: dict, payload: dict = None):
     """Executa ação confirmada. Retorna texto de resultado."""
-    from routes_module import create_route, update_route, RouteCreate, RouteUpdate
     t = a["type"]
     if t == "whatsapp_web_task":
         import mi_local_agent
@@ -436,9 +437,24 @@ async def execute(db, a: dict, payload: dict = None):
         return {"text": text, "task_id": tid, "executor": "local"}
     if t == "browser_task":
         import mi_cloud
-        from server import mongo_db
         if not str(a.get("task") or "").strip():
             raise ValueError("Tarefa vazia")
+        # Listar/comparar OS Hisense/HQ: a sincronização/integração do
+        # backend cobre o pedido e não depende do portal abrir no
+        # navegador em nuvem (que o Telecontrol pode recusar com 403).
+        if mi_cloud.telecontrol_os_listing(
+                str(a.get("task") or ""), a.get("domains") or []):
+            result = await SYNC_ORDERS()
+            text = result.get("text") if isinstance(result, dict) else str(result)
+            return {"text": (text + " As OS novas que entrarem são as "
+                             "que estavam no Telecontrol e ainda não "
+                             "estavam aqui; ao terminar, o registro "
+                             "mostra quantas entraram e quantas foram "
+                             "atualizadas."),
+                    "sync_id": result.get("sync_id")
+                    if isinstance(result, dict) else None,
+                    "executor": None}
+        from server import mongo_db
         queued = await mi_cloud.queue_browser_task(
             mongo_db, payload, str(a["task"]), a.get("domains") or [],
             a.get("conversation_id"), max_steps=a.get("max_steps"),
@@ -515,11 +531,13 @@ async def execute(db, a: dict, payload: dict = None):
         num = r.get("os_number") if isinstance(r, dict) else getattr(r, "os_number", None)
         return f"OS {num} criada."
     if t == "create_route":
+        from routes_module import create_route, RouteCreate
         nums = list(a.get("os_numbers") or [])[:9]
         r = await create_route(RouteCreate(name=a.get("name"), technician=a.get("technician") or "", date=a.get("date") or "",
                                            orders=await _route_orders(db, nums)), payload or {})
         return f"Roteiro \"{r.get('name')}\" criado com {len(nums)} OSs."
     if t == "update_route":
+        from routes_module import update_route, RouteUpdate
         ref = str(a.get("route") or "")
         route = await db.routes.find_one({"id": ref}, {"_id": 0}) or await db.routes.find_one({"name": ref}, {"_id": 0})
         if not route:

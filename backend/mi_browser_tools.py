@@ -346,6 +346,8 @@ def compact_observation(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     # para a guarda bloquear envio em grupo sem confirmação do usuário.
     if raw.get("is_group"):
         observation["is_group"] = True
+    if isinstance(raw.get("http_status"), int):
+        observation["http_status"] = raw["http_status"]
     for key in ("current_chat", "current_conversation", "conversa_atual"):
         current = raw.get(key)
         if isinstance(current, dict) and (

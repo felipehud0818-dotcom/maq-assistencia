@@ -22,7 +22,23 @@ from urllib.parse import urlparse
 
 import mi_browser_tools as browser_tools
 
-VIEWPORT = {"width": 1440, "height": 1000}
+VIEWPORT = {"width": 1440, "height": 900}
+
+# Configuração legítima de navegador comum (sem evasão de bot, sem
+# contornar CAPTCHA/MFA): Chrome atual, pt-BR, fuso do usuário.
+DEFAULT_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36")
+
+
+def cloud_context_options() -> dict:
+    return {
+        "viewport": VIEWPORT, "accept_downloads": True,
+        "user_agent": os.getenv("MI_CLOUD_USER_AGENT") or DEFAULT_USER_AGENT,
+        "locale": "pt-BR", "timezone_id": "America/Sao_Paulo",
+        "extra_http_headers": {
+            "Accept-Language": "pt-BR,pt;q=0.9,en;q=0.8"},
+    }
 
 HUMAN_GATE_RE = re.compile(
     r"(captcha|recaptcha|hcaptcha|verifica[cç][aã]o em duas etapas|"
@@ -63,7 +79,7 @@ class CloudBrowserDriver:
         self.play = sync_playwright().start()
         launch_args = {
             "user_data_dir": str(profile_dir), "headless": headless,
-            "viewport": VIEWPORT, "accept_downloads": True,
+            **cloud_context_options(),
             "args": ["--disable-extensions", "--no-first-run",
                      "--no-default-browser-check", "--disable-dev-shm-usage"],
         }
@@ -78,6 +94,17 @@ class CloudBrowserDriver:
         self._closed = False
         self._elements = {}
         self._dialogs = []
+        self.last_http_status = None
+
+        def _on_response(response):
+            try:
+                if response.request.is_navigation_request() and \
+                        response.frame == self.page.main_frame:
+                    self.last_http_status = response.status
+            except Exception:
+                pass
+
+        self.context.on("response", _on_response)
 
         def _on_dialog(dialog):
             self._dialogs.append(f"{dialog.type}: {dialog.message}"[:300])
@@ -210,6 +237,7 @@ class CloudBrowserDriver:
             for i, p in enumerate(self.context.pages)
         ]
         data["dialogs"] = list(self._dialogs)[-5:]
+        data["http_status"] = self.last_http_status
         return browser_tools.compact_observation(data)
 
     def _safe_title(self, page) -> str:
@@ -250,7 +278,10 @@ class CloudBrowserDriver:
                     return _error("domain_not_allowed",
                                   "Domínio fora da lista autorizada: "
                                   + browser_tools.domain_of(url))
-                self.page.goto(url, wait_until="domcontentloaded", timeout=30000)
+                response = self.page.goto(
+                    url, wait_until="domcontentloaded", timeout=30000)
+                if response is not None:
+                    self.last_http_status = response.status
             elif kind == "snapshot":
                 pass
             elif kind == "click":

@@ -770,6 +770,10 @@ class CloudWorker:
                     await self._finish(run, task, "paused",
                                        "Tela de manual técnico confidencial bloqueada; observação não enviada à Meta.")
                     return
+                blocked = mi_cloud.detect_cloud_block(observation, domains)
+                if blocked:
+                    await self._reroute_blocked(run, fresh_task, blocked)
+                    return
                 fields = browser_tools.login_fields(observation)
                 if fields:
                     outcome = await self._vault_login(
@@ -860,6 +864,14 @@ class CloudWorker:
             if kind == "ask_user":
                 question = str(action.get("question") or
                                "Intervenção humana necessária.")
+                if mi_cloud.detect_cloud_block(
+                        {"title": "", "text": question, "elements": []},
+                        domains):
+                    await self._reroute_blocked(
+                        run, fresh_task,
+                        mi_cloud.detect_cloud_block(
+                            {"http_status": 403}, domains))
+                    return
                 # Keep the cloud page alive waiting for continue; on
                 # resume the model answers this same ask_user call with a
                 # fresh observation. Timeout pauses with a clear message.
@@ -942,6 +954,35 @@ class CloudWorker:
             + task_plan.progress_label(plan)
             + ". Clique em 'Continuar de onde parou' para seguir sem "
               "repetir etapas.")
+
+    async def _reroute_blocked(self, run: dict, task: dict,
+                               reason: str):
+        """403/WAF: reencaminha ao PC e encerra a perna da nuvem."""
+        try:
+            if self.api_client is not None:
+                result = await self.api_client.post(
+                    "/mi/cloud-worker/reroute-local",
+                    {"task_id": task["id"], "reason": reason,
+                     "op_id": f"reroute:{task['id']}"})
+            else:
+                fresh = await self._task(task["id"]) or task
+                result = await mi_cloud.reroute_to_local(
+                    self.mongo_db, fresh, reason)
+            message = result.get("message") or reason
+        except Exception:
+            logger.exception("Falha ao reencaminhar tarefa bloqueada")
+            message = (reason + " Não consegui reencaminhar ao seu PC "
+                       "agora; a tarefa pausou com o progresso salvo. "
+                       "Peça de novo para executar no PC ou, para "
+                       "listar/comparar OS Hisense/HQ, peça a "
+                       "sincronização direta do Telecontrol.")
+            await self._finish(run, task, "paused", message)
+            return
+        await self._log(task["id"], message, kind="step",
+                        fields={"executor": "pc",
+                                "executor_label":
+                                    mi_cloud.executor_label("pc")})
+        await self._finish(run, task, "done", message)
 
     async def _register_download(self, run: dict, task: dict, result: dict) -> dict:
         download = result.get("download") or {}
