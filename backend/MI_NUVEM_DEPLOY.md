@@ -30,9 +30,17 @@ sem avisar.
 - **Worker** (`backend/mi_cloud_worker.py`): serviço separado, consome
   as runs `browser_cloud`, dirige o Chromium headless, pausa para
   aprovação/login/MFA/CAPTCHA com checkpoint, registra downloads como
-  artefatos e devolve o resultado no chat + push. Publica heartbeat no
-  Mongo (`mi_cloud_worker_status`) a cada ~15s e consome os comandos
-  de "encerrar sessões/apagar perfil" (`mi_cloud_profile_commands`).
+  artefatos e devolve o resultado no chat + push. Heartbeat a cada
+  ~15s e comandos de "encerrar sessões/apagar perfil" incluídos.
+- **Como o worker fala com o backend (opção 2, padrão no Railway)**:
+  por HTTPS autenticado (`/api/mi/cloud-worker/*`, segredo
+  `MI_CLOUD_WORKER_TOKEN` igual nos dois lados), **sem acessar o
+  Mongo direto** — o cluster do Emergent bloqueia IPs externos, então
+  quem acessa o banco é só o backend. Nenhum dado muda de lugar: o
+  banco principal (Supabase) e o estado da MI (Mongo) ficam onde
+  estão. O modo Mongo direto continua existindo para deploy com banco
+  acessível (sem `MI_CLOUD_BACKEND_URL`/`MI_CLOUD_WORKER_TOKEN`, o
+  worker usa `MONGO_URL`/`DB_NAME` como antes).
 - **Perfil**: sem opt-in, perfil efêmero dentro do diretório de
   trabalho da tarefa, apagado ao final. Com opt-in por usuário, perfil
   persistente em `MI_CLOUD_PROFILE_DIR/<hash-do-email>`, isolado por
@@ -53,7 +61,8 @@ sem avisar.
 | `MI_CLOUD_MAX_CONCURRENT` | `2` (padrão) | Só exibição/status no backend; o limite que vale é o do worker. |
 | `MI_CLOUD_MAX_QUEUED_PER_USER` | `10` (padrão) | Teto de tarefas de nuvem ativas por usuário (custo/fila). |
 | `MI_CLOUD_WORKER_HEARTBEAT_MAX_AGE` | `90` (padrão, segundos) | Idade máxima do heartbeat para considerar o worker online. |
-| `MI_VAULT_KEY` | 64 hex ou base64 de 32 bytes | Cofre de credenciais (mesma chave no worker). |
+| `MI_VAULT_KEY` | 64 hex ou base64 de 32 bytes | Cofre de credenciais. No modo API fica **só no backend** (ele decifra após aprovação e entrega ao executor). |
+| `MI_CLOUD_WORKER_TOKEN` | segredo longo aleatório (ex.: `openssl rand -hex 32`) | Autentica o worker na API interna. Sem ele, os endpoints do worker recusam tudo. Nunca vai para o frontend. |
 | `MI_MAX_PARALLEL_TASKS` | `3` (padrão) | Tarefas de chat simultâneas por usuário (frente 1). |
 
 ### Worker (serviço separado)
@@ -61,9 +70,11 @@ sem avisar.
 | Variável | Valor | Para quê |
 |---|---|---|
 | `MI_CLOUD_BROWSER_ENABLED` | `true` (obrigatório; sem ela o worker não inicia) | Liga o worker. |
-| `MONGO_URL` / `DB_NAME` | mesmos do backend | Fila, heartbeat, perfis (opt-in), artefatos. |
+| `MI_CLOUD_BACKEND_URL` | URL pública do backend (ex.: `https://mastermaq-system.online`) | Modo API (opção 2): fila, heartbeat, checkpoint, aprovações, artefatos, perfil, agendamentos e cofre por HTTPS. |
+| `MI_CLOUD_WORKER_TOKEN` | **o mesmo** do backend | Autenticação do worker. Cole direto nos painéis, nunca pelo chat. |
+| `MONGO_URL` / `DB_NAME` | — | **Não definir no modo API.** Só no modo Mongo direto (banco acessível ao worker). |
 | `META_MUSE_API_KEY` / `META_MUSE_MODEL` | chave do provedor / modelo | Decisões do navegador. Nunca embutir no código/compose — só variável de ambiente do serviço. |
-| `MI_VAULT_KEY` | mesma do backend | Preencher login do cofre no executor. |
+| `MI_VAULT_KEY` | — | **Não definir no modo API** (fica só no backend). Só no modo Mongo direto. |
 | `MI_CLOUD_PROFILE_DIR` | `/data/mi-cloud-profiles` (volume persistente) | Perfis de quem autorizou sessão em nuvem. |
 | `MI_CLOUD_WORK_DIR` | `/data/mi-cloud-work` (volume) | Trabalho/downloads/perfil efêmero por tarefa. |
 | `MI_CLOUD_MAX_CONCURRENT` | `2` (padrão, máx. 8) | Navegadores simultâneos. Cada um consome RAM (~0,5–1 GB); dimensione o serviço (compose usa `mem_limit: 2g`, `cpus: 1.0`). |
@@ -72,9 +83,13 @@ sem avisar.
 
 ## Passo a passo do que o Felipe precisa ligar no deploy
 
-1. **Backend web**: definir `MI_CLOUD_BROWSER_ENABLED=true` (e
-   `MI_VAULT_KEY` se ainda não estiver) e **reiniciar/republicar** o
-   backend — variável nova só vale após restart.
+1. **Backend web (Emergent)**: definir `MI_CLOUD_BROWSER_ENABLED=true`,
+   `MI_CLOUD_WORKER_TOKEN=<segredo longo aleatório>` (e `MI_VAULT_KEY`
+   se ainda não estiver) nos Secrets do ambiente que a tela usa
+   (test/Live) e **republicar** — variável nova só vale após
+   republicar. Conferir em `GET /api/version`:
+   `mi_cloud_browser_enabled: true` e
+   `mi_cloud_worker_api_configured: true`.
 2. **Subir o worker como serviço separado** (nunca dentro do web):
    - Docker/compose (raiz do repo):
      `docker compose -f docker-compose.mi-cloud.yml up -d --build`
@@ -83,18 +98,27 @@ sem avisar.
      volumes `mi-cloud-profiles` e `mi-cloud-work` e limita
      memória/CPU. A imagem é `backend/Dockerfile.mi-cloud-worker`
      (Playwright/Chromium já incluídos, healthcheck embutido).
-   - Plataforma de deploy (ex.: serviço novo a partir do mesmo repo):
-     criar um serviço **worker** (sem porta HTTP) com Dockerfile
-     `backend/Dockerfile.mi-cloud-worker`, as variáveis da tabela
-     acima, **volume persistente montado em `/data`** (ou nos dois
-     diretórios) e pelo menos ~2 GB de RAM. Sem volume, o perfil de
-     quem autorizou some a cada restart do serviço (a MI pede login
-     de novo; nada quebra, mas a sessão não persiste).
+   - **Railway (opção 2)**: serviço a partir do mesmo repo/branch,
+     Dockerfile `backend/Dockerfile.mi-cloud-worker`, **sem domínio nem
+     porta**, volume persistente em `/data`, pelo menos ~2 GB de RAM e
+     as variáveis: `MI_CLOUD_BROWSER_ENABLED=true`,
+     `MI_CLOUD_BACKEND_URL=https://<backend publicado>`,
+     `MI_CLOUD_WORKER_TOKEN=<o mesmo do Emergent>`,
+     `META_MUSE_API_KEY`, `META_MUSE_MODEL=muse-spark-1.3`,
+     `MI_CLOUD_PROFILE_DIR=/data/mi-cloud-profiles`,
+     `MI_CLOUD_WORK_DIR=/data/mi-cloud-work`,
+     `MI_CLOUD_MAX_CONCURRENT=2`. **Apagar** `MONGO_URL`, `DB_NAME` e
+     `MI_VAULT_KEY` do Railway se estiverem lá. Sem volume, o perfil
+     de quem autorizou some a cada restart (a MI pede login de novo;
+     nada quebra). Ordem: republicar o backend primeiro, depois
+     redeployar o worker — nos logs deve aparecer
+     "Worker em modo API".
 3. **Conferir que subiu** (nesta ordem):
    - `GET /api/version` → `mi_cloud_browser_enabled: true`.
-   - Na tela da MI: **Ferramentas → Navegador da MI (nuvem)** →
-     "Worker online". Se mostrar "Worker sem sinal", o worker não
-     está de pé ou não alcança o mesmo Mongo do backend.
+   - Na tela da MI (mesmo ambiente do backend configurado):
+     **Ferramentas → Navegador da MI (nuvem)** → "Worker online" em
+     menos de um minuto após o redeploy do worker. Se mostrar
+     "Worker sem sinal", ver "Problemas comuns" abaixo.
    - `GET /api/mi/cloud-profile` (autenticado) →
      `cloud_enabled: true`, `worker_online: true`,
      `session_opt_in: false` (padrão) e `profile_mode: "ephemeral"`.
@@ -130,10 +154,14 @@ sem avisar.
 - **"Navegador da MI desligado no servidor"**: falta
   `MI_CLOUD_BROWSER_ENABLED=true` no backend **ou** o backend não foi
   reiniciado depois de definir.
-- **"Worker sem sinal"**: serviço do worker parado, sem
-  `MI_CLOUD_BROWSER_ENABLED=true`, ou apontando para outro
-  `MONGO_URL`/`DB_NAME` que o backend. Tarefas enfileiradas rodam
-  sozinhas quando ele voltar.
+- **"Worker sem sinal"** (modo API): worker parado; token diferente
+  entre Railway e Emergent (logs do worker mostram 401); backend sem
+  `MI_CLOUD_WORKER_TOKEN` ou sem republicar depois de definir (logs
+  mostram 503); `MI_CLOUD_BACKEND_URL` apontando para outro ambiente
+  (o sinal aparece na tela daquele ambiente, não neste). No modo
+  Mongo direto: `MONGO_URL`/`DB_NAME` diferentes do backend ou banco
+  bloqueando o IP do worker (timeout nos logs). Tarefas enfileiradas
+  rodam sozinhas quando ele voltar.
 - **Telecontrol pede login toda vez na nuvem**: opt-in desligado
   (perfil efêmero, por desenho) ou volume `/data` não persistente.
 - **"Apagar perfil solicitado" pendente**: o comando espera o worker;

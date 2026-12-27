@@ -22,6 +22,7 @@ import mi_artifacts
 import mi_capabilities
 import mi_evals
 import mi_cloud
+import mi_cloud_api
 import mi_config
 import mi_intent
 import mi_memory
@@ -758,6 +759,8 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
         api_router, mongo_db, require_admin)
     # Avisos fixados no topo do chat (destacados, por usuário).
     mi_notices.setup_mi_notice_routes(api_router, mongo_db, require_admin)
+    # Worker de nuvem via HTTPS (opção 2): token próprio, sem Mongo direto.
+    mi_cloud_api.setup_cloud_worker_routes(api_router, mongo_db)
     mi_proactivity.setup_mi_proactivity_routes(
         api_router, db, mongo_db, require_admin)
 

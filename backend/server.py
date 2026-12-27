@@ -595,6 +595,9 @@ async def api_version():
                 "1", "true", "yes", "on", "sim"),
         "mi_cloud_max_concurrent": os.environ.get(
             "MI_CLOUD_MAX_CONCURRENT", "2"),
+        # Worker via API (opção 2): só a flag, nunca o token.
+        "mi_cloud_worker_api_configured": bool(
+            (os.environ.get("MI_CLOUD_WORKER_TOKEN") or "").strip()),
         # Voz da MI (ElevenLabs): só flags, nunca a chave.
         "mi_voice_elevenlabs_configured": bool(
             (os.environ.get("ELEVENLABS_API_KEY") or "").strip()),

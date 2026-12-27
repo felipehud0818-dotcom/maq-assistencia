@@ -20,7 +20,9 @@ ENV MI_CLOUD_BROWSER_ENABLED=true \
     PYTHONUNBUFFERED=1
 
 # Required at runtime (never baked into the image):
-#   MONGO_URL, DB_NAME, META_MUSE_API_KEY, META_MUSE_MODEL (optional)
+#   API mode (Railway): MI_CLOUD_BACKEND_URL, MI_CLOUD_WORKER_TOKEN,
+#     META_MUSE_API_KEY, META_MUSE_MODEL (optional) — no Mongo access.
+#   Direct Mongo mode: MONGO_URL, DB_NAME, MI_VAULT_KEY instead.
 HEALTHCHECK --interval=30s --timeout=10s --retries=3 \
     CMD python -m mi_cloud_worker --healthcheck || exit 1
 

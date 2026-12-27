@@ -8,6 +8,13 @@ schedules. Chromium never runs inside the web process (OOM history).
 
 Run:  MI_CLOUD_BROWSER_ENABLED=true python -m mi_cloud_worker
 Health: python -m mi_cloud_worker --healthcheck
+
+Dois modos de falar com o backend:
+- API (opção 2, padrão no Railway): MI_CLOUD_BACKEND_URL +
+  MI_CLOUD_WORKER_TOKEN definidos -> tudo por HTTPS autenticado, sem
+  MONGO_URL/DB_NAME/MI_VAULT_KEY no worker (o Mongo do Emergent
+  bloqueia IPs externos; quem acessa o banco é só o backend).
+- Mongo direto: sem as variáveis acima, usa MONGO_URL/DB_NAME como antes.
 """
 from __future__ import annotations
 
@@ -27,6 +34,7 @@ from typing import Any, Callable, Dict, List, Optional
 import mi_artifacts
 import mi_browser_tools as browser_tools
 import mi_cloud
+import mi_cloud_api
 import mi_muse_provider as muse
 import mi_orchestrator as orch
 import mi_schedules
@@ -61,7 +69,10 @@ class CloudWorker:
                  profile_base: Optional[Path] = None,
                  work_base: Optional[Path] = None,
                  approval_poll_seconds: float = 3.0,
-                 approval_timeout_seconds: int = 1800):
+                 approval_timeout_seconds: int = 1800,
+                 api_client=None):
+        # Modo API: mongo_db é um RemoteDB (coleções via HTTPS).
+        self.api_client = api_client
         self.mongo_db = mongo_db
         self.tasks = mongo_db["mi_edge_tasks"]
         self.orchestrator = orch.Orchestrator(
@@ -173,10 +184,19 @@ class CloudWorker:
         # Push + chat: quem pediu pelo celular e fechou o app recebe o
         # resultado mesmo assim (dedupe por tarefa no helper).
         try:
-            import mi_local_agent
-            await mi_local_agent._push_task_event(
-                self.mongo_db, task, kind="result",
-                title="MI: tarefa concluída", body=result[:220])
+            if self.api_client is not None:
+                await self.api_client.post(
+                    "/mi/cloud-worker/push-task-event",
+                    {"task": {"id": task.get("id"),
+                              "user_email": task.get("user_email"),
+                              "conversation_id": task.get("conversation_id")},
+                     "kind": "result", "title": "MI: tarefa concluída",
+                     "body": result[:220]})
+            else:
+                import mi_local_agent
+                await mi_local_agent._push_task_event(
+                    self.mongo_db, task, kind="result",
+                    title="MI: tarefa concluída", body=result[:220])
         except Exception:
             pass
         conversation_id = task.get("conversation_id")
@@ -305,6 +325,18 @@ class CloudWorker:
                 return True
         return False
 
+    async def _vault_credentials(self, payload: dict):
+        """(cofre_ligado, credenciais públicas) — API ou Mongo direto."""
+        if self.api_client is not None:
+            result = await self.api_client.post(
+                "/mi/cloud-worker/vault/credentials",
+                {"payload": payload}, idempotent=False)
+            return bool(result.get("vault_enabled")), \
+                result.get("credentials") or []
+        if not vault.vault_enabled():
+            return False, []
+        return True, await vault.list_credentials(self.mongo_db, payload)
+
     async def _vault_login(self, run: dict, task: dict, driver,
                            observation: dict, fields: dict,
                            attempted: set) -> str:
@@ -320,13 +352,15 @@ class CloudWorker:
         """
         page_url = observation.get("url") or ""
         host = browser_tools.domain_of(page_url)
-        if not host or not vault.vault_enabled():
+        if not host:
             return "manual"
         payload = {"email": task.get("user_email"),
                    "company_id": task.get("company_id")}
         try:
-            rows = await vault.list_credentials(self.mongo_db, payload)
+            enabled, rows = await self._vault_credentials(payload)
         except Exception:
+            return "manual"
+        if not enabled:
             return "manual"
         candidates = [r for r in rows if r.get("status") == "active"
                       and browser_tools.domain_matches(
@@ -442,13 +476,25 @@ class CloudWorker:
                     stored):
                 return "manual"
             import mi_local_agent as local_agent
-            secret = await local_agent.get_selected_credential_for_executor(
-                self.mongo_db, payload,
-                credential_id=credential.get("id"), host=host,
-                approval_id=approval_id,
-                approved_by=None if approval_id
-                else fresh.get("vault_approved_by") or task.get("user_email"),
-                run_id=run["id"])
+            approved_by = None if approval_id else \
+                fresh.get("vault_approved_by") or task.get("user_email")
+            if self.api_client is not None:
+                # Backend decifra após a aprovação e devolve só para este
+                # executor preencher; sem dedupe (senha nunca é gravada).
+                result = await self.api_client.post(
+                    "/mi/cloud-worker/vault/decrypt",
+                    {"payload": payload,
+                     "credential_id": credential.get("id"), "host": host,
+                     "approval_id": approval_id,
+                     "approved_by": approved_by, "run_id": run["id"]},
+                    idempotent=False)
+                secret = result.get("secret") or {}
+            else:
+                secret = await local_agent.get_selected_credential_for_executor(
+                    self.mongo_db, payload,
+                    credential_id=credential.get("id"), host=host,
+                    approval_id=approval_id, approved_by=approved_by,
+                    run_id=run["id"])
             if str(secret.get("credential_id")) != str(credential.get("id")):
                 return "manual"
             result = await asyncio.to_thread(
@@ -461,10 +507,10 @@ class CloudWorker:
             filled = bool(result.get("ok", True)) \
                 if isinstance(result, dict) else True
             if filled:
-                info = await local_agent.record_active_credential(
-                    self.mongo_db, {**task, "device_id": None},
-                    {"credential_id": credential.get("id"), "label": label,
-                     "domain": stored, "username_masked": masked}, "cloud")
+                info = await self._record_active_credential(
+                    task, {"credential_id": credential.get("id"),
+                           "label": label, "domain": stored,
+                           "username_masked": masked})
                 await self.tasks.update_one({"id": task["id"]}, {"$set": {
                     "active_credential": info,
                     "active_credential_recorded": True}})
@@ -481,6 +527,31 @@ class CloudWorker:
             fields={"vault_pending": None})
         return "filled" if filled else "manual"
 
+    async def _active_credential(self, task: dict, domain: str):
+        if self.api_client is not None:
+            result = await self.api_client.post(
+                "/mi/cloud-worker/active-credential",
+                {"action": "get",
+                 "task": {"user_email": task.get("user_email"),
+                          "active_credential": task.get("active_credential")},
+                 "domain": domain}, idempotent=False)
+            return result.get("active")
+        import mi_local_agent as local_agent
+        return await local_agent.active_credential(
+            self.mongo_db, {**task, "device_id": None}, domain, "cloud")
+
+    async def _record_active_credential(self, task: dict, info: dict):
+        if self.api_client is not None:
+            result = await self.api_client.post(
+                "/mi/cloud-worker/active-credential",
+                {"action": "record",
+                 "task": {"user_email": task.get("user_email")},
+                 "info": info})
+            return result.get("active") or info
+        import mi_local_agent as local_agent
+        return await local_agent.record_active_credential(
+            self.mongo_db, {**task, "device_id": None}, info, "cloud")
+
     async def _account_switch(self, run: dict, task: dict, driver,
                               observation: dict, attempts: dict) -> str:
         """Wrong logistics account logged in (cloud): logout first.
@@ -490,14 +561,15 @@ class CloudWorker:
         """
         page_url = observation.get("url") or ""
         host = browser_tools.domain_of(page_url)
-        if not host or browser_tools.login_fields(observation) \
-                or not vault.vault_enabled():
+        if not host or browser_tools.login_fields(observation):
             return "proceed"
         payload = {"email": task.get("user_email"),
                    "company_id": task.get("company_id")}
         try:
-            rows = await vault.list_credentials(self.mongo_db, payload)
+            enabled, rows = await self._vault_credentials(payload)
         except Exception:
+            return "proceed"
+        if not enabled:
             return "proceed"
         candidates = [r for r in rows if r.get("status") == "active"
                       and browser_tools.domain_matches(
@@ -510,10 +582,8 @@ class CloudWorker:
         if not selected:
             return "proceed"
         try:
-            import mi_local_agent as local_agent
-            active = await local_agent.active_credential(
-                self.mongo_db, {**task, "device_id": None},
-                selected.get("domain") or host, "cloud")
+            active = await self._active_credential(
+                task, selected.get("domain") or host)
         except Exception:
             active = task.get("active_credential")
         active_id = (active or {}).get("credential_id")
@@ -554,9 +624,15 @@ class CloudWorker:
     # -- main execution -------------------------------------------------------
     async def run_once(self) -> bool:
         """Claim and execute one cloud run. Returns True when work was done."""
-        await self.orchestrator.resume_orphans()
-        run = await self.orchestrator.claim_next(
-            WORKER_ID, routes=["browser_cloud"])
+        if self.api_client is not None:
+            # Claim atômico no backend: dois workers nunca pegam a mesma run.
+            result = await self.api_client.post(
+                "/mi/cloud-worker/claim", {"worker_id": WORKER_ID})
+            run = result.get("run")
+        else:
+            await self.orchestrator.resume_orphans()
+            run = await self.orchestrator.claim_next(
+                WORKER_ID, routes=["browser_cloud"])
         if not run:
             return False
         async with self._semaphore:
@@ -882,6 +958,10 @@ class CloudWorker:
 
     # -- schedules ------------------------------------------------------------
     async def fire_due_schedules(self) -> int:
+        if self.api_client is not None:
+            result = await self.api_client.post(
+                "/mi/cloud-worker/schedules/fire-due", {})
+            return int(result.get("fired") or 0)
         service = mi_schedules.ScheduleService(
             mi_schedules.MongoScheduleStore(self.mongo_db))
         fired = 0
@@ -909,6 +989,20 @@ class CloudWorker:
             await service.mark_fired(schedule, run_id)
         return fired
 
+    async def _process_profile_commands_api(self) -> int:
+        result = await self.api_client.post(
+            "/mi/cloud-worker/profile-commands",
+            {"worker_id": WORKER_ID}, idempotent=False)
+        done = 0
+        for command in result.get("commands") or []:
+            existed = mi_cloud.clear_profile(
+                command.get("user_email") or "", self.profile_base)
+            await self.api_client.post(
+                f"/mi/cloud-worker/profile-commands/{command['id']}/done",
+                {"profile_existed": existed})
+            done += 1
+        return done
+
     async def serve_forever(self, poll_seconds: float = 5.0):
         logger.info("MI cloud worker %s iniciado (concorrência %s)",
                     WORKER_ID, mi_cloud.max_concurrent())
@@ -916,15 +1010,24 @@ class CloudWorker:
         while True:
             HEALTH_FILE.write_text(_iso())
             try:
-                # Heartbeat no Mongo: o backend mostra worker online/
-                # offline na tela e no status (GET /api/mi/cloud-profile).
+                # Heartbeat: o backend mostra worker online/offline na
+                # tela e no status (GET /api/mi/cloud-profile). No modo
+                # API o sinal vai por HTTPS e o backend grava no Mongo.
                 if time.monotonic() - last_heartbeat >= 15:
-                    await mi_cloud.record_worker_heartbeat(
-                        self.mongo_db, WORKER_ID)
+                    if self.api_client is not None:
+                        await self.api_client.post(
+                            "/mi/cloud-worker/heartbeat",
+                            {"worker_id": WORKER_ID}, idempotent=False)
+                    else:
+                        await mi_cloud.record_worker_heartbeat(
+                            self.mongo_db, WORKER_ID)
                     last_heartbeat = time.monotonic()
                 # Encerrar sessões/apagar perfil pedidos pela tela.
-                await mi_cloud.process_profile_clear_commands(
-                    self.mongo_db, self.profile_base)
+                if self.api_client is not None:
+                    await self._process_profile_commands_api()
+                else:
+                    await mi_cloud.process_profile_clear_commands(
+                        self.mongo_db, self.profile_base)
                 await self.fire_due_schedules()
                 worked = await self.run_once()
             except Exception:
@@ -953,6 +1056,21 @@ def main() -> int:
         logger.error("MI_CLOUD_BROWSER_ENABLED não está ativo; worker não inicia. "
                      "O navegador em nuvem é opt-in e roda fora do tier web.")
         return 2
+    backend_url = mi_cloud_api.backend_url()
+    token = mi_cloud_api.worker_token()
+    if backend_url or token:
+        if not (backend_url and token):
+            logger.error(
+                "Modo API incompleto: defina MI_CLOUD_BACKEND_URL e "
+                "MI_CLOUD_WORKER_TOKEN juntos (o mesmo token do backend).")
+            return 2
+        client = mi_cloud_api.CloudWorkerApiClient(backend_url, token)
+        logger.info("Worker em modo API: backend %s (sem Mongo direto)",
+                    client.base_url)
+        asyncio.run(CloudWorker(
+            mi_cloud_api.RemoteDB(client), api_client=client).serve_forever())
+        return 0
+    logger.info("Worker em modo Mongo direto (MONGO_URL/DB_NAME)")
     asyncio.run(CloudWorker(_mongo_db()).serve_forever())
     return 0
 
