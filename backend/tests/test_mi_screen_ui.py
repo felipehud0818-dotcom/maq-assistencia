@@ -84,7 +84,8 @@ console.log(JSON.stringify(out));
         out = self.run_js("""
 import { createVoiceState, voiceReducer, createSpeechQueue,
   isRetryableVoiceError, voiceRetryDelayMs, voiceWatchdogAction,
-  VOICE_WATCHDOG } from %s;
+  VOICE_WATCHDOG, isAutoplayBlockedError, autoplayBlockedError,
+  unlockAudioElement, AUTOPLAY_BLOCKED_MESSAGE } from %s;
 const out = {};
 const noSleep = async () => {};
 const err = (code) => Object.assign(new Error(code), { code });
@@ -195,6 +196,57 @@ out.watchdog = [
   voiceWatchdogAction('listening', VOICE_WATCHDOG.thinkingMs * 2),
   voiceWatchdogAction('speaking', VOICE_WATCHDOG.thinkingMs * 2),
 ];
+// 8) Autoplay bloqueado (NotAllowedError fora do gesto): não é falha de
+// voz, não busca de novo, frase e áudio ficam na fila; o toque retoma a
+// MESMA frase já buscada. Mensagem sempre em português.
+{
+  let blocked = true; let fetches = 0; const played = [];
+  let blockedWith = null; let errored = null;
+  const queue = createSpeechQueue({
+    sleep: noSleep,
+    fetchAudio: async (text) => { fetches += 1; return 'audio:' + text; },
+    playAudio: async (audio) => {
+      if (blocked) {
+        const e = new Error('The request is not allowed by the user agent');
+        e.name = 'NotAllowedError'; throw e;
+      }
+      played.push(audio);
+    },
+    onBlocked: (error, item) => { blockedWith = [error.code, error.message, item.text]; },
+    onError: (error) => { errored = error.code; },
+  });
+  queue.enqueue('Olá! Sou a Mi.'); queue.enqueue('Como posso ajudar?');
+  await new Promise((r) => setTimeout(r, 30));
+  out.autoplay = [blockedWith, errored, queue.pendingTexts(), fetches, played.length];
+  blocked = false;
+  out.autoplayResumed = queue.resume();
+  await new Promise((r) => setTimeout(r, 30));
+  out.autoplayAfter = [played, queue.pendingTexts(), fetches];
+  out.autoplayClass = [
+    isAutoplayBlockedError(Object.assign(new Error('x'), { name: 'NotAllowedError' })),
+    isAutoplayBlockedError(autoplayBlockedError()),
+    isRetryableVoiceError(autoplayBlockedError()),
+    AUTOPLAY_BLOCKED_MESSAGE.includes('Liberar som'),
+  ];
+}
+
+// 9) Desbloqueio no gesto: toca som silencioso no elemento único e retoma
+// o AudioContext; frase carregada não é sobrescrita.
+{
+  const calls = [];
+  const audio = { src: '', paused: true, ended: false, currentTime: 5,
+    play: async () => { calls.push('play:' + audio.src.slice(0, 15)); audio.paused = false; },
+    pause: () => { calls.push('pause'); audio.paused = true; } };
+  class FakeCtx {
+    createMediaElementSource() { return { connect() {} }; }
+    createAnalyser() { return { fftSize: 0, connect() {} }; }
+    async resume() { calls.push('ctx-resume'); }
+  }
+  out.unlock = [await unlockAudioElement(audio, { AudioContext: FakeCtx }), calls];
+  const loaded = { src: 'blob:frase', paused: true, ended: false,
+    play: async () => { calls.push('play-loaded'); }, pause: () => {} };
+  out.unlockLoaded = [await unlockAudioElement(loaded, {}), loaded.src, calls.includes('play-loaded')];
+}
 console.log(JSON.stringify(out));
 """ % json.dumps(voice))
         self.assertEqual(out["retryPlayed"],
@@ -219,6 +271,28 @@ console.log(JSON.stringify(out));
         self.assertEqual(out["speechResumed"], ["speaking", None])
         self.assertEqual(out["watchdog"],
                          ["SEND_FAILED", None, None, None])
+        # Autoplay: aviso em português, sem onError, frase na fila e
+        # retomada da mesma frase sem nova busca.
+        self.assertEqual(out["autoplay"][0][0], "autoplay_blocked")
+        self.assertIn("Liberar som", out["autoplay"][0][1])
+        self.assertNotIn("not allowed", out["autoplay"][0][1])
+        self.assertEqual(out["autoplay"][0][2], "Olá! Sou a Mi.")
+        self.assertIsNone(out["autoplay"][1])
+        self.assertEqual(out["autoplay"][2],
+                         ["Olá! Sou a Mi.", "Como posso ajudar?"])
+        self.assertEqual(out["autoplay"][4], 0)
+        self.assertTrue(out["autoplayResumed"])
+        self.assertEqual(out["autoplayAfter"][0],
+                         ["audio:Olá! Sou a Mi.", "audio:Como posso ajudar?"])
+        self.assertEqual(out["autoplayAfter"][1], [])
+        self.assertEqual(out["autoplayAfter"][2], out["autoplay"][3])
+        self.assertEqual(out["autoplayClass"], [True, True, False, True])
+        # Desbloqueio no gesto + frase carregada preservada.
+        self.assertTrue(out["unlock"][0])
+        self.assertIn("ctx-resume", out["unlock"][1])
+        self.assertTrue(any(c.startswith("play:data:audio/wav")
+                            for c in out["unlock"][1]))
+        self.assertEqual(out["unlockLoaded"], [True, "blob:frase", False])
 
     def test_voice_anti_echo_endpointing_uncertain_barge(self):
         # Relato do Felipe: a MI ouvia a própria voz e respondia a si

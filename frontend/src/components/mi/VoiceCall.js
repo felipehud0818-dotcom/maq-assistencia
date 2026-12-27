@@ -228,17 +228,22 @@ export const VoiceCall = ({
               </p>
               {voiceReason && (
                 <p className="mx-auto max-w-md text-xs leading-relaxed text-amber-200/90" data-testid="mi-voice-reason">
-                  Voz da MI pausada: {voiceReason.message} A frase não foi pulada — toque em Tentar de novo.
+                  {voiceReason.code === 'autoplay_blocked'
+                    ? `${voiceReason.message} A frase não foi pulada e a chamada continua.`
+                    : `Voz da MI pausada: ${voiceReason.message} A frase não foi pulada — toque em Tentar de novo.`}
                 </p>
               )}
             </div>
             {voice.interimTranscript && (
               <p className="max-w-md text-base text-neutral-200" data-testid="mi-voice-interim">“{voice.interimTranscript}”</p>
             )}
-            {voice.status === VOICE_STATUS.ERROR && (
+            {(voice.status === VOICE_STATUS.ERROR
+              || voiceReason?.code === 'autoplay_blocked') && (
               <button type="button" onClick={onRetry}
                 className="rounded-full bg-white px-5 py-2 text-sm font-medium text-neutral-900 transition-opacity hover:opacity-90"
-                data-testid="mi-voice-retry-btn">Tentar de novo</button>
+                data-testid="mi-voice-retry-btn">
+                {voiceReason?.code === 'autoplay_blocked' ? 'Liberar som' : 'Tentar de novo'}
+              </button>
             )}
           </>
         )}

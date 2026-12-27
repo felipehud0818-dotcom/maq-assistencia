@@ -14,6 +14,8 @@ import {
   VOICE_ENDPOINTING, summarizeForSpeech,
   classifyRecognitionError, recognitionErrorMessage, splitSpeechSentences,
   parseVoiceError, createSpeechQueue, voiceWatchdogAction, VOICE_WATCHDOG,
+  AUTOPLAY_BLOCKED_CODE, isAutoplayBlockedError, autoplayBlockedError,
+  unlockAudioElement,
 } from '../lib/miVoice';
 
 // Chamada de voz GLOBAL da MI.
@@ -93,7 +95,8 @@ export const MiCallProvider = ({ children }) => {
   const typedBusyRef = useRef(false); // envio digitado na tela da MI
   const currentRequestIdRef = useRef(null);
   const subscribersRef = useRef(new Set());
-  const audioRef = useRef(null); // <audio> da voz ElevenLabs
+  const audioRef = useRef(null); // <audio> único da voz ElevenLabs
+  const audioUnlockedRef = useRef(false); // desbloqueado no gesto inicial
   const fetchAbortsRef = useRef(new Set()); // buscas TTS em andamento
   const speechQueueObjRef = useRef(null); // fila de frases (ElevenLabs)
   const currentPlayRef = useRef(null); // resolve da frase tocando (barge-in)
@@ -348,6 +351,17 @@ export const MiCallProvider = ({ children }) => {
     }
   }, [recentSpokenText, getTurnBuffer, askRepeat]);
 
+  // Desbloqueio de autoplay: chamado SINCRONAMENTE no gesto que inicia/
+  // expande a chamada ou toca "Liberar som". Cria/reusa o único elemento
+  // de áudio e toca um som silencioso nele; as frases da ElevenLabs, que
+  // chegam depois de busca assíncrona, tocam então sem novo gesto.
+  const unlockCallAudio = useCallback(() => {
+    if (!audioRef.current) audioRef.current = new Audio();
+    unlockAudioElement(audioRef.current, window)
+      .then((ok) => { if (ok) audioUnlockedRef.current = true; })
+      .catch(() => {});
+  }, []);
+
   // Voz da MI na chamada é SEMPRE ElevenLabs (regra do Felipe): sem
   // pular frase e sem cair para a voz do navegador. A fila busca o áudio
   // da próxima frase enquanto a atual toca, tenta de novo com backoff na
@@ -403,7 +417,10 @@ export const MiCallProvider = ({ children }) => {
       URL.revokeObjectURL(objectUrl);
       if (error) reject(error); else resolve();
     };
-    const finishOk = () => finish(null);
+    const finishOk = () => {
+      setVoiceReason((prev) => (prev?.code === AUTOPLAY_BLOCKED_CODE ? null : prev));
+      finish(null);
+    };
     currentPlayRef.current = finishOk;
     audio.onended = finishOk;
     audio.onerror = () => finish(new Error('O áudio da voz falhou ao tocar.'));
@@ -433,7 +450,12 @@ export const MiCallProvider = ({ children }) => {
         tick();
       }
     } catch { /* sem analisador: anel pulsa pelo estado */ }
-    audio.play().catch((e) => finish(e instanceof Error ? e : new Error('Não foi possível tocar a voz da MI.')));
+    audio.play().catch((e) => {
+      // NotAllowedError = autoplay fora do gesto: vira aviso em português
+      // pedindo um toque, nunca o texto cru do navegador nem falha de voz.
+      if (isAutoplayBlockedError(e)) { finish(autoplayBlockedError()); return; }
+      finish(e instanceof Error ? e : new Error('Não foi possível tocar a voz da MI.'));
+    });
   }), []);
 
   const getSpeechQueue = useCallback(() => {
@@ -450,6 +472,13 @@ export const MiCallProvider = ({ children }) => {
           setVoiceReason(reason);
           toast.error(`Voz da MI pausada: ${reason.message}`);
           dispatchVoiceRef.current?.({ type: 'VOICE_ERROR', error: reason.code });
+        },
+        onBlocked: (error) => {
+          // Som bloqueado pelo navegador: aviso curto em português e a
+          // escuta CONTINUA (sem VOICE_ERROR); a frase fica na fila para
+          // o toque em "Liberar som".
+          setVoiceReason({ code: AUTOPLAY_BLOCKED_CODE, message: error.message });
+          toast.info(error.message);
         },
         onDrained: () => {
           speechQueueRef.current = 0;
@@ -798,6 +827,7 @@ export const MiCallProvider = ({ children }) => {
   canUseMiRef.current = canUseMi;
   const startCall = useCallback(() => {
     if (!userKeyRef.current || !canUseMiRef.current) return;
+    unlockCallAudio(); // dentro do gesto: libera o som das frases seguintes
     if (!callOpenRef.current) {
       callOpenRef.current = true;
       callGenerationRef.current += 1;
@@ -820,12 +850,13 @@ export const MiCallProvider = ({ children }) => {
       || voiceRef.current.status === VOICE_STATUS.ERROR) {
       dispatchVoiceRef.current?.({ type: 'ACTIVATE' });
     }
-  }, [caps.recognition]);
+  }, [caps.recognition, unlockCallAudio]);
 
   // Botão "nova conversa" dentro da chamada: contexto novo na hora, sem
   // encerrar a chamada. O reinício automático ao iniciar a voz num chat
   // novo continua valendo; este botão é o atalho manual.
   const startNewConversation = useCallback(() => {
+    unlockCallAudio();
     callGenerationRef.current += 1;
     turnBufferRef.current?.clear();
     bargeCandidateRef.current = null;
@@ -841,22 +872,29 @@ export const MiCallProvider = ({ children }) => {
     if (callOpenRef.current && caps.recognition) {
       dispatchVoiceRef.current?.({ type: 'ACTIVATE' });
     }
-  }, [adoptConversation, cancelSpeech, caps.recognition]);
+  }, [adoptConversation, cancelSpeech, caps.recognition, unlockCallAudio]);
 
   const minimizeCall = useCallback(() => setMinimized(true), []);
-  const expandCall = useCallback(() => setMinimized(false), []);
+  const expandCall = useCallback(() => {
+    unlockCallAudio();
+    setMinimized(false);
+  }, [unlockCallAudio]);
   // "Tentar de novo": se a ElevenLabs pausou a chamada, retoma a MESMA
   // frase da fila; senão, reativa o microfone.
   const retryCall = useCallback(() => {
+    unlockCallAudio(); // gesto do toque libera o elemento antes de retomar
     const queue = speechQueueObjRef.current;
     if (queue?.paused()) {
+      const blocked = isAutoplayBlockedError(queue.pausedError());
       setVoiceReason(null);
-      dispatchVoiceRef.current?.({ type: 'SPEECH_RESUMED' });
+      // Bloqueio de som nunca parou a escuta: retoma a frase sem mexer
+      // no estado. Pausa de voz de verdade volta via SPEECH_RESUMED.
+      if (!blocked) dispatchVoiceRef.current?.({ type: 'SPEECH_RESUMED' });
       queue.resume();
       return;
     }
     dispatchVoiceRef.current?.({ type: 'ACTIVATE' });
-  }, []);
+  }, [unlockCallAudio]);
 
   const cancelVoiceSend = useCallback(() => {
     const requestId = currentRequestIdRef.current;

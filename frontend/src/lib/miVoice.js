@@ -651,6 +651,62 @@ export function voiceReasonMessage(code, fallback) {
     || 'Voz da MI indisponível no momento.';
 }
 
+// --- Autoplay: desbloquear no gesto, nunca pausar como falha de voz -------
+// No celular, audio.play() chamado depois da busca assíncrona do TTS cai
+// fora do gesto do usuário e o navegador recusa com NotAllowedError. Isso
+// NÃO é falha da ElevenLabs: a frase fica na fila, a escuta continua e um
+// toque libera o som. A mensagem é sempre em português, nunca o texto cru
+// do navegador.
+export const AUTOPLAY_BLOCKED_CODE = 'autoplay_blocked';
+export const AUTOPLAY_BLOCKED_MESSAGE = 'O navegador bloqueou o som da chamada. Toque em Liberar som para ouvir a frase.';
+
+export function isAutoplayBlockedError(error) {
+  return error?.code === AUTOPLAY_BLOCKED_CODE
+    || error?.name === 'NotAllowedError';
+}
+
+export function autoplayBlockedError() {
+  const err = new Error(AUTOPLAY_BLOCKED_MESSAGE);
+  err.code = AUTOPLAY_BLOCKED_CODE;
+  return err;
+}
+
+const SILENT_WAV = 'data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=';
+
+// Desbloqueia o ÚNICO elemento de áudio da chamada dentro do gesto que a
+// inicia: toca um som silencioso curtíssimo e retoma o AudioContext (o
+// mesmo do analisador do avatar). Depois disso as frases seguintes tocam
+// sem novo gesto. Se uma frase já está carregada/pausada (bloqueio), não
+// sobrescreve o src — quem retoma é a fila, no mesmo elemento.
+export async function unlockAudioElement(audio, win) {
+  if (!audio) return false;
+  try {
+    const Ctx = win?.AudioContext || win?.webkitAudioContext;
+    if (Ctx && !audio._miAnalyser) {
+      const ctx = new Ctx();
+      const source = ctx.createMediaElementSource(audio);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
+      source.connect(analyser); analyser.connect(ctx.destination);
+      audio._miAnalyser = analyser; audio._miCtx = ctx;
+    }
+    await audio._miCtx?.resume?.();
+  } catch { /* sem analisador: o desbloqueio do elemento ainda vale */ }
+  const playing = audio.src && !audio.paused && !audio.ended;
+  if (playing) return true;
+  const hasSentence = audio.src && !String(audio.src).startsWith('data:audio/wav');
+  if (hasSentence) return true; // frase aguardando liberação: não trocar
+  try {
+    audio.src = SILENT_WAV;
+    await audio.play();
+    audio.pause();
+    try { audio.currentTime = 0; } catch { /* ignore */ }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 // Extrai {code, message} do erro do endpoint TTS (detail estruturado ou
 // texto legado), sem nunca mostrar corpo bruto de API.
 export function parseVoiceError(detail, status) {
@@ -684,6 +740,7 @@ const RETRYABLE_VOICE_CODES = new Set([
 ]);
 
 export function isRetryableVoiceError(error) {
+  if (isAutoplayBlockedError(error)) return false;
   const code = String(error?.code || '');
   if (RETRYABLE_VOICE_CODES.has(code)) return true;
   // Sem código (rede do navegador até o backend): transitório.
@@ -708,6 +765,7 @@ export function createSpeechQueue({
   retryBaseMs = TTS_RETRY_BASE_MS,
   prefetch = 2,
   onError = () => {},
+  onBlocked = () => {},
   onDrained = () => {},
 } = {}) {
   let items = []; // {text, status, audio, error, attempts, fetchPromise}
@@ -775,7 +833,18 @@ export function createSpeechQueue({
           await playAudio(item.audio, item);
         } catch (error) {
           if (gen !== generation) return;
-          // Áudio não tocou (erro do elemento/autoplay): busca e tenta a
+          if (isAutoplayBlockedError(error)) {
+            // Autoplay bloqueado não é falha de voz: a frase e o áudio
+            // ficam na cabeça da fila, a escuta não para e um toque em
+            // "Liberar som" retoma a MESMA frase no mesmo elemento.
+            const blocked = autoplayBlockedError();
+            item.status = 'blocked';
+            item.error = blocked;
+            pausedError = blocked;
+            onBlocked(blocked, item);
+            return;
+          }
+          // Áudio não tocou (erro do elemento): busca e tenta a
           // mesma frase de novo, com o mesmo teto de tentativas.
           item.audio = null;
           item.status = 'queued';
@@ -813,9 +882,16 @@ export function createSpeechQueue({
     // "Tentar de novo" após pausa: mesma frase, tentativas zeradas.
     resume() {
       if (!pausedError) return false;
+      const wasBlocked = isAutoplayBlockedError(pausedError);
       pausedError = null;
       const head = items[0];
-      if (head) {
+      if (head && wasBlocked && head.audio) {
+        // Toque que liberou o som: toca a frase já buscada, sem nova
+        // busca assíncrona que cairia fora do gesto de novo.
+        head.status = 'ready';
+        head.error = null;
+        head.attempts = 0;
+      } else if (head) {
         head.status = 'queued';
         head.audio = null;
         head.error = null;
