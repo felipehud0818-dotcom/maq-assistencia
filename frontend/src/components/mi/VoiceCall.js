@@ -96,7 +96,7 @@ const MiniCall = ({ voice, caps, timer, onExpand, onEnd, inPip, onDragStart, aud
     <MiAvatar size={40} status={voice.status} level={audioLevel} />
     <div className="min-w-0 flex-1">
       <div className="flex items-center gap-2 text-sm font-medium">
-        <StatusDot status={voice.status} /> MI · {caps && !caps.recognition ? 'Voz não suportada' : statusLabel(voice.status)}
+        <StatusDot status={voice.status} /><span className="sr-only">MI</span>{caps && !caps.recognition ? 'Voz não suportada' : statusLabel(voice.status)}
         <span className="text-xs text-neutral-400 tabular-nums">{timer}</span>
       </div>
       <p className="truncate text-xs text-neutral-400" data-testid="mi-call-mini-transcript">
@@ -114,7 +114,7 @@ const MiniCall = ({ voice, caps, timer, onExpand, onEnd, inPip, onDragStart, aud
 
 export const VoiceCall = ({
   voice, caps, messages, minimized, startedAt, audioLevel = 0,
-  voiceProvider, onMinimize, onExpand, onClose, onRetry, onPipClose,
+  voiceProvider, voiceReason, onMinimize, onExpand, onClose, onRetry, onPipClose,
 }) => {
   const pipOpened = useRef(false);
   const pip = useDocumentPip();
@@ -187,12 +187,12 @@ export const VoiceCall = ({
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex flex-col text-white" style={{ background: 'linear-gradient(180deg,#0a1f8f 0%,#06145c 55%,#040b33 100%)' }}
+    <div className="fixed inset-0 z-50 flex flex-col bg-neutral-950 text-white" style={{ background: 'linear-gradient(180deg,#171717 0%,#0a0a0a 55%,#000000 100%)' }}
       data-testid="mi-voice-overlay" role="dialog" aria-label="Chamada de voz com a MI">
       <div className="flex items-center justify-between px-5 pt-5">
         <div className="flex items-center gap-2 text-sm text-neutral-300">
-          <StatusDot status={voice.status} />
-          <span className="font-medium text-white">MI</span>
+          <MiAvatar size={32} status={voice.status} level={audioLevel} />
+          <span className="sr-only">MI</span>
           <span className="tabular-nums" data-testid="mi-call-timer">{timer}</span>
         </div>
         {caps.recognition && (
@@ -213,10 +213,14 @@ export const VoiceCall = ({
             <MiAvatar size={208} status={voice.status} level={audioLevel} />
             <div className="space-y-1">
               <p className="text-2xl font-medium tracking-tight" data-testid="mi-voice-overlay-status">{statusLabel(voice.status)}</p>
-              <p className="text-sm text-blue-100/80">
+              <p className="text-sm text-neutral-400">
                 {voice.status === VOICE_STATUS.SPEAKING ? 'Fale por cima para interromper' : 'A chamada continua até você encerrar'}
-                {voiceProvider === 'browser' ? ' · voz do navegador (voz da MI indisponível)' : ''}
               </p>
+              {voiceProvider === 'browser' && voiceReason && (
+                <p className="mx-auto max-w-md text-xs leading-relaxed text-amber-200/90" data-testid="mi-voice-reason">
+                  Voz do navegador: {voiceReason.message}
+                </p>
+              )}
             </div>
             {voice.interimTranscript && (
               <p className="max-w-md text-base text-neutral-200" data-testid="mi-voice-interim">“{voice.interimTranscript}”</p>

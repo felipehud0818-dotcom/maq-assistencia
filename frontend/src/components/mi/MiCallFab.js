@@ -11,16 +11,19 @@ import { MiAvatar } from './MiAvatar';
 // acesso à MI, nunca com chamada já aberta — aí quem aparece é o
 // miniplayer).
 export const MiCallFab = ({ onStart }) => (
+  // Avatar flutuante estilo Muse: a foto dela é o botão.
   <button
     type="button"
     onClick={onStart}
     aria-label="Ligar para a MI (chamada de voz)"
     title="Chamada de voz com a MI — contínua, encerre no botão de desligar. Só a transcrição é enviada."
-    className="fixed right-4 z-40 flex h-12 items-center gap-2 rounded-full bg-neutral-950 pl-1.5 pr-4 text-white shadow-2xl ring-1 ring-white/10 transition-transform hover:scale-105 active:scale-95 bottom-[calc(6rem+env(safe-area-inset-bottom))] sm:bottom-[calc(1rem+env(safe-area-inset-bottom))]"
+    className="fixed right-4 z-40 flex h-14 w-14 items-center justify-center rounded-full bg-neutral-950 text-white shadow-2xl ring-1 ring-white/10 transition-transform hover:scale-105 active:scale-95 bottom-[calc(6rem+env(safe-area-inset-bottom))] sm:bottom-[calc(1rem+env(safe-area-inset-bottom))]"
     data-testid="mi-call-fab"
   >
-    <MiAvatar size={32} ring={false} />
-    <Mic size={16} />
-    <span className="text-sm font-medium">MI</span>
+    <span className="sr-only">MI</span>
+    <MiAvatar size={48} />
+    <span className="absolute bottom-0.5 right-0.5 flex h-5 w-5 items-center justify-center rounded-full bg-neutral-950 ring-1 ring-white/20">
+      <Mic size={11} />
+    </span>
   </button>
 );

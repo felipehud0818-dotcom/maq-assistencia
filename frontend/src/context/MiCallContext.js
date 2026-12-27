@@ -12,6 +12,7 @@ import {
   voiceCapabilities, getRecognitionConstructor, extractTranscript,
   isLikelyEcho, isBargeIn, summarizeForSpeech, pickPtBrVoice,
   classifyRecognitionError, recognitionErrorMessage, splitSpeechSentences,
+  parseVoiceError,
 } from '../lib/miVoice';
 
 // Chamada de voz GLOBAL da MI.
@@ -71,6 +72,7 @@ export const MiCallProvider = ({ children }) => {
   const [streamText, setStreamText] = useState('');
   const [audioLevel, setAudioLevel] = useState(0); // nível da voz da MI (anel do avatar)
   const [voiceProvider, setVoiceProvider] = useState('browser');
+  const [voiceReason, setVoiceReason] = useState(null); // {code,message} do fallback
 
   const voiceRef = useRef(voice);
   const callOpenRef = useRef(false);
@@ -257,9 +259,12 @@ export const MiCallProvider = ({ children }) => {
         signal: controller.signal,
       });
       if (!res.ok) {
-        let detail = '';
-        try { detail = (await res.json())?.detail || ''; } catch { /* sem corpo */ }
-        throw new Error(detail || `voz indisponível (${res.status})`);
+        let detail = null;
+        try { detail = (await res.json())?.detail || null; } catch { /* sem corpo */ }
+        const parsed = parseVoiceError(detail, res.status);
+        const err = new Error(parsed.message);
+        err.code = parsed.code;
+        throw err;
       }
       const blob = await res.blob();
       if (utteranceIdRef.current !== id) { finish(); return; }
@@ -268,6 +273,7 @@ export const MiCallProvider = ({ children }) => {
       audioRef.current = audio;
       audio.src = objectUrl;
       setVoiceProvider('elevenlabs');
+      setVoiceReason(null);
       await new Promise((resolve) => {
         let settled = false;
         const done = () => { if (!settled) { settled = true; resolve(); } };
@@ -307,9 +313,11 @@ export const MiCallProvider = ({ children }) => {
       setAudioLevel(0);
       if (utteranceIdRef.current !== id || e?.name === 'AbortError') { finish(); return; }
       setVoiceProvider('browser');
+      const reason = { code: e.code || 'provider_error', message: e.message || 'Voz da MI indisponível no momento.' };
+      setVoiceReason(reason);
       if (!elevenWarnedRef.current) {
         elevenWarnedRef.current = true;
-        toast.info(`Voz da MI indisponível (${e.message || 'falha'}); usando a voz do navegador.`);
+        toast.info(`${reason.message} Usando a voz do navegador.`);
       }
       speakBrowser(spoken, id, finish);
     } finally {
@@ -732,6 +740,7 @@ export const MiCallProvider = ({ children }) => {
     streamText,
     audioLevel,
     voiceProvider,
+    voiceReason,
     startCall,
     endCall,
     expandCall,
@@ -753,6 +762,7 @@ export const MiCallProvider = ({ children }) => {
           caps={caps}
           audioLevel={audioLevel}
           voiceProvider={voiceProvider}
+          voiceReason={voiceReason}
           messages={callMessages}
           minimized={minimized}
           startedAt={startedAt}

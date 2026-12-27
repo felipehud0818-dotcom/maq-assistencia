@@ -399,3 +399,41 @@ export function splitSpeechSentences(text, { flush = false } = {}) {
   }
   return { sentences, rest };
 }
+
+// Motivo exato do fallback da voz da MI (ElevenLabs -> navegador).
+// O backend devolve código seguro; a frase aqui é acionável e nunca
+// expõe chave nem corpo bruto da API.
+export const VOICE_REASON_MESSAGE = {
+  missing_api_key: 'Chave da ElevenLabs não configurada no servidor; cadastre nos Secrets/ambiente e republice.',
+  key_rejected: 'ElevenLabs recusou a chave configurada; confira a ELEVENLABS_API_KEY no servidor.',
+  quota_exceeded: 'ElevenLabs sem crédito ou no limite do plano; confira o saldo da conta.',
+  rate_limited: 'ElevenLabs no limite de uso agora; tente de novo em instantes.',
+  voice_not_found: 'Voice ID da MI não encontrado na ElevenLabs; confira o ELEVENLABS_VOICE_ID.',
+  invalid_request: 'ElevenLabs recusou o pedido de voz (configuração inválida).',
+  disabled: 'Voz da MI desligada no servidor.',
+  timeout: 'ElevenLabs demorou demais para responder (timeout).',
+  network: 'Falha de rede entre o servidor e a ElevenLabs.',
+  provider_error: 'ElevenLabs respondeu com erro.',
+  empty_text: 'Texto vazio para a voz da MI.',
+};
+
+export function voiceReasonMessage(code, fallback) {
+  return VOICE_REASON_MESSAGE[code] || fallback
+    || 'Voz da MI indisponível no momento.';
+}
+
+// Extrai {code, message} do erro do endpoint TTS (detail estruturado ou
+// texto legado), sem nunca mostrar corpo bruto de API.
+export function parseVoiceError(detail, status) {
+  if (detail && typeof detail === 'object') {
+    const code = detail.code || 'provider_error';
+    return { code, message: voiceReasonMessage(code, detail.message) };
+  }
+  if (typeof detail === 'string' && detail.trim()) {
+    return { code: 'provider_error', message: detail.trim() };
+  }
+  return {
+    code: status === 429 ? 'rate_limited' : 'provider_error',
+    message: voiceReasonMessage(status === 429 ? 'rate_limited' : 'provider_error'),
+  };
+}

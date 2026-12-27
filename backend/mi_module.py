@@ -857,10 +857,12 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
             first = await stream.__anext__()
         except mi_voice_tts.VoiceUnavailable as exc:
             raise HTTPException(status_code=exc.status,
-                                detail=exc.reason) from exc
+                                detail=exc.detail()) from exc
         except StopAsyncIteration as exc:
-            raise HTTPException(status_code=503,
-                                detail="voz indisponível") from exc
+            raise HTTPException(
+                status_code=503,
+                detail=mi_voice_tts.VoiceUnavailable.from_code(
+                    "provider_error").detail()) from exc
 
         async def gen():
             yield first

@@ -23,12 +23,13 @@ def _env(monkeypatch):
 
 
 class _Resp:
-    def __init__(self, status=200, chunks=(b"mp3-", b"audio")):
+    def __init__(self, status=200, chunks=(b"mp3-", b"audio"), body=b""):
         self.status_code = status
         self._chunks = chunks
+        self._body = body
 
     async def aread(self):
-        return b""
+        return self._body
 
     async def aiter_bytes(self):
         for c in self._chunks:
@@ -44,12 +45,13 @@ class _Resp:
 class _Client:
     calls = []
 
-    def __init__(self, status=200):
+    def __init__(self, status=200, body=b""):
         self.status = status
+        self.body = body
 
     def stream(self, method, url, json=None, headers=None):
         _Client.calls.append((method, url, json, headers))
-        return _Resp(self.status)
+        return _Resp(self.status, body=self.body)
 
     async def __aenter__(self):
         return self
@@ -58,11 +60,11 @@ class _Client:
         return False
 
 
-def _collect(text, status=200):
+def _collect(text, status=200, body=b""):
     async def run():
         out = []
         async for chunk in vt.synthesize_stream(
-                text, client_factory=lambda: _Client(status)):
+                text, client_factory=lambda: _Client(status, body)):
             out.append(chunk)
         return b"".join(out)
     return asyncio.run(run())
@@ -80,7 +82,9 @@ def test_sem_chave_fallback_claro(monkeypatch):
     assert vt.voice_status()["provider"] == "browser"
     with pytest.raises(vt.VoiceUnavailable) as exc:
         _collect("Entendi. Vou executar.")
+    assert exc.value.code == "missing_api_key"
     assert "ELEVENLABS_API_KEY" in exc.value.reason
+    assert vt.voice_status()["reason_code"] == "missing_api_key"
 
 
 def test_desligado_fallback(monkeypatch):
@@ -114,3 +118,52 @@ def test_limite_de_tamanho_e_texto_vazio():
     assert len(vt.normalize_text("a" * 5000)) == vt.MAX_TEXT_CHARS
     with pytest.raises(vt.VoiceUnavailable):
         _collect("   ")
+
+
+def test_motivos_exatos_sem_corpo_bruto():
+    casos = [
+        (401, b'{"detail":{"status":"invalid_api_key","message":"segredo"}}',
+         "key_rejected"),
+        (403, b"quota_exceeded: character limit reached", "quota_exceeded"),
+        (404, b"voice_not_found", "voice_not_found"),
+        (422, b"invalid model", "invalid_request"),
+        (500, b"boom interno", "provider_error"),
+    ]
+    for status, body, code in casos:
+        with pytest.raises(vt.VoiceUnavailable) as exc:
+            _collect(f"Frase {code}", status=status, body=body)
+        assert exc.value.code == code
+        detail = exc.value.detail()
+        assert detail["code"] == code
+        assert "segredo" not in str(detail)
+        assert "boom interno" not in str(detail)
+        assert vt.voice_status()["last_error"]["code"] == code
+
+
+def test_timeout_e_rede_tem_codigos_proprios():
+    import httpx
+
+    class _Boom:
+        def __init__(self, exc):
+            self.exc = exc
+
+        def stream(self, *a, **k):
+            raise self.exc
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+    async def run(exc):
+        async for _ in vt.synthesize_stream(
+                "Olá", client_factory=lambda: _Boom(exc)):
+            pass
+
+    with pytest.raises(vt.VoiceUnavailable) as exc:
+        asyncio.run(run(httpx.ReadTimeout("lento")))
+    assert exc.value.code == "timeout"
+    with pytest.raises(vt.VoiceUnavailable) as exc:
+        asyncio.run(run(httpx.ConnectError("sem rede")))
+    assert exc.value.code == "network"

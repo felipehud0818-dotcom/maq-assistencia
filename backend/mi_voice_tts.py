@@ -26,15 +26,65 @@ MAX_TEXT_CHARS = 600
 _CACHE_MAX = 64
 _cache: "OrderedDict[str, bytes]" = OrderedDict()
 _cache_lock = asyncio.Lock()
+_last_error = None  # {code, message} da última falha (sem segredo/corpo bruto)
+
+# Motivos seguros e acionáveis: o frontend mostra a frase, nunca o corpo
+# bruto da ElevenLabs nem qualquer segredo.
+REASON_MESSAGES = {
+    "empty_text": "Texto vazio para a voz da MI.",
+    "disabled": "Voz da MI desligada no servidor (MI_VOICE_ELEVENLABS_ENABLED).",
+    "missing_api_key": (
+        "Chave da ElevenLabs não configurada no servidor "
+        "(ELEVENLABS_API_KEY); cadastre nos Secrets/ambiente e republice."),
+    "key_rejected": (
+        "ElevenLabs recusou a chave configurada; confira a "
+        "ELEVENLABS_API_KEY no servidor."),
+    "quota_exceeded": (
+        "ElevenLabs sem crédito ou no limite do plano; confira o saldo "
+        "da conta."),
+    "rate_limited": "ElevenLabs no limite de uso agora; tente de novo em instantes.",
+    "voice_not_found": (
+        "Voice ID da MI não encontrado na ElevenLabs; confira o "
+        "ELEVENLABS_VOICE_ID."),
+    "invalid_request": "ElevenLabs recusou o pedido de voz (configuração inválida).",
+    "provider_error": "ElevenLabs respondeu com erro; usando a voz do navegador.",
+    "timeout": "ElevenLabs demorou demais para responder (timeout).",
+    "network": "Falha de rede entre o servidor e a ElevenLabs.",
+}
+
+
+def reason_message(code: str) -> str:
+    return REASON_MESSAGES.get(code, REASON_MESSAGES["provider_error"])
+
+
+def _remember_error(code: str) -> None:
+    global _last_error
+    _last_error = {"code": code, "message": reason_message(code)}
+
+
+def _clear_error() -> None:
+    global _last_error
+    _last_error = None
 
 
 class VoiceUnavailable(Exception):
     """Voz ElevenLabs indisponível; frontend usa a voz do navegador."""
 
-    def __init__(self, reason: str, status: int = 503):
+    def __init__(self, reason: str, status: int = 503, code: str = "provider_error"):
         super().__init__(reason)
         self.reason = reason
         self.status = status
+        self.code = code
+        _remember_error(code)
+
+    @classmethod
+    def from_code(cls, code: str, status: int = 503):
+        return cls(reason_message(code), status=status, code=code)
+
+    def detail(self) -> dict:
+        """Detalhe seguro para a API: código + frase, sem segredo."""
+        return {"code": self.code, "message": self.reason,
+                "provider": "browser_fallback"}
 
 
 def _env(name: str, default: str = "") -> str:
@@ -54,12 +104,24 @@ def voice_config() -> dict:
 def voice_status() -> dict:
     """Status público (sem segredo) para /api/version e tela da MI."""
     cfg = voice_config()
+    configured = bool(cfg["enabled"] and cfg["api_key"])
+    if not cfg["enabled"]:
+        code = "disabled"
+    elif not cfg["api_key"]:
+        code = "missing_api_key"
+    elif _last_error:
+        code = _last_error["code"]
+    else:
+        code = None
     return {
-        "provider": "elevenlabs" if cfg["enabled"] and cfg["api_key"]
-        else "browser",
-        "elevenlabs_configured": bool(cfg["enabled"] and cfg["api_key"]),
+        "provider": "elevenlabs" if configured else "browser",
+        "elevenlabs_configured": configured,
+        "enabled": cfg["enabled"],
         "voice_id": cfg["voice_id"],
         "model": cfg["model"],
+        "reason_code": code,
+        "reason": reason_message(code) if code else None,
+        "last_error": _last_error,
     }
 
 
@@ -106,16 +168,16 @@ async def synthesize_stream(text: str, *, client_factory=None):
     cfg = voice_config()
     clean = normalize_text(text)
     if not clean:
-        raise VoiceUnavailable("texto vazio", status=422)
+        raise VoiceUnavailable.from_code("empty_text", status=422)
     if not cfg["enabled"]:
-        raise VoiceUnavailable("voz ElevenLabs desligada no servidor")
+        raise VoiceUnavailable.from_code("disabled")
     if not cfg["api_key"]:
-        raise VoiceUnavailable(
-            "ELEVENLABS_API_KEY não configurada no servidor")
+        raise VoiceUnavailable.from_code("missing_api_key")
 
     key = _cache_key(cfg, clean)
     cached = await _cache_get(key)
     if cached:
+        _clear_error()
         yield cached
         return
 
@@ -147,17 +209,26 @@ async def synthesize_stream(text: str, *, client_factory=None):
             async with client.stream("POST", url, json=payload,
                                      headers=headers) as resp:
                 if resp.status_code != 200:
-                    await resp.aread()
+                    body = (await resp.aread())[:4096].decode(
+                        "utf-8", "ignore").lower()
+                    # Só palavras-chave internas; o corpo bruto nunca sai.
+                    if any(k in body for k in (
+                            "quota", "credit", "insufficient", "character limit")):
+                        raise VoiceUnavailable.from_code("quota_exceeded")
+                    if any(k in body for k in (
+                            "voice_not_found", "voice not found",
+                            "invalid_voice", "voice_id")):
+                        raise VoiceUnavailable.from_code("voice_not_found")
                     if resp.status_code in (401, 403):
-                        raise VoiceUnavailable(
-                            "ElevenLabs recusou a chave ou sem crédito",
-                            status=503)
+                        raise VoiceUnavailable.from_code("key_rejected")
+                    if resp.status_code == 404:
+                        raise VoiceUnavailable.from_code("voice_not_found")
                     if resp.status_code == 429:
-                        raise VoiceUnavailable(
-                            "ElevenLabs no limite de uso; tente de novo",
-                            status=429)
-                    raise VoiceUnavailable(
-                        f"ElevenLabs respondeu {resp.status_code}")
+                        raise VoiceUnavailable.from_code(
+                            "rate_limited", status=429)
+                    if resp.status_code in (400, 422):
+                        raise VoiceUnavailable.from_code("invalid_request")
+                    raise VoiceUnavailable.from_code("provider_error")
                 async for chunk in resp.aiter_bytes():
                     if chunk:
                         chunks.append(chunk)
@@ -166,6 +237,8 @@ async def synthesize_stream(text: str, *, client_factory=None):
         raise
     except Exception as exc:  # rede/timeout: fallback, sem vazar detalhe
         logger.warning("[MI voz] falha ElevenLabs: %s", type(exc).__name__)
-        raise VoiceUnavailable("falha de rede com a ElevenLabs") from exc
+        code = "timeout" if isinstance(exc, httpx.TimeoutException) else "network"
+        raise VoiceUnavailable.from_code(code) from exc
     if chunks:
+        _clear_error()
         await _cache_put(key, b"".join(chunks))

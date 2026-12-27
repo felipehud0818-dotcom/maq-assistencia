@@ -188,7 +188,9 @@ class TestMiScreenWiring(unittest.TestCase):
                        'data-testid="mi-voice-close-btn"',
                        'mi-voice-indicator',
                        'data-testid="mi-voice-unsupported"',
-                       'data-testid="mi-voice-recent"'):
+                       'data-testid="mi-voice-recent"',
+                       'data-testid="mi-voice-reason"',
+                       'bg-neutral-950'):
             self.assertIn(marker, call)
         for marker in ("DEACTIVATE",
                        # TTS por frases a partir do streaming.
@@ -196,6 +198,17 @@ class TestMiScreenWiring(unittest.TestCase):
                        "enqueueSentence(sentence)",
                        "streamSpeechRef"):
             self.assertIn(marker, ctx)
+        # Chamada escura, sem fundo azul; motivo exato do fallback.
+        self.assertNotIn("#0a1f8f", call)
+        self.assertIn("voiceReason.message", call)
+        self.assertIn("parseVoiceError", ctx)
+        # Avatar flutuante no chat (cabeçalho e estado vazio), sem
+        # rótulo de texto "Mi" como avatar.
+        for marker in ('data-testid="mi-header-avatar-btn"',
+                       'data-testid="mi-empty-avatar-btn"',
+                       "<MiAvatar"):
+            self.assertIn(marker, PAGE)
+        self.assertNotIn(">Mi</div>", PAGE)
         # Sem botão/checkbox de conversa contínua (é o padrão).
         self.assertNotIn("mi-voice-continuous", PAGE)
         self.assertNotIn("SET_CONTINUOUS", PAGE)

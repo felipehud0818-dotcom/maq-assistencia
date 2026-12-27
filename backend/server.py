@@ -600,6 +600,9 @@ async def api_version():
             (os.environ.get("ELEVENLABS_API_KEY") or "").strip()),
         "mi_voice_id": (os.environ.get("ELEVENLABS_VOICE_ID")
                         or "q0vgg5DmHqcp0MWgaYsu").strip(),
+        "mi_voice_reason_code": (
+            None if (os.environ.get("ELEVENLABS_API_KEY") or "").strip()
+            else "missing_api_key"),
     }
 
 

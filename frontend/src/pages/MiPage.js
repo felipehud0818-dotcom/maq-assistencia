@@ -6,7 +6,7 @@ import DashboardLayout from '../components/DashboardLayout';
 import { useAuth } from '../context/AuthContext';
 import { useMiCall } from '../context/MiCallContext';
 import { VOICE_STATUS, VOICE_STATUS_LABEL } from '../lib/miVoice';
-import { MI_AVATAR } from '../assets/miAvatar';
+import { MiAvatar } from '../components/mi/MiAvatar';
 import {
   normalizeSuggestedActions, MEMORY_KINDS, memoryKindLabel, memoryScopeLabel,
   groupMemories, learnedMemoriesFromMessage, taskStatusLabel, summarizeTasks,
@@ -189,7 +189,7 @@ const Bubble = ({ m, onDecide, onSuggested, onOpenMemory }) => {
   return (
     <div className={`flex gap-3 ${mine ? 'justify-end' : ''}`} data-testid={`mi-message-${m.role}`}>
       {!mine && (
-        <img src={MI_AVATAR.small} alt="MI" className="w-8 h-8 rounded-full object-cover shrink-0 ring-1 ring-gray-200" data-testid="mi-chat-avatar" />
+        <span data-testid="mi-chat-avatar"><MiAvatar size={32} ring={false} /></span>
       )}
       <div
         className={`max-w-[80%] rounded-2xl px-4 py-3 ${mine ? 'text-white rounded-br-sm' : 'bg-white border border-gray-200 rounded-bl-sm text-gray-800'}`}
@@ -1578,9 +1578,15 @@ const ToolsPanel = ({ auth, agentStatus, pairCode, bgTasks, tasksLimit,
   </aside>
 );
 
-const EmptyState = ({ onPick }) => (
+const EmptyState = ({ onPick, onVoice, voiceStatus, audioLevel }) => (
   <div className="h-full flex flex-col items-center justify-center text-center px-4" data-testid="mi-empty-state">
-    <div className="w-11 h-11 rounded-full flex items-center justify-center text-gray-900 text-sm font-semibold mb-4 border border-gray-200 bg-white">Mi</div>
+    <button type="button" onClick={onVoice} aria-label="Ligar para a MI (chamada de voz)"
+      title="Chamada de voz com a MI"
+      className="mb-4 rounded-full shadow-lg transition-transform hover:scale-105 active:scale-95"
+      data-testid="mi-empty-avatar-btn">
+      <span className="sr-only">MI</span>
+      <MiAvatar size={72} status={voiceStatus} level={audioLevel} />
+    </button>
     <h2 className="text-xl font-semibold text-gray-900 tracking-tight" style={{ fontFamily: 'Manrope, sans-serif' }}>Como posso ajudar?</h2>
     <p className="text-sm text-gray-500 mt-1">OSs, roteiros, manuais, WhatsApp e tarefas no navegador.</p>
     <div className="grid gap-2 mt-6 w-full max-w-md">
@@ -2154,11 +2160,19 @@ export default function MiPage() {
           onNew={() => { if (window.innerWidth < 768) setHistOpen(false); newConv(); }}
           onDelete={deleteConv} />
         <section className="flex-1 flex flex-col min-w-0 min-h-0" data-testid="mi-chat-main">
-          <div className="p-2 border-b border-gray-200 bg-white flex items-center gap-2 shrink-0">
+          <div className="relative p-2 border-b border-gray-200 bg-white flex items-center gap-2 shrink-0">
             <button onClick={() => setHistOpen(o => !o)} aria-expanded={histOpen}
               className="flex items-center gap-1.5 text-xs font-medium px-2 py-1.5 rounded-md border border-gray-200" style={{ color: NAVY }}
               data-testid="mi-history-toggle-btn"><PanelLeft size={14} /> <span className="hidden sm:inline">Conversas</span> ({convs.length})</button>
             <span className="flex-1" />
+            <button type="button" onClick={toggleVoice} aria-pressed={voiceOpen}
+              aria-label="Ligar para a MI (chamada de voz)"
+              title="Chamada de voz com a MI — contínua, encerre no botão de desligar"
+              className="absolute left-1/2 top-1/2 z-10 -translate-x-1/2 -translate-y-1/2 rounded-full shadow-md transition-transform hover:scale-105 active:scale-95"
+              data-testid="mi-header-avatar-btn">
+              <span className="sr-only">MI</span>
+              <MiAvatar size={40} status={voice.status} level={call.audioLevel} />
+            </button>
             <div className="ml-auto flex items-center gap-2">
               {(bgSummary.active > 0 || approvalsCount > 0) && (
                 <button onClick={() => setToolsOpen(true)}
@@ -2178,7 +2192,7 @@ export default function MiPage() {
             </div>
           </div>
           <div className="flex-1 min-h-0 overflow-y-auto px-4 py-6" data-testid="mi-messages" aria-label="Histórico da conversa">
-            {messages.length === 0 && activeRuns.length === 0 ? <EmptyState onPick={send} /> : (
+            {messages.length === 0 && activeRuns.length === 0 ? <EmptyState onPick={send} onVoice={toggleVoice} voiceStatus={voice.status} audioLevel={call.audioLevel} /> : (
               <div className="max-w-3xl mx-auto space-y-5">
                 {messages.map(m => (
                   <Bubble key={m.id} m={m} onDecide={decide}
@@ -2188,7 +2202,7 @@ export default function MiPage() {
                 {activeRuns.map(run => (
                   <div key={run.id} className="flex gap-3"
                     data-testid={`mi-run-card-${run.id}`}>
-                    <div className="w-8 h-8 rounded-full flex items-center justify-center text-white text-xs font-bold shrink-0" style={{ background: RED }}>Mi</div>
+                    <MiAvatar size={32} status={VOICE_STATUS.THINKING} />
                     <div className="max-w-[80%] rounded-2xl px-4 py-3 bg-white border border-gray-200 rounded-bl-sm text-gray-800">
                       <p className="text-xs font-semibold text-gray-800"
                         data-testid={`mi-run-title-${run.id}`}>{run.title}</p>
@@ -2246,7 +2260,7 @@ export default function MiPage() {
                 ))}
                 {call.voiceSending && (
                   <div className="flex gap-3" data-testid="mi-thinking">
-                    <div className="w-8 h-8 rounded-full flex items-center justify-center text-white text-xs font-bold shrink-0" style={{ background: RED }}>Mi</div>
+                    <MiAvatar size={32} status={VOICE_STATUS.THINKING} />
                     <div className="max-w-[80%] rounded-2xl px-4 py-3 bg-white border border-gray-200 rounded-bl-sm text-gray-800">
                       {call.streamText ? <MessageBody content={call.streamText} /> : (
                         <p className="flex items-center gap-2 text-sm text-gray-500"><Loader2 size={15} className="animate-spin" style={{ color: RED }} /> Pensando…</p>
