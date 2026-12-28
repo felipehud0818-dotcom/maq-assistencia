@@ -3,6 +3,7 @@ import axios from 'axios';
 import { useLocation } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import DashboardLayout from '../components/DashboardLayout';
+import SyncProgress from '../components/SyncProgress';
 import LaudoModal from '../components/LaudoModal';
 import SignatureModal from '../components/SignatureModal';
 import SignatureViewModal from '../components/SignatureViewModal';
@@ -924,6 +925,7 @@ const fetchOrders = useCallback(async () => {
           </div>
 
           <TabsContent value="history" className="mt-0">
+            <div className="mb-3"><SyncProgress onFinished={() => fetchOrders()} /></div>
             {/* Source filter chips - circular buttons with logos.
                 Hidden for Invisacook role since they only see one source. */}
             {!isInvisacook && (

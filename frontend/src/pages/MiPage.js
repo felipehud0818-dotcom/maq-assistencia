@@ -3,6 +3,7 @@ import axios from 'axios';
 import { toast } from 'sonner';
 import { Plus, Send, Trash2, MessageSquare, Loader2, Sparkles, Paperclip, X, FileText, Check, Brain, Camera, Download, AlertCircle, Mic, Volume2, KeyRound, Eye, EyeOff, Pencil, LogIn, MessageCircle, Bell, BellRing, Pause, Play, RefreshCw, SlidersHorizontal, PanelLeft, Clock, Cloud, Pin, ChevronDown, ChevronUp, CheckCheck } from 'lucide-react';
 import DashboardLayout from '../components/DashboardLayout';
+import SyncProgress from '../components/SyncProgress';
 import { useAuth } from '../context/AuthContext';
 import { useMiCall } from '../context/MiCallContext';
 import { VOICE_STATUS, VOICE_STATUS_LABEL } from '../lib/miVoice';
@@ -1688,7 +1689,14 @@ const ToolsPanel = ({ auth, agentStatus, pairCode, bgTasks, tasksLimit,
               {agentStatus?.connected ? 'Conectado' : 'Desconectado'}
             </span>
           </div>
-          <p className="text-[11px] text-gray-500">Após a instalação única, funciona em segundo plano e não depende da aba do navegador.</p>
+          <p className="text-[11px] text-gray-500">Após a instalação única, funciona em segundo plano e não depende da aba do navegador. Instale com setup.bat sem administrador.</p>
+          {agentStatus?.diagnostic && (
+            <p className="text-[11px] text-gray-500" data-testid="mi-agent-diagnostic">
+              {agentStatus.diagnostic.online
+                ? `Online · v${agentStatus.diagnostic.agent_version || '?'} · último sinal ${agentStatus.diagnostic.last_seen || ''}`
+                : agentStatus.diagnostic.whatsapp_blocker}
+            </p>
+          )}
           {pairCode && <div className="rounded-md bg-gray-50 border border-dashed border-gray-300 p-2 text-center">
             <p className="text-[10px] text-gray-500">Código válido por 5 minutos</p>
             <p className="text-xl font-bold tracking-[0.25em] text-gray-900">{pairCode}</p>
@@ -2161,7 +2169,7 @@ export default function MiPage() {
       a.download = "mi-local-agent-windows.zip";
       a.click();
       URL.revokeObjectURL(url);
-      toast.success("Pacote baixado. Execute setup.bat uma única vez para instalar e ativar a inicialização automática.");
+      toast.success("Pacote baixado. Extraia e execute setup.bat uma única vez, sem administrador, para instalar no seu perfil e ativar a inicialização automática.");
     } catch (e) {
       toast.error(e?.response?.data?.detail || "Não foi possível baixar o agente.");
     }
@@ -2547,6 +2555,7 @@ export default function MiPage() {
               <button onClick={newConv} className="md:hidden flex items-center gap-1 text-xs font-medium" style={{ color: NAVY }} data-testid="mi-new-conversation-mobile-btn"><Plus size={14} /> Nova</button>
             </div>
           </div>
+          <div className="px-4 pt-2 max-w-3xl mx-auto w-full"><SyncProgress /></div>
           <PinnedNotices notices={notices} collapsed={noticesCollapsed}
             onToggle={() => persistNoticesCollapsed(!noticesCollapsed)}
             onRead={(notice) => noticeAction(notice, 'read')}

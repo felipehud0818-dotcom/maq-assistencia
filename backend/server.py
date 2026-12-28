@@ -2950,12 +2950,31 @@ async def run_background_sync(sync_id: str, days: int = 30):
         total_updated = 0
         all_errors = []
         
+        import mi_sync_progress as _sp
+        progress = _sp.new_progress(sync_id, start_str, end_str)
+        async def _save_progress():
+            try:
+                await mongo_db["mi_sync_progress"].update_one(
+                    {"sync_id": sync_id}, {"$set": progress}, upsert=True)
+            except Exception as exc:
+                logger.warning(f"progresso sync nao gravado: {exc}")
+        await _save_progress()
         async def _run(source):
+            # Mesmo caminho do terminal, com logs ao vivo (sem buffer):
+            # cada linha vira etapa/contagem visivel na tela e no chat.
+            env = {**os.environ, "PYTHONUNBUFFERED": "1"}
             proc = await asyncio.create_subprocess_exec(
-                sys.executable, "run_sync_manual.py", "--start", start_str, "--end", end_str, "--source", source,
-                cwd=str(ROOT_DIR), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+                sys.executable, "-u", "run_sync_manual.py", "--start", start_str, "--end", end_str, "--source", source,
+                cwd=str(ROOT_DIR), env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
             )
-            out = (await proc.communicate())[0].decode(errors="replace")
+            lines = []
+            async for raw in proc.stdout:
+                line = raw.decode(errors="replace").rstrip()
+                lines.append(line)
+                _sp.apply_line(progress, source, line)
+                await _save_progress()
+            await proc.wait()
+            out = "\n".join(lines)
             logger.info(f"run_sync_manual --source {source} exit={proc.returncode}\n{out[-3000:]}")
             return source, proc.returncode, out
         
@@ -2985,6 +3004,10 @@ async def run_background_sync(sync_id: str, days: int = 30):
                 "completed_at": datetime.now(timezone.utc).isoformat()
             }}
         )
+        _sp.finish(progress, all_errors)
+        progress["orders_synced"] = total_synced
+        progress["orders_updated"] = total_updated
+        await _save_progress()
         logger.info(f"Dual sync completed: {total_synced} synced, {total_updated} updated, {total_in_db} total in DB")
         
     except Exception as e:
@@ -3071,12 +3094,32 @@ async def trigger_telecontrol_sync(
     }
 
 # Get sync progress
+@api_router.get("/telecontrol/sync/latest")
+async def get_latest_sync_status(_: dict = Depends(verify_token)):
+    """Ultima sincronizacao (sobrevive a reload): progresso ao vivo."""
+    prog = await mongo_db["mi_sync_progress"].find_one(
+        {}, {"_id": 0}, sort=[("started_at", -1)])
+    if not prog:
+        return {"status": "none"}
+    import mi_sync_progress as _sp
+    return {**prog, "percent": _sp.percent(prog)}
+
+
 @api_router.get("/telecontrol/sync/{sync_id}")
 async def get_sync_status(sync_id: str, _: dict = Depends(verify_token)):
-    sync_log = await db.sync_logs.find_one({"id": sync_id}, {"_id": 0})
-    if not sync_log:
+    sync_log = await db.sync_logs.find_one({"id": sync_id}, {"_id": 0}) or {}
+    prog = await mongo_db["mi_sync_progress"].find_one(
+        {"sync_id": sync_id}, {"_id": 0})
+    if not sync_log and not prog:
         raise HTTPException(status_code=404, detail="Sync not found")
-    return sync_log
+    import mi_sync_progress as _sp
+    merged = {**sync_log, **(prog or {})}
+    if prog:
+        merged["percent"] = _sp.percent(prog)
+        # Status final do registro vence o progresso em andamento.
+        if sync_log.get("status") in ("completed", "completed_with_errors", "failed"):
+            merged["status"] = sync_log["status"]
+    return merged
 
 
 @api_router.get("/scrapers/health")

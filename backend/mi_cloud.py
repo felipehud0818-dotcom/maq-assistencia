@@ -589,7 +589,13 @@ async def queue_browser_task(mongo_db, payload: dict, task: str, domains: list,
                 "executor_label": executor_label("pc"),
                 "reason": "WhatsApp Web roda só no seu PC (QR code e "
                           "sessão logada), mesmo com a nuvem ligada.",
-                "warning": None, "background": True,
+                "warning": None if online else
+                "Agente do PC offline ou nao pareado: o WhatsApp Web "
+                "nao abriu porque ele so roda no navegador do seu PC. "
+                "A tarefa ficou na fila e executa quando o agente "
+                "conectar; se ele nunca fica online, reinstale com "
+                "setup.bat sem administrador.",
+                "background": True,
                 "agent_online": online,
                 "queued_reason": None if online else
                 "Seu PC está offline; a tarefa do WhatsApp fica na fila "

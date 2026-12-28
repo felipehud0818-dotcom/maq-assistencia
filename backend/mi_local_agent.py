@@ -964,7 +964,22 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
             or _version_tuple(rows[0].get("agent_version"))
             >= _version_tuple("2.5.0"))
         whatsapp_status["monitor_min_agent_version"] = "2.5.0"
-        return {"connected": any(
+        newest = rows[0] if rows else {}
+        diagnostic = {
+            "paired": bool(rows),
+            "online": connected,
+            "agent_version": newest.get("agent_version") or "",
+            "last_seen": newest.get("last_seen") or "",
+            "min_agent_version": MIN_PERSISTENT_AGENT_VERSION,
+            "whatsapp_blocker": (
+                None if connected else
+                "nenhum agente pareado neste usuario: baixe o pacote e "
+                "execute setup.bat sem administrador" if not rows else
+                "agente pareado mas offline (ultimo sinal "
+                f"{newest.get('last_seen') or 'nunca'}): o WhatsApp Web "
+                "so abre com o agente rodando no PC"),
+        }
+        return {"diagnostic": diagnostic, "connected": any(
             d.get("last_seen") and (_now() - datetime.fromisoformat(d["last_seen"])).total_seconds() < 45
             for d in rows
         ), "devices": rows, "pending_approvals": pending,
@@ -2915,9 +2930,18 @@ async def queue_whatsapp_task(mongo_db, payload: dict, spec: dict,
         "whatsapp_audit": [],
         "status": "queued", "domains": [whatsapp.DOMAIN],
         "url": whatsapp.URL,
+        "waiting_for_pc": device is None,
+        "queued_reason": None if device else (
+            "Agente do PC offline ou nao pareado: o WhatsApp Web so "
+            "abre no navegador do seu PC. A tarefa fica na fila e "
+            "executa quando o agente conectar (reinstale com setup.bat "
+            "sem administrador se ele nunca aparece online)."),
         "log": [{"text": "Tarefa do WhatsApp Web recebida e dividida "
                          "em etapas pela MI. "
-                         + task_plan.progress_label(plan),
+                         + task_plan.progress_label(plan)
+                         + ("" if device else
+                            " Agente do PC offline: aguardando ele "
+                            "conectar para abrir o navegador."),
                  "kind": "user", "at": _iso()}],
         "plan": plan,
         "checkpoint": task_plan.checkpoint(
