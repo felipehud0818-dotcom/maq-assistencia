@@ -520,6 +520,31 @@ def setup_cloud_worker_routes(api_router, mongo_db) -> None:
             "cloud")
         return {"active": active}
 
+    @api_router.post("/mi/cloud-worker/probe-url")
+    async def worker_probe_url(request: Request):
+        """Comparação do 403: backend sonda a mesma URL sem credencial.
+
+        Só status/cabeçalhos da allowlist, sem cookie nem login, e só
+        para domínio autorizado da tarefa (anti-SSRF): diz se o portal
+        recusa só o endereço da nuvem ou qualquer servidor.
+        """
+        _auth(request)
+        body = await _body(request)
+        import mi_block_diagnosis as block_diag
+        from urllib.parse import urlparse
+        url = block_diag.sanitize_url(body.get("url"))
+        host = (urlparse(url).hostname or "").lower()
+        domains = [str(d).lower().removeprefix("www.")
+                   for d in (body.get("domains") or [])]
+        allowed = host.endswith("." + mi_cloud.TELECONTROL_SUFFIX) or \
+            host == mi_cloud.TELECONTROL_SUFFIX or any(
+                host == d or host.endswith("." + d) for d in domains if d)
+        if not url.startswith("https://") or not allowed:
+            raise HTTPException(
+                status_code=400,
+                detail="Sonda recusada: URL fora dos domínios autorizados.")
+        return {"probe": await block_diag.probe_url(url)}
+
     @api_router.post("/mi/cloud-worker/reroute-local")
     async def worker_reroute_local(request: Request):
         """403/WAF na nuvem: backend reencaminha a tarefa ao PC pareado."""
@@ -532,8 +557,10 @@ def setup_cloud_worker_routes(api_router, mongo_db) -> None:
             if not task:
                 raise HTTPException(status_code=404,
                                     detail="Tarefa não encontrada.")
+            diagnosis = body.get("diagnosis")
             return await mi_cloud.reroute_to_local(
-                mongo_db, task, str(body.get("reason") or "")[:500])
+                mongo_db, task, str(body.get("reason") or "")[:2000],
+                diagnosis if isinstance(diagnosis, dict) else None)
         return await _dedupe(
             mongo_db, body.get("op_id") or
             f"reroute:{body.get('task_id')}", execute)

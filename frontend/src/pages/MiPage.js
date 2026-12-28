@@ -1279,13 +1279,164 @@ const WhatsAppAutoSection = ({ auth, agentStatus, onConnectWhatsApp }) => {
   );
 };
 
+
+// Takeover do navegador em nuvem (estilo Manus): o dono assume a janela
+// ao vivo para login/MFA/CAPTCHA, toca/clica/digita e a MI retoma na
+// mesma janela. O que é digitado nunca é registrado nem passa pelo
+// modelo. Bloqueio de borda/WAF por IP não se resolve aqui (403
+// reencaminha ao PC); quem passa da borda é o proxy de saída ou o PC.
+const CloudTakeover = ({ auth, task }) => {
+  const [session, setSession] = useState(null); // {token, message}
+  const [frame, setFrame] = useState(null);
+  const [typed, setTyped] = useState('');
+  const [busy, setBusy] = useState(false);
+  const tokenRef = useRef(null);
+
+  const sendEvent = useCallback(async (event) => {
+    if (!tokenRef.current) return;
+    try {
+      await axios.post(`${API}/mi/tasks/${task.id}/takeover/event`,
+        { token: tokenRef.current, event }, auth());
+    } catch { /* frame seguinte mostra o resultado */ }
+  }, [auth, task.id]);
+
+  useEffect(() => {
+    if (!session) return undefined;
+    let alive = true;
+    const tick = async () => {
+      try {
+        const res = await axios.get(
+          `${API}/mi/tasks/${task.id}/takeover/frame`,
+          { ...auth(), params: { token: tokenRef.current } });
+        if (alive && res.data?.frame) setFrame(res.data.frame);
+      } catch { /* token expirado: usuário assume de novo */ }
+    };
+    tick();
+    const id = setInterval(tick, 900);
+    return () => { alive = false; clearInterval(id); };
+  }, [auth, session, task.id]);
+
+  const start = async () => {
+    setBusy(true);
+    try {
+      const res = await axios.post(
+        `${API}/mi/tasks/${task.id}/takeover/start`, {}, auth());
+      tokenRef.current = res.data.token;
+      setSession(res.data);
+    } catch (e) {
+      toast.error(e?.response?.data?.detail
+        || 'Não foi possível assumir o navegador agora.');
+    } finally { setBusy(false); }
+  };
+
+  const finish = async (path, okMessage) => {
+    setBusy(true);
+    try {
+      await axios.post(`${API}/mi/tasks/${task.id}/takeover/${path}`,
+        { token: tokenRef.current }, auth());
+      toast.success(okMessage);
+      tokenRef.current = null;
+      setSession(null);
+      setFrame(null);
+    } catch (e) {
+      toast.error(e?.response?.data?.detail || 'Controle expirado.');
+    } finally { setBusy(false); }
+  };
+
+  if (!session) {
+    return (
+      <div className="space-y-1">
+        <button type="button" onClick={start} disabled={busy}
+          className="w-full rounded px-2 py-1.5 text-[11px] font-medium text-white disabled:opacity-50"
+          style={{ background: NAVY }}
+          data-testid={`mi-takeover-start-${task.id}`}>
+          Assumir navegador em nuvem
+        </button>
+        <p className="text-[10px] text-gray-500">
+          {task.takeover_session_saved
+            ? 'Você entra direto na janela da MI e a sessão fica salva no seu perfil autorizado.'
+            : 'Sem autorização de sessão: o login vale só para esta tarefa e nada fica guardado.'}
+        </p>
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-1.5" data-testid={`mi-takeover-${task.id}`}>
+      <p className="text-[11px] font-medium text-gray-800">
+        Você está no controle da janela da MI
+      </p>
+      {frame?.url && (
+        <p className="text-[10px] text-gray-500 break-all">{frame.url}</p>
+      )}
+      {frame?.image_b64 ? (
+        <img src={`data:image/jpeg;base64,${frame.image_b64}`}
+          alt="Janela do navegador da MI em nuvem"
+          className="w-full rounded border border-gray-300 cursor-pointer"
+          data-testid={`mi-takeover-frame-${task.id}`}
+          onClick={(e) => {
+            const r = e.currentTarget.getBoundingClientRect();
+            sendEvent({ type: 'click',
+              x: (e.clientX - r.left) / r.width,
+              y: (e.clientY - r.top) / r.height });
+          }} />
+      ) : (
+        <p className="rounded border border-gray-200 px-2 py-6 text-center text-[11px] text-gray-500">
+          Carregando a janela…
+        </p>
+      )}
+      <div className="flex gap-1">
+        <input value={typed} onChange={(e) => setTyped(e.target.value)}
+          placeholder="Toque num campo da janela e digite aqui"
+          autoComplete="off"
+          className="min-w-0 flex-1 rounded border border-gray-300 px-2 py-1.5 text-xs"
+          data-testid={`mi-takeover-type-${task.id}`}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              if (typed) { sendEvent({ type: 'type', text: typed }); setTyped(''); }
+              sendEvent({ type: 'key', key: 'Enter' });
+            }
+          }} />
+        <button type="button" disabled={!typed}
+          onClick={() => { sendEvent({ type: 'type', text: typed }); setTyped(''); }}
+          className="rounded border border-gray-300 px-2 py-1.5 text-[11px] text-gray-700 disabled:opacity-50"
+          data-testid={`mi-takeover-send-type-${task.id}`}>Digitar</button>
+        <button type="button"
+          onClick={() => sendEvent({ type: 'key', key: 'Tab' })}
+          className="rounded border border-gray-300 px-2 py-1.5 text-[11px] text-gray-700"
+          data-testid={`mi-takeover-tab-${task.id}`}>Tab</button>
+      </div>
+      <p className="text-[10px] text-gray-500">
+        {session.message} O que você digita não é registrado nem passa
+        pelo modelo.
+      </p>
+      <div className="flex gap-1">
+        <button type="button" disabled={busy}
+          onClick={() => finish('continue', 'MI retomando na mesma janela.')}
+          className="flex-1 rounded px-2 py-1.5 text-[11px] font-medium text-white disabled:opacity-50"
+          style={{ background: NAVY }}
+          data-testid={`mi-takeover-continue-${task.id}`}>
+          Já entrei, continuar
+        </button>
+        <button type="button" disabled={busy}
+          onClick={() => finish('end', 'Controle encerrado.')}
+          className="flex-1 rounded border border-gray-300 px-2 py-1.5 text-[11px] text-gray-700 disabled:opacity-50"
+          data-testid={`mi-takeover-end-${task.id}`}>
+          Encerrar controle
+        </button>
+      </div>
+    </div>
+  );
+};
+
 // --- Cartões de tarefa (frente 1: paralelas, fila, aprovações) -------------
 // Cada tarefa tem cartão próprio: título, status, etapa/progresso,
 // executor (nuvem/PC — frente 2 preenche), posição na fila e
 // pausar/continuar/finalizar independentes. Aprovação aparece no
 // cartão da tarefa dona, nunca misturada com outra. O chat nunca
 // trava: pode mandar outra mensagem com tarefas rodando.
-const BackgroundTasksSection = ({ tasks, limit, onSafetyDecision,
+const BackgroundTasksSection = ({ auth, tasks, limit, onSafetyDecision,
   onContinueTask, onFinishTask, onPauseChatTask, onResumeChatTask,
   onFinishChatTask, onDecideAction, onRefresh }) => {
   const summary = summarizeTasks(tasks);
@@ -1329,6 +1480,9 @@ const BackgroundTasksSection = ({ tasks, limit, onSafetyDecision,
               </p>
             )}
             {isWhatsAppSendApproval(task) && <WhatsAppApprovalDetail task={task} />}
+            {task.takeover_available && task.status === 'waiting_user' && (
+              <CloudTakeover auth={auth} task={task} />
+            )}
             {approvals.map(approval => (
               <div key={approval.id} className="rounded-md border border-amber-200 bg-amber-50 px-2 py-1.5 space-y-1"
                 data-testid={`mi-task-approval-${approval.id}`}>
@@ -1497,7 +1651,7 @@ const ToolsPanel = ({ auth, agentStatus, pairCode, bgTasks, tasksLimit,
     <div className="flex-1 min-h-0 space-y-3 overflow-y-auto p-3" data-testid="mi-tools-scroll">
       <ToolsSection title="Tarefas" testId="mi-tools-section-tasks"
         icon={<Clock size={14} style={{ color: NAVY }} />} defaultOpen>
-        <BackgroundTasksSection tasks={bgTasks} limit={tasksLimit}
+        <BackgroundTasksSection auth={auth} tasks={bgTasks} limit={tasksLimit}
           onSafetyDecision={onSafetyDecision}
           onContinueTask={onContinueTask} onFinishTask={onFinishTask}
           onPauseChatTask={onPauseChatTask} onResumeChatTask={onResumeChatTask}
@@ -1619,6 +1773,9 @@ const ToolsPanel = ({ auth, agentStatus, pairCode, bgTasks, tasksLimit,
               )}
               {isVaultFillApproval(task) && <VaultApprovalCredential task={task} />}
               {isWhatsAppSendApproval(task) && <WhatsAppApprovalDetail task={task} />}
+            {task.takeover_available && task.status === 'waiting_user' && (
+              <CloudTakeover auth={auth} task={task} />
+            )}
               {isLoginWait(task) ? (
                 <div className="flex gap-1">
                   <button onClick={() => onContinueTask(task.id)} className="flex-1 rounded px-2 py-1 text-[10px] text-white" style={{ background: NAVY }} data-testid={`mi-agent-continue-${task.id}`}>Já entrei, continuar</button>

@@ -31,6 +31,7 @@ import mi_notices
 import mi_parallel
 import mi_proactivity
 import mi_schedules
+import mi_takeover
 import mi_tools
 import mi_voice_tts
 import mi_muse_provider as muse
@@ -52,7 +53,7 @@ TOOLS_PROMPT = (
     "TAREFAS EM SITES EXTERNOS (Telecontrol Hisense/HQ, portais de fabricantes, qualquer site): use propor_acao com "
     "{\"type\":\"browser_task\",\"task\":\"descrição completa e objetiva do que fazer e do que trazer\",\"domains\":[\"dominio.com.br\"]} "
     "(Telecontrol Hisense/HQ: domains [\"posvenda.telecontrol.com.br\"]); "
-    "executa DIRETO no pedido, sem cartão de confirmação: por padrão no navegador da MI em nuvem (segundo plano, mesmo com o PC desligado e pedindo pelo celular); o PC local só entra para WhatsApp Web (sempre local), Telecontrol sem sessão em nuvem autorizada, ou se o usuário pedir explicitamente o PC. "
+    "executa DIRETO no pedido, sem cartão de confirmação: por padrão no navegador da MI em nuvem (segundo plano, mesmo com o PC desligado e pedindo pelo celular); o PC local só entra para WhatsApp Web (sempre local), Telecontrol sempre no PC ou pela sincronização (o portal recusa a nuvem com 403; nuvem só se o usuário pedir explicitamente), ou se o usuário pedir explicitamente o PC. "
     "Nunca diga que deixou proposta aberta, que falta confirmar cartão, que está 'sem permissão' ou que não tem acesso ao site tendo o navegador da MI, e nunca ofereça passo a passo manual no lugar da execução pedida. "
     "Aprovação só para passo sensível dentro do site (enviar/salvar/excluir/pagar), que pausa no próprio executor; leitura/verificação pedida nunca pede aprovação prévia. "
     "Se o worker de nuvem estiver desligado, a tarefa fica enfileirada com aviso do que falta configurar, nunca cai para o celular do usuário. Se existir uma ação própria (ex.: sync_orders para "
@@ -1292,6 +1293,7 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
              "warning": 1, "queued_reason": 1,
              "resumable": 1, "run_id": 1, "conversation_id": 1,
              "created_at": 1, "updated_at": 1,
+             "takeover_available": 1, "takeover_session_saved": 1,
              "pending_safety_checks": 1}).sort(
                  "updated_at", -1).to_list(50)
         for row in edge:
@@ -1362,6 +1364,9 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
                 "needs_approval": task.get("status") ==
                 "awaiting_safety_approval",
                 "waiting_user": task.get("status") == "waiting_user",
+                "takeover_available": bool(task.get("takeover_available")),
+                "takeover_session_saved": bool(
+                    task.get("takeover_session_saved")),
                 "pause_reason": task.get("pause_reason"),
                 "resumable": bool(task.get("resumable")),
                 "run_id": task.get("run_id"),
@@ -1388,6 +1393,120 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
                     "background": True,
                     "updated_at": progress.get("updated_at")}
         raise HTTPException(status_code=404, detail="Tarefa não encontrada")
+
+
+    # -- takeover do navegador em nuvem (estilo Manus) -------------------
+    async def _takeover_task(task_id: str, email: str) -> dict:
+        task = await mongo_db["mi_edge_tasks"].find_one(
+            {"id": task_id, "user_email": email}, {"_id": 0})
+        if not task:
+            raise HTTPException(status_code=404,
+                                detail="Tarefa não encontrada")
+        return task
+
+    async def _takeover_audit(task_id, email, action, event_type=None):
+        try:
+            await mongo_db["mi_takeover_audit"].insert_one(
+                mi_takeover.audit_record(task_id, email, action, event_type))
+        except Exception:
+            pass
+
+    @api_router.post("/mi/tasks/{task_id}/takeover/start")
+    async def takeover_start(task_id: str,
+                             payload: dict = Depends(require_admin)):
+        """Dono assume a janela em nuvem ao vivo (login/MFA/CAPTCHA).
+
+        Token curto, só o hash fica guardado. Sem opt-in de sessão, o
+        login vale só para esta tarefa e a tela avisa. Bloqueio de
+        borda/WAF por IP não se resolve assumindo: 403 reencaminha.
+        """
+        task = await _takeover_task(task_id, payload["email"])
+        if task.get("status") != "waiting_user" or \
+                not task.get("takeover_available"):
+            raise HTTPException(
+                status_code=409,
+                detail="Esta tarefa não está aguardando você no "
+                       "navegador em nuvem.")
+        issued = mi_takeover.issue_token()
+        await mongo_db["mi_edge_tasks"].update_one(
+            {"id": task_id},
+            {"$set": {"takeover_active": True,
+                      "takeover_token_hash": issued["token_hash"],
+                      "takeover_expires_at": issued["expires_at"],
+                      "takeover_events": [], "takeover_frame": None,
+                      "updated_at": datetime.now(timezone.utc).isoformat()}})
+        await _takeover_audit(task_id, payload["email"], "start")
+        return {"ok": True, "token": issued["token"],
+                "expires_at": issued["expires_at"],
+                "session_saved": bool(task.get("takeover_session_saved")),
+                "message": ("Sessão salva no seu perfil autorizado."
+                            if task.get("takeover_session_saved") else
+                            "Sem autorização de sessão: o login vale só "
+                            "para esta tarefa e nada fica guardado.")}
+
+    @api_router.get("/mi/tasks/{task_id}/takeover/frame")
+    async def takeover_frame(task_id: str, token: str = "",
+                             payload: dict = Depends(require_admin)):
+        task = await _takeover_task(task_id, payload["email"])
+        if not mi_takeover.token_valid(task, token):
+            raise HTTPException(status_code=403,
+                                detail="Sessão de controle expirada; "
+                                       "assuma o navegador de novo.")
+        return {"ok": True, "frame": task.get("takeover_frame"),
+                "status": task.get("status")}
+
+    @api_router.post("/mi/tasks/{task_id}/takeover/event")
+    async def takeover_event(task_id: str, body: dict,
+                             payload: dict = Depends(require_admin)):
+        """Clique/digitação do dono. Conteúdo nunca é registrado."""
+        task = await _takeover_task(task_id, payload["email"])
+        if not mi_takeover.token_valid(task, body.get("token")):
+            raise HTTPException(status_code=403,
+                                detail="Sessão de controle expirada; "
+                                       "assuma o navegador de novo.")
+        event = mi_takeover.validate_event(body.get("event"))
+        if event is None:
+            raise HTTPException(status_code=422, detail="Evento inválido")
+        await mongo_db["mi_edge_tasks"].update_one(
+            {"id": task_id}, {"$push": {"takeover_events": event}})
+        await _takeover_audit(task_id, payload["email"], "event",
+                              event["type"])
+        return {"ok": True}
+
+    @api_router.post("/mi/tasks/{task_id}/takeover/continue")
+    async def takeover_continue(task_id: str, body: dict,
+                                payload: dict = Depends(require_admin)):
+        """'Já entrei, continuar': MI retoma na mesma janela/checkpoint."""
+        task = await _takeover_task(task_id, payload["email"])
+        if not mi_takeover.token_valid(task, body.get("token")):
+            raise HTTPException(status_code=403,
+                                detail="Sessão de controle expirada; "
+                                       "assuma o navegador de novo.")
+        await mongo_db["mi_edge_tasks"].update_one(
+            {"id": task_id},
+            {"$set": {"resume_requested": True, "takeover_active": False,
+                      "takeover_events": [], "takeover_frame": None,
+                      "takeover_token_hash": None,
+                      "updated_at": datetime.now(timezone.utc).isoformat()}})
+        await _takeover_audit(task_id, payload["email"], "continue")
+        return {"ok": True,
+                "message": "MI retomando na mesma janela em nuvem."}
+
+    @api_router.post("/mi/tasks/{task_id}/takeover/end")
+    async def takeover_end(task_id: str, body: dict,
+                           payload: dict = Depends(require_admin)):
+        """Encerrar o controle (a tarefa continua aguardando)."""
+        task = await _takeover_task(task_id, payload["email"])
+        if not mi_takeover.token_valid(task, body.get("token")):
+            raise HTTPException(status_code=403,
+                                detail="Sessão de controle expirada.")
+        await mongo_db["mi_edge_tasks"].update_one(
+            {"id": task_id},
+            {"$set": {"takeover_active": False, "takeover_events": [],
+                      "takeover_frame": None, "takeover_token_hash": None,
+                      "updated_at": datetime.now(timezone.utc).isoformat()}})
+        await _takeover_audit(task_id, payload["email"], "end")
+        return {"ok": True}
 
     @api_router.post("/mi/tasks/{task_id}/pause")
     async def mi_task_pause(task_id: str,

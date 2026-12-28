@@ -1106,6 +1106,14 @@ def setup_mi_local_agent_routes(api_router: APIRouter, mongo_db, require_admin):
                 "kind": "step", "at": _iso(),
             }}})
             await _run_sync(mongo_db, task, "claimed", worker_id=device["id"])
+            if task.get("waiting_for_pc"):
+                await tasks.update_one({"id": task["id"]},
+                                       {"$set": {"waiting_for_pc": False}})
+                await _push_task_event(
+                    mongo_db, task, kind="pc_returned",
+                    title="MI: seu PC voltou",
+                    body="A tarefa que aguardava o seu PC começou a "
+                         "executar agora.")
         return {"task": task}
 
     @router.post("/tasks/{task_id}/observe")

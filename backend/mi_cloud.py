@@ -162,6 +162,17 @@ def explicit_pc_request(text: str) -> bool:
     return bool(_EXPLICIT_PC.search(_fold(text)))
 
 
+_EXPLICIT_CLOUD = re.compile(
+    r"\b(na nuvem|pela nuvem|usando a nuvem|usa a nuvem|use a nuvem|"
+    r"utiliza a nuvem|utilize a nuvem|navegador em nuvem|"
+    r"executa na nuvem|execute na nuvem|roda na nuvem|rode na nuvem)\b")
+
+
+def explicit_cloud_request(text: str) -> bool:
+    """Usuário pediu explicitamente a nuvem (não o modelo)."""
+    return bool(_EXPLICIT_CLOUD.search(_fold(text)))
+
+
 def card_executor(executor: Optional[str]) -> Optional[str]:
     """Valor do cartão da tarefa (frente 1): ``cloud`` | ``pc`` | None."""
     value = str(executor or "").lower()
@@ -240,23 +251,34 @@ def decide_route(domains: Optional[List[str]] = None, *,
                       else "Você pediu o seu PC; a tarefa aguarda ele "
                            "conectar (não vai para a nuvem sem você "
                            "pedir).")
-    # Telecontrol: nuvem só com opt-in de sessão; sem opt-in, PC local.
-    # Forçado nuvem sem opt-in: perfil efêmero e pausa pedindo
-    # login/autorização (o worker pausa, nunca guarda sessão).
-    if kinds["telecontrol"] and not session_opt_in and target != "cloud":
+    # Telecontrol: o portal já provou recusar o endereço de servidor
+    # da nuvem (403/WAF), então nunca tenta a nuvem primeiro — nem
+    # com sessão autorizada, nem com alvo "cloud" escolhido pelo
+    # modelo. Direto para o PC pareado (ou sincronização, tratada
+    # antes); nuvem só se o usuário pedir explicitamente no texto.
+    if kinds["telecontrol"] and not explicit_cloud_request(text):
         return result("local",
-                      "Telecontrol usa a sessão logada do seu PC; a "
-                      "sessão em nuvem só entra com a sua autorização "
-                      "(Ferramentas → Navegador da MI).")
+                      "O Telecontrol recusou o acesso do navegador "
+                      "em nuvem (403/WAF: o portal bloqueia endereço "
+                      "de servidor), então não tento a nuvem de novo: "
+                      "a tarefa vai direto para o seu PC pareado, "
+                      "onde o portal abre com a sua sessão."
+                      + ("" if local_online else
+                         " Seu PC está offline agora: ela fica "
+                         "enfileirada e roda sozinha quando ele "
+                         "conectar, com aviso para você."))
     forced_cloud_no_optin = bool(
-        kinds["telecontrol"] and not session_opt_in and target == "cloud")
+        kinds["telecontrol"] and not session_opt_in
+        and explicit_cloud_request(text))
     # Padrão (celular/site público/Telecontrol com opt-in): nuvem.
     if cloud_available:
         reason = ("Executando no navegador da MI (nuvem), em segundo "
                   "plano — não depende do seu PC.")
         if kinds["telecontrol"] and session_opt_in:
-            reason = ("Telecontrol no navegador da MI com a sessão em "
-                      "nuvem que você autorizou.")
+            reason = ("Você pediu a nuvem explicitamente para o "
+                      "Telecontrol; usando a sessão em nuvem que "
+                      "você autorizou. Se o portal recusar de novo, "
+                      "reencaminho ao seu PC automaticamente.")
         if forced_cloud_no_optin:
             reason = ("Telecontrol forçado para a nuvem sem sessão "
                       "autorizada: perfil efêmero, e a tarefa pausa "
@@ -315,12 +337,12 @@ def predict_executor(text: str, *, intent: str = "",
     if explicit_pc_request(text):
         return {"executor": "pc", "reason": "Você pediu o seu PC."}
     if _TELECONTROL_TEXT.search(folded):
-        if session_opt_in:
+        if explicit_cloud_request(text):
             return {"executor": "cloud",
-                    "reason": "Telecontrol com sessão em nuvem autorizada."}
+                    "reason": "Você pediu a nuvem para o Telecontrol."}
         return {"executor": "pc",
-                "reason": "Telecontrol usa a sessão logada do seu PC "
-                          "(nuvem só com a sua autorização)."}
+                "reason": "O Telecontrol recusa a nuvem (403/WAF), "
+                          "então vai direto para o seu PC."}
     if intent in ("navegador", "web") or _BROWSER_TEXT.search(folded):
         return {"executor": "cloud",
                 "reason": "Site público/pedido pelo celular: navegador "
@@ -475,6 +497,20 @@ async def profile_status(mongo_db, user_email: str) -> Dict[str, Any]:
             "apagado ao final. Nada de sessão fica guardado."),
         "profile_clear_pending": bool(pending),
     })
+    # Sessão salva por domínio (takeover/cofre): conta ativa conhecida
+    # no perfil em nuvem, sem nenhum segredo.
+    try:
+        rows = await mongo_db["mi_browser_profiles"].find(
+            {"user_email": user_email, "executor": "cloud"},
+            {"_id": 0, "domain": 1, "label": 1, "username_masked": 1,
+             "updated_at": 1}).to_list(20)
+    except Exception:
+        rows = []
+    status["session_domains"] = [
+        {"domain": r.get("domain"), "label": r.get("label"),
+         "username_masked": r.get("username_masked"),
+         "updated_at": r.get("updated_at"), "saved": opt_in}
+        for r in rows if r.get("domain")]
     return status
 
 
@@ -525,8 +561,8 @@ async def queue_browser_task(mongo_db, payload: dict, task: str, domains: list,
                              origin: str = "chat") -> Dict[str, Any]:
     """Enfileira a tarefa de navegador no executor decidido.
 
-    Padrão nuvem (celular/site público); PC só WhatsApp, Telecontrol
-    sem opt-in ou pedido explícito. Worker desligado: enfileira para a
+    Padrão nuvem (celular/site público); PC para WhatsApp,
+    Telecontrol (portal recusa a nuvem) ou pedido explícito. Worker desligado: enfileira para a
     nuvem com ``warning`` claro — nunca falha em silêncio, nunca cai
     para o PC/celular. Retorna task_id/run_id/executor(+card/label)/
     reason/warning/queued_reason/background/agent_online.
@@ -574,8 +610,12 @@ async def queue_browser_task(mongo_db, payload: dict, task: str, domains: list,
         queued_reason = None
         if not online:
             queued_reason = (
-                "Seu PC está offline; a tarefa fica na fila e roda "
-                "quando ele conectar. " + decision["reason"])
+                "Seu PC está offline; a tarefa fica enfileirada "
+                "para ele e roda sozinha quando ele conectar — "
+                "você recebe aviso. " + decision["reason"])
+            await mongo_db["mi_edge_tasks"].update_one(
+                {"id": tid}, {"$set": {"waiting_for_pc": True,
+                                       "queued_reason": queued_reason}})
         return {"task_id": tid, "run_id": (doc or {}).get("run_id"),
                 "executor": "local", "executor_card": "pc",
                 "executor_label": executor_label("pc"),
@@ -665,8 +705,8 @@ def detect_cloud_block(observation: dict, domains=None) -> Optional[str]:
     kinds = classify_domains(domains or [obs.get("url") or ""])
     site = "Telecontrol" if kinds["telecontrol"] else "portal"
     return (f"O {site} recusou o acesso do navegador em nuvem "
-            "(403/WAF: portais costumam bloquear endereços de "
-            "servidor).")
+            "(403/WAF: o portal bloqueia endereço de servidor e "
+            "navegador automatizado; não é login nem senha).")
 
 
 def telecontrol_os_listing(text: str, domains=None) -> bool:
@@ -685,7 +725,8 @@ def telecontrol_os_listing(text: str, domains=None) -> bool:
 
 
 async def reroute_to_local(mongo_db, cloud_task: dict,
-                           reason: str) -> Dict[str, Any]:
+                           reason: str,
+                           diagnosis: Optional[dict] = None) -> Dict[str, Any]:
     """Reencaminha a tarefa bloqueada na nuvem para o PC pareado.
 
     Idempotente por tarefa de origem: repetir não duplica. Mantém
@@ -700,7 +741,8 @@ async def reroute_to_local(mongo_db, cloud_task: dict,
     if existing:
         return {"task_id": existing["id"], "pc_online": online,
                 "already": True,
-                "message": _reroute_message(reason, online, cloud_task)}
+                "message": _reroute_message(reason, online, cloud_task,
+                                            diagnosis)}
     objective = str(cloud_task.get("task") or "").strip()
     checkpoint = cloud_task.get("checkpoint") or {}
     context = ""
@@ -714,24 +756,30 @@ async def reroute_to_local(mongo_db, cloud_task: dict,
         target="local", executor="local")
     await mongo_db["mi_edge_tasks"].update_one(
         {"id": tid}, {"$set": {"rerouted_from": cloud_id,
-                               "reroute_reason": reason[:500]}})
+                               "reroute_reason": reason[:2000],
+                               "block_diagnosis": diagnosis,
+                               "waiting_for_pc": not online}})
     await mongo_db["mi_edge_tasks"].update_one(
         {"id": cloud_id},
         {"$set": {"rerouted_to": tid, "executor": "pc",
+                  "block_diagnosis": diagnosis,
                   "executor_label": executor_label("pc")}})
     return {"task_id": tid, "pc_online": online, "already": False,
-            "message": _reroute_message(reason, online, cloud_task)}
+            "message": _reroute_message(reason, online, cloud_task,
+                                        diagnosis)}
 
 
-def _reroute_message(reason: str, pc_online: bool, cloud_task: dict) -> str:
+def _reroute_message(reason: str, pc_online: bool, cloud_task: dict,
+                     diagnosis: Optional[dict] = None) -> str:
     if pc_online:
         where = ("Reencaminhei a tarefa automaticamente para o seu "
                  "PC pareado, onde o portal abre com a sua sessão; "
                  "ela continua de lá com o mesmo objetivo.")
     else:
         where = ("Reencaminhei a tarefa para o seu PC pareado, mas "
-                 "ele está offline agora: ela ficou enfileirada e "
-                 "roda sozinha quando o PC conectar.")
+                 "ele está offline agora: ela ficou enfileirada, "
+                 "roda sozinha quando o PC conectar e você recebe "
+                 "aviso. Nada foi perdido.")
     extra = ""
     if telecontrol_os_listing(cloud_task.get("task") or "",
                               cloud_task.get("domains")):
@@ -739,4 +787,11 @@ def _reroute_message(reason: str, pc_online: bool, cloud_task: dict) -> str:
                  "sincronização direta também resolve: peça "
                  "'sincroniza as ordens do Telecontrol' que ela "
                  "puxa do último mês e mostra quantas entraram.")
-    return f"{reason} {where}{extra}"
+    diag_text = ""
+    if diagnosis:
+        try:
+            import mi_block_diagnosis as block_diag
+            diag_text = " " + block_diag.format_diagnosis(diagnosis)
+        except Exception:
+            diag_text = ""
+    return f"{reason} {where}{extra}{diag_text}"

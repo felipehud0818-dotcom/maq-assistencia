@@ -348,6 +348,18 @@ def compact_observation(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         observation["is_group"] = True
     if isinstance(raw.get("http_status"), int):
         observation["http_status"] = raw["http_status"]
+    # Diagnóstico de 403/WAF: cabeçalhos só da allowlist fechada e URL
+    # final sem query (nunca cookie/token) — ver mi_block_diagnosis.
+    try:
+        import mi_block_diagnosis as _block_diag
+        headers = _block_diag.pick_headers(raw.get("response_headers"))
+        if headers:
+            observation["response_headers"] = headers
+        final_url = _block_diag.sanitize_url(raw.get("final_url"))
+        if final_url:
+            observation["final_url"] = final_url
+    except Exception:
+        pass
     for key in ("current_chat", "current_conversation", "conversa_atual"):
         current = raw.get(key)
         if isinstance(current, dict) and (

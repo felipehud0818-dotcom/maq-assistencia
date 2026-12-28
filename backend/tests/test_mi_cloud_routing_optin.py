@@ -61,20 +61,30 @@ def test_whatsapp_forces_local_even_with_cloud_on():
         assert decision["executor_label"] == "executando no seu PC"
 
 
-def test_telecontrol_local_without_optin_cloud_only_with_optin():
+def test_telecontrol_nunca_nuvem_primeiro():
     base = dict(domains=["posvenda.telecontrol.com.br"],
                 cloud_available=True, local_online=True)
     assert mi_cloud.decide_route(**base)["executor"] == "local"
+    # Nem com sessão autorizada: o portal já recusou a nuvem (403).
+    decision = mi_cloud.decide_route(**base, session_opt_in=True)
+    assert decision["executor"] == "local"
+    assert "403" in decision["reason"]
+    # Alvo cloud do modelo também não basta.
     assert mi_cloud.decide_route(
-        **base, session_opt_in=True)["executor"] == "cloud"
+        **base, session_opt_in=True, target="cloud")["executor"] == "local"
+    # Só pedido explícito do usuário usa a nuvem.
+    assert mi_cloud.decide_route(
+        **base, session_opt_in=True, target="cloud",
+        text="consulta o Telecontrol na nuvem")["executor"] == "cloud"
     # Pedido explícito de PC vence até com opt-in.
     assert mi_cloud.decide_route(
         **base, session_opt_in=True, target="local")["executor"] == "local"
     assert mi_cloud.decide_route(
         ["example.com"], text="consulta isso no meu PC",
         cloud_available=True)["executor"] == "local"
-    # Forçado nuvem sem opt-in: nuvem efêmera, pausa pedindo login.
-    forced = mi_cloud.decide_route(**base, target="cloud")
+    # Explícito nuvem sem opt-in: nuvem efêmera, pausa pedindo login.
+    forced = mi_cloud.decide_route(
+        **base, target="cloud", text="consulta o Telecontrol na nuvem")
     assert forced["executor"] == "cloud"
     assert forced["login_pause_expected"] is True
     assert "efêmero" in forced["reason"]
@@ -96,6 +106,9 @@ def test_predict_executor_for_confirmation():
         "consulte a OS no Telecontrol Hisense")["executor"] == "pc"
     assert mi_cloud.predict_executor(
         "consulte a OS no Telecontrol Hisense",
+        session_opt_in=True)["executor"] == "pc"
+    assert mi_cloud.predict_executor(
+        "consulte a OS no Telecontrol Hisense na nuvem",
         session_opt_in=True)["executor"] == "cloud"
     assert mi_cloud.predict_executor(
         "pesquise no site do fabricante", background=True,
@@ -168,9 +181,13 @@ def test_queue_telecontrol_optin_gate(monkeypatch):
         ["posvenda.telecontrol.com.br"]))
     assert local["executor"] == "local" and local["executor_card"] == "pc"
     run(mi_cloud.set_session_opt_in(mongo, EMAIL, True))
-    cloud = run(mi_cloud.queue_browser_task(
+    still_local = run(mi_cloud.queue_browser_task(
         mongo, {"email": EMAIL}, "Consultar OS Hisense",
         ["posvenda.telecontrol.com.br"]))
+    assert still_local["executor"] == "local"  # opt-in não muda: 403
+    cloud = run(mi_cloud.queue_browser_task(
+        mongo, {"email": EMAIL}, "Consultar OS Hisense na nuvem",
+        ["posvenda.telecontrol.com.br"], target="cloud"))
     assert cloud["executor"] == "cloud"
     assert mongo["mi_edge_tasks"].docs[-1]["session_opt_in"] is True
 
@@ -258,8 +275,8 @@ def test_worker_persistent_profile_only_with_optin(monkeypatch, tmp_path):
     cloud_on(monkeypatch, mongo)
     run(mi_cloud.set_session_opt_in(mongo, EMAIL, True))
     run(mi_cloud.queue_browser_task(
-        mongo, {"email": EMAIL}, "Consultar Telecontrol",
-        ["posvenda.telecontrol.com.br"]))
+        mongo, {"email": EMAIL}, "Consultar Telecontrol na nuvem",
+        ["posvenda.telecontrol.com.br"], target="cloud"))
     worker, holder = make_worker(mongo, tmp_path, [
         {"action": "finish", "summary": "Ok.", "call_id": "c1"}])
     assert run(worker.run_once()) is True
@@ -272,7 +289,7 @@ def test_worker_telecontrol_without_optin_pauses(monkeypatch, tmp_path):
     mongo = FakeMongo()
     cloud_on(monkeypatch, mongo)
     queued = run(mi_cloud.queue_browser_task(
-        mongo, {"email": EMAIL}, "Consultar Telecontrol",
+        mongo, {"email": EMAIL}, "Consultar Telecontrol na nuvem",
         ["posvenda.telecontrol.com.br"], target="cloud"))
     assert queued["executor"] == "cloud"
     worker, holder = make_worker(mongo, tmp_path, [])

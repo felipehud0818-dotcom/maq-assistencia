@@ -29,7 +29,8 @@ def queue_telecontrol_cloud(mongo, monkeypatch):
     monkeypatch.setenv("MI_CLOUD_BROWSER_ENABLED", "true")
     run(mi_cloud.set_session_opt_in(mongo, EMAIL, True))
     return run(mi_cloud.queue_browser_task(
-        mongo, {"email": EMAIL}, TASK, ["posvenda.telecontrol.com.br"],
+        mongo, {"email": EMAIL}, TASK + " na nuvem",
+        ["posvenda.telecontrol.com.br"],
         conversation_id="conv1", target="cloud"))
 
 
@@ -114,3 +115,32 @@ def test_listar_comparar_os_prefere_sincronizacao(monkeypatch):
     assert calls == [True]
     assert result["sync_id"] == "abc"
     assert "ainda não estavam aqui" in result["text"]
+
+
+def test_telecontrol_sem_pedido_explicito_nao_tenta_nuvem(monkeypatch):
+    mongo = FakeMongo()
+    monkeypatch.setenv("MI_CLOUD_BROWSER_ENABLED", "true")
+    run(mi_cloud.set_session_opt_in(mongo, EMAIL, True))
+    queued = run(mi_cloud.queue_browser_task(
+        mongo, {"email": EMAIL}, "abrir a OS 123 no Telecontrol",
+        ["posvenda.telecontrol.com.br"], target="cloud"))
+    assert queued["executor"] == "local"
+    assert queued["executor_card"] == "pc"
+    assert "403" in queued["reason"]
+    # PC offline: enfileira para o PC com aviso, não falha nem nuvem.
+    assert queued["agent_online"] is False
+    assert "enfileirada" in queued["queued_reason"]
+    doc = mongo["mi_edge_tasks"].docs[-1]
+    assert doc["waiting_for_pc"] is True
+
+
+def test_mensagem_recusa_diagnostico_claro():
+    reason = mi_cloud.detect_cloud_block(
+        BLOCKED, ["posvenda.telecontrol.com.br"])
+    assert "não é login nem senha" in reason
+    msg = mi_cloud._reroute_message(
+        reason, False, {"task": "abrir OS no Telecontrol",
+                        "domains": ["posvenda.telecontrol.com.br"]})
+    assert "enfileirada" in msg and "aviso" in msg
+    for proibido in ("VPN", "URL", "manual"):
+        assert proibido not in msg

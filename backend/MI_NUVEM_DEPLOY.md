@@ -90,6 +90,11 @@ sem avisar.
 | `MI_CLOUD_MAX_CONCURRENT` | `2` (padrão, máx. 8) | Navegadores simultâneos. Cada um consome RAM (~0,5–1 GB); dimensione o serviço (compose usa `mem_limit: 2g`, `cpus: 1.0`). |
 | `MI_CLOUD_SESSION_TIMEOUT` | `1800` (padrão, segundos) | Tempo máximo de uma sessão/tarefa em nuvem antes de pausar com checkpoint. |
 | `MI_LOGIN_WAIT_SECONDS` | `600` (padrão) | Espera por login/MFA antes de pausar. |
+| `MI_CLOUD_EGRESS_IP` | — | Opcional: IP de saída fixo do worker (ex.: IP estático do Railway) para o diagnóstico de 403/WAF. Sem ele, o worker consulta `MI_CLOUD_EGRESS_IP_URL`. |
+| `MI_CLOUD_EGRESS_IP_URL` | ipify | Serviço de consulta do IP de saída para o diagnóstico de 403; `off` desliga a consulta. |
+| `MI_CLOUD_REGION` | — | Opcional: região declarada do worker, exibida no diagnóstico de 403 (Railway expõe `RAILWAY_REGION`). |
+| `MI_CLOUD_PROXY_URL` | — | Opcional: proxy de saída do navegador em nuvem, ex. `http://usuario:senha@host:porta` (http/https/socks5). Credencial só nesta variável, nunca no código/chat; log mostra só host/porta. |
+| `MI_CLOUD_PROXY_DOMAINS` | `posvenda.telecontrol.com.br` | Domínios que saem pelo proxy; o resto sai direto. |
 
 ## Passo a passo do que o Felipe precisa ligar no deploy
 
@@ -182,3 +187,36 @@ sem avisar.
 > Nada disto foi validado em ambiente real (deploy, Windows/Chrome,
 > Telecontrol, WhatsApp) nesta entrega — testes automatizados com
 > fakes apenas. A homologação é o teste do passo 3/4 acima.
+
+
+## Assumir o navegador em nuvem (takeover) e proxy de saída
+
+Quando a tarefa em nuvem pausa em login/MFA/CAPTCHA, o cartão mostra
+**Assumir navegador em nuvem**: o dono vê a janela ao vivo, toca/clica
+na imagem, digita no campo abaixo dela e clica em **Já entrei,
+continuar**; a MI retoma do checkpoint na mesma janela. Token de
+controle curto (10 min, só o hash guardado), só o dono da tarefa,
+auditoria sem conteúdo digitado; o que é digitado nunca passa pelo
+modelo nem fica registrado (eventos são apagados ao aplicar). Com
+opt-in de sessão, o login fica salvo no perfil autorizado e reusado
+nas próximas tarefas (status por domínio em Ferramentas → Navegador
+da MI; encerrar/apagar perfil continua valendo). Sem opt-in, o login
+vale só para aquela tarefa e a tela avisa.
+
+Takeover **não** resolve bloqueio de borda/WAF por IP (403 do
+Telecontrol): assumir a janela não muda o IP de saída, então 403
+continua reencaminhando ao PC com diagnóstico. Quem passa da borda é
+o **proxy de saída**: contratar 1 IP ISP estático brasileiro (ex.:
+IPRoyal, produto ISP/static residential, país Brasil) e definir no
+worker (Railway → Variables, colando direto no painel):
+
+```bash
+MI_CLOUD_PROXY_URL=http://<usuario-do-proxy>:<senha-do-proxy>@<host>:<porta>
+MI_CLOUD_PROXY_DOMAINS=posvenda.telecontrol.com.br
+```
+
+Redeployar o worker; no boot/log aparece `proxy de saída
+http://<host>:<porta>` sem credencial. Só os domínios listados saem
+pelo proxy. Se o proxy falhar, a tarefa reencaminha ao PC com
+diagnóstico, igual ao 403. Combinado: proxy passa da borda, takeover
+inicia a sessão uma vez, perfil autorizado guarda para reusar.

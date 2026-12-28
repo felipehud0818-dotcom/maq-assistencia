@@ -67,7 +67,8 @@ class CloudBrowserDriver:
 
     def __init__(self, *, allowed_domains: List[str], profile_dir: Path,
                  download_dir: Path, upload_dir: Path,
-                 headless: bool = True, channel: Optional[str] = None):
+                 headless: bool = True, channel: Optional[str] = None,
+                 proxy: Optional[dict] = None):
         from playwright.sync_api import sync_playwright
         self.allowed_domains = [str(d).lower().removeprefix("www.")
                                 for d in (allowed_domains or [])]
@@ -85,6 +86,11 @@ class CloudBrowserDriver:
         }
         if channel:
             launch_args["channel"] = channel
+        if proxy:
+            # Proxy de saída (ex.: ISP estático brasileiro) só para os
+            # domínios configurados; credencial vem da variável do
+            # worker e nunca é registrada.
+            launch_args["proxy"] = proxy
         try:
             self.context = self.play.chromium.launch_persistent_context(**launch_args)
         except Exception:
@@ -95,12 +101,26 @@ class CloudBrowserDriver:
         self._elements = {}
         self._dialogs = []
         self.last_http_status = None
+        self.last_response_headers = {}
+        self.last_final_url = None
+
+        def _record_response(response):
+            # Diagnóstico de 403/WAF: só cabeçalhos da allowlist de
+            # mi_block_diagnosis (nunca cookie/token) e a URL final.
+            try:
+                import mi_block_diagnosis as block_diag
+                self.last_http_status = response.status
+                self.last_final_url = response.url
+                self.last_response_headers = block_diag.pick_headers(
+                    dict(response.headers or {}))
+            except Exception:
+                pass
 
         def _on_response(response):
             try:
                 if response.request.is_navigation_request() and \
                         response.frame == self.page.main_frame:
-                    self.last_http_status = response.status
+                    _record_response(response)
             except Exception:
                 pass
 
@@ -114,6 +134,16 @@ class CloudBrowserDriver:
                 pass
 
         self.context.on("dialog", _on_dialog)
+
+    def _record_navigation(self, response):
+        try:
+            import mi_block_diagnosis as block_diag
+            self.last_http_status = response.status
+            self.last_final_url = response.url
+            self.last_response_headers = block_diag.pick_headers(
+                dict(response.headers or {}))
+        except Exception:
+            pass
 
     def validate_page(self):
         url = self.page.url or "about:blank"
@@ -238,6 +268,8 @@ class CloudBrowserDriver:
         ]
         data["dialogs"] = list(self._dialogs)[-5:]
         data["http_status"] = self.last_http_status
+        data["response_headers"] = dict(self.last_response_headers or {})
+        data["final_url"] = self.last_final_url or data.get("url")
         return browser_tools.compact_observation(data)
 
     def _safe_title(self, page) -> str:
@@ -281,7 +313,7 @@ class CloudBrowserDriver:
                 response = self.page.goto(
                     url, wait_until="domcontentloaded", timeout=30000)
                 if response is not None:
-                    self.last_http_status = response.status
+                    self._record_navigation(response)
             elif kind == "snapshot":
                 pass
             elif kind == "click":
@@ -399,6 +431,47 @@ class CloudBrowserDriver:
             name = type(exc).__name__
             return _error("action_failed", f"{name}: {str(exc)[:500]}",
                           retryable=name in ("TimeoutError", "Timeout"))
+
+    # -- takeover (dono assume a janela em nuvem) ---------------------------
+    def takeover_frame(self) -> Optional[dict]:
+        """Frame JPEG da janela para o dono ver ao vivo; None se fechada."""
+        if self.is_closed():
+            return None
+        try:
+            self.validate_page()
+            shot = self.page.screenshot(type="jpeg", quality=55,
+                                        full_page=False)
+        except Exception:
+            return None
+        return {"image_b64": base64.b64encode(shot).decode("ascii"),
+                "url": (self.page.url or "")[:300],
+                "title": self._title()[:160],
+                "viewport": dict(VIEWPORT)}
+
+    def apply_takeover_event(self, event: dict) -> bool:
+        """Clique/digitação do dono na janela. Conteúdo nunca registrado."""
+        if self.is_closed():
+            return False
+        try:
+            kind = event.get("type")
+            if kind == "click":
+                self.page.mouse.click(
+                    float(event["x"]) * VIEWPORT["width"],
+                    float(event["y"]) * VIEWPORT["height"])
+            elif kind == "type":
+                self.page.keyboard.insert_text(str(event.get("text") or ""))
+            elif kind == "key":
+                self.page.keyboard.press(str(event.get("key") or "Enter"))
+            elif kind == "scroll":
+                amount = int(event.get("amount") or 600)
+                self.page.mouse.wheel(
+                    0, -amount if event.get("direction") == "up" else amount)
+            else:
+                return False
+            self.validate_page()
+            return True
+        except Exception:
+            return False
 
     # -- login waiting / vault fill -----------------------------------------
     def bring_to_front(self):

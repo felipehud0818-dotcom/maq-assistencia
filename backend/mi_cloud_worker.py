@@ -32,12 +32,14 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 import mi_artifacts
+import mi_block_diagnosis as block_diag
 import mi_browser_tools as browser_tools
 import mi_cloud
 import mi_cloud_api
 import mi_muse_provider as muse
 import mi_orchestrator as orch
 import mi_schedules
+import mi_takeover as takeover
 import mi_task_plan as task_plan
 import mi_vault as vault
 
@@ -97,9 +99,14 @@ class CloudWorker:
     # -- driver / model -----------------------------------------------------
     def _default_driver(self, *, domains, profile_dir, download_dir, upload_dir):
         from mi_browser_driver import CloudBrowserDriver
+        proxy = takeover.proxy_config(domains)
+        if proxy:
+            logger.info("Navegador em nuvem via %s",
+                        takeover.proxy_describe(domains))
         return CloudBrowserDriver(
             allowed_domains=domains, profile_dir=profile_dir,
-            download_dir=download_dir, upload_dir=upload_dir, headless=True)
+            download_dir=download_dir, upload_dir=upload_dir, headless=True,
+            proxy=proxy)
 
     async def _model_decide(self, state: dict, tool_output: dict) -> Dict[str, Any]:
         """One model turn: observation in, structured action out.
@@ -307,32 +314,76 @@ class CloudWorker:
         return False
 
     async def _wait_user(self, run: dict, task: dict, message: str,
-                         deadline: float) -> bool:
-        """Wait for 'já entrei, continuar' with the cloud page alive."""
+                         deadline: float, driver=None,
+                         session_saved: bool = False) -> bool:
+        """Wait for 'já entrei, continuar' with the cloud page alive.
+
+        Takeover estilo Manus: com driver, o dono pode assumir a janela
+        ao vivo (frames + clique/digitação) pelo token curto emitido
+        pelo backend; eventos são aplicados e apagados na hora, sem
+        conteúdo em log/modelo. Sem opt-in, a sessão não fica guardada
+        além da tarefa e a tela avisa.
+        """
         wait = min(login_wait_seconds(), self.approval_timeout_seconds
                    if self.approval_timeout_seconds else login_wait_seconds())
-        await self._log(task["id"], message, kind="approval",
-                        fields={"status": "waiting_user",
-                                "pause_reason": "ask_user",
-                                "summary": message,
-                                "resume_requested": False})
+        fields = {"status": "waiting_user", "pause_reason": "ask_user",
+                  "summary": message, "resume_requested": False,
+                  "takeover_available": driver is not None,
+                  "takeover_session_saved": bool(session_saved),
+                  "takeover_active": False, "takeover_events": [],
+                  "takeover_frame": None}
+        await self._log(task["id"], message, kind="approval", fields=fields)
         current = await self.orchestrator.get_run(run["id"])
         if current["status"] == "running":
             await self.orchestrator.wait_user(run["id"], message)
         end = min(deadline, time.monotonic() + wait)
-        while time.monotonic() < end:
-            await asyncio.sleep(self.approval_poll_seconds)
-            fresh = await self._task(task["id"]) or {}
-            if fresh.get("cancel_requested"):
-                return False
-            if fresh.get("resume_requested"):
-                await self.tasks.update_one({"id": task["id"]}, {"$set": {
-                    "status": "running", "resume_requested": False}})
-                current = await self.orchestrator.get_run(run["id"])
-                if current["status"] == "waiting_user":
-                    await self.orchestrator.transition(run["id"], "running")
-                return True
-        return False
+        last_frame = 0.0
+        try:
+            while time.monotonic() < end:
+                await asyncio.sleep(0.5 if driver is not None
+                                    else self.approval_poll_seconds)
+                fresh = await self._task(task["id"]) or {}
+                if fresh.get("cancel_requested"):
+                    return False
+                if driver is not None and fresh.get("takeover_active"):
+                    events = fresh.get("takeover_events") or []
+                    if events:
+                        # Apaga antes de aplicar: o que foi digitado não
+                        # fica guardado nem vai para log/modelo.
+                        await self.tasks.update_one(
+                            {"id": task["id"]},
+                            {"$set": {"takeover_events": []}})
+                        for event in events[:20]:
+                            valid = takeover.validate_event(event)
+                            if valid:
+                                await asyncio.to_thread(
+                                    driver.apply_takeover_event, valid)
+                    if time.monotonic() - last_frame >= 0.7:
+                        last_frame = time.monotonic()
+                        frame = await asyncio.to_thread(
+                            driver.takeover_frame)
+                        if frame:
+                            await self.tasks.update_one(
+                                {"id": task["id"]},
+                                {"$set": {"takeover_frame": frame,
+                                          "updated_at": _iso()}})
+                if fresh.get("resume_requested"):
+                    await self.tasks.update_one({"id": task["id"]}, {"$set": {
+                        "status": "running", "resume_requested": False,
+                        "takeover_available": False,
+                        "takeover_active": False, "takeover_events": [],
+                        "takeover_frame": None,
+                        "takeover_token_hash": None}})
+                    current = await self.orchestrator.get_run(run["id"])
+                    if current["status"] == "waiting_user":
+                        await self.orchestrator.transition(run["id"], "running")
+                    return True
+            return False
+        finally:
+            await self.tasks.update_one({"id": task["id"]}, {"$set": {
+                "takeover_available": False, "takeover_active": False,
+                "takeover_events": [], "takeover_frame": None,
+                "takeover_token_hash": None}})
 
     async def _vault_credentials(self, payload: dict):
         """(cofre_ligado, credenciais públicas) — API ou Mongo direto."""
@@ -695,7 +746,7 @@ class CloudWorker:
             driver = await asyncio.to_thread(
                 self.driver_factory, domains=domains, profile_dir=profile_dir,
                 download_dir=download_dir, upload_dir=upload_dir)
-            await self._drive(run, task, driver, domains)
+            await self._drive(run, task, driver, domains, opt_in=opt_in)
         except Exception as exc:  # never leave a run hanging
             logger.exception("Falha no worker em nuvem")
             await self._finish(run, task, "error",
@@ -727,7 +778,7 @@ class CloudWorker:
                 (upload_dir / mi_artifacts.safe_file_name(meta["file_name"])
                  ).write_bytes(data)
 
-    async def _drive(self, run: dict, task: dict, driver, domains: List[str]):
+    async def _drive(self, run: dict, task: dict, driver, domains: List[str], opt_in: bool = False):
         from mi_browser_driver import detect_human_gate
         max_steps = int((run.get("budget") or {}).get("max_steps") or 60)
         deadline = time.monotonic() + mi_cloud.session_timeout_seconds()
@@ -772,7 +823,8 @@ class CloudWorker:
                     return
                 blocked = mi_cloud.detect_cloud_block(observation, domains)
                 if blocked:
-                    await self._reroute_blocked(run, fresh_task, blocked)
+                    await self._reroute_blocked(run, fresh_task, blocked,
+                                                observation, domains)
                     return
                 fields = browser_tools.login_fields(observation)
                 if fields:
@@ -787,16 +839,35 @@ class CloudWorker:
                         await self._finish(run, task, "cancelled",
                                            "Tarefa cancelada pelo usuário.")
                         return
-                    # No usable credential / denied / already attempted:
-                    # the cloud browser is headless, so manual login must
-                    # happen on the local PC or a persistent profile.
-                    await self._finish(
-                        run, task, "paused",
-                        "A página pede login/senha e não foi possível usar "
-                        "o cofre (sem credencial, cofre desligado, negado "
-                        "ou já tentado). Faça login pelo computador local "
-                        "(janela aberta) ou cadastre a credencial no cofre "
-                        "e retome a tarefa.")
+                    # Sem credencial utilizável: o dono assume a janela
+                    # em nuvem ao vivo (takeover), entra e a MI retoma
+                    # na mesma janela; com opt-in a sessão fica salva.
+                    resumed = await self._wait_user(
+                        run, task,
+                        "A página pede login/senha. Toque em 'Assumir "
+                        "navegador' para entrar direto na janela da MI "
+                        "em nuvem e depois em 'Já entrei, continuar'. "
+                        + ("A sessão fica salva no seu perfil autorizado."
+                           if opt_in else
+                           "Sem autorização de sessão, o login vale só "
+                           "para esta tarefa e nada fica guardado."),
+                        deadline, driver=driver, session_saved=opt_in)
+                    if resumed:
+                        action_result = {
+                            "ok": True, "action": "user_login",
+                            "message": "Usuário entrou assumindo o "
+                                       "navegador; verifique a página."}
+                        continue
+                    fresh = await self._task(task["id"]) or {}
+                    if fresh.get("cancel_requested"):
+                        await self._finish(run, task, "cancelled",
+                                           "Tarefa cancelada pelo usuário.")
+                    else:
+                        await self._finish(
+                            run, task, "paused",
+                            "Login não concluído no tempo de espera; "
+                            "retome a tarefa para tentar de novo "
+                            "(assumindo o navegador em nuvem ou pelo PC).")
                     return
                 switch = await self._account_switch(
                     run, fresh_task, driver, observation, switch_attempts)
@@ -816,7 +887,24 @@ class CloudWorker:
                         if browser_tools.has_password_field(observation)
                         else None)
                 if gate:
-                    await self._finish(run, task, "paused", gate)
+                    resumed = await self._wait_user(
+                        run, task,
+                        gate + " Toque em 'Assumir navegador' para "
+                        "concluir direto na janela da MI em nuvem e "
+                        "depois em 'Já entrei, continuar'.",
+                        deadline, driver=driver, session_saved=opt_in)
+                    if resumed:
+                        action_result = {
+                            "ok": True, "action": "user_intervention",
+                            "message": "Usuário concluiu a verificação; "
+                                       "verifique a página atual."}
+                        continue
+                    fresh = await self._task(task["id"]) or {}
+                    if fresh.get("cancel_requested"):
+                        await self._finish(run, task, "cancelled",
+                                           "Tarefa cancelada pelo usuário.")
+                    else:
+                        await self._finish(run, task, "paused", gate)
                     return
             diff = browser_tools.observation_diff(previous_observation, observation)
             previous_observation = observation
@@ -870,16 +958,20 @@ class CloudWorker:
                     await self._reroute_blocked(
                         run, fresh_task,
                         mi_cloud.detect_cloud_block(
-                            {"http_status": 403}, domains))
+                            {"http_status": 403}, domains),
+                        {"http_status": 403, "url": page_url,
+                         "title": "", "text": question, "elements": []},
+                        domains)
                     return
                 # Keep the cloud page alive waiting for continue; on
                 # resume the model answers this same ask_user call with a
                 # fresh observation. Timeout pauses with a clear message.
                 resumed = await self._wait_user(
                     run, task,
-                    question[:500] + " Clique em 'Já entrei, continuar' "
-                    "para retomar na mesma sessão em nuvem.",
-                    deadline)
+                    question[:500] + " Você pode assumir o navegador "
+                    "em nuvem ao vivo e depois clicar em 'Já entrei, "
+                    "continuar' para retomar na mesma sessão.",
+                    deadline, driver=driver, session_saved=opt_in)
                 if resumed:
                     action_result = {
                         "ok": True, "action": "user_intervention",
@@ -926,6 +1018,15 @@ class CloudWorker:
                         retryable=True)
                     continue
             result = await asyncio.to_thread(driver.execute_hybrid, action)
+            if not result.get("ok") and takeover.proxy_applies(domains) and \
+                    takeover.is_proxy_failure(
+                        str(result.get("message") or "")):
+                await self._reroute_blocked(
+                    run, fresh_task,
+                    "O proxy de saída configurado para este site "
+                    "falhou; reencaminhando ao seu PC com o diagnóstico.",
+                    observation, domains)
+                return
             if result.get("download", {}).get("path"):
                 result = await self._register_download(run, task, result)
             screenshot = result.pop("screenshot_b64", None)
@@ -956,22 +1057,57 @@ class CloudWorker:
               "repetir etapas.")
 
     async def _reroute_blocked(self, run: dict, task: dict,
-                               reason: str):
-        """403/WAF: reencaminha ao PC e encerra a perna da nuvem."""
+                               reason: str, observation: dict = None,
+                               domains: List[str] = None):
+        """403/WAF: diagnostica a causa, reencaminha ao PC e encerra.
+
+        O diagnóstico (status, URL final, cabeçalhos de WAF, trecho
+        sanitizado, sinais de login/CAPTCHA, IP de saída, região e
+        sonda comparativa do backend) vai no cartão/log e fica
+        gravado na tarefa — sem cookie, token ou conteúdo de conta.
+        """
+        diagnosis = None
+        try:
+            obs = observation or {}
+            backend_probe = None
+            if self.api_client is not None and obs.get("url"):
+                try:
+                    probed = await self.api_client.post(
+                        "/mi/cloud-worker/probe-url",
+                        {"url": obs.get("final_url") or obs.get("url"),
+                         "domains": domains or task.get("domains") or []})
+                    backend_probe = (probed or {}).get("probe")
+                except Exception:
+                    logger.exception("Sonda comparativa do backend falhou")
+            diagnosis = block_diag.build_diagnosis(
+                obs, egress_ip=await block_diag.fetch_egress_ip(),
+                backend_probe=backend_probe)
+            logger.info("Bloqueio na nuvem diagnosticado: %s",
+                        block_diag.format_diagnosis(diagnosis))
+            await self.tasks.update_one(
+                {"id": task["id"]},
+                {"$set": {"block_diagnosis": diagnosis,
+                          "updated_at": _iso()}})
+        except Exception:
+            logger.exception("Falha ao diagnosticar bloqueio na nuvem")
         try:
             if self.api_client is not None:
                 result = await self.api_client.post(
                     "/mi/cloud-worker/reroute-local",
                     {"task_id": task["id"], "reason": reason,
+                     "diagnosis": diagnosis,
                      "op_id": f"reroute:{task['id']}"})
             else:
                 fresh = await self._task(task["id"]) or task
                 result = await mi_cloud.reroute_to_local(
-                    self.mongo_db, fresh, reason)
+                    self.mongo_db, fresh, reason, diagnosis)
             message = result.get("message") or reason
         except Exception:
             logger.exception("Falha ao reencaminhar tarefa bloqueada")
-            message = (reason + " Não consegui reencaminhar ao seu PC "
+            diag_text = (" " + block_diag.format_diagnosis(diagnosis)
+                         if diagnosis else "")
+            message = (reason + diag_text
+                       + " Não consegui reencaminhar ao seu PC "
                        "agora; a tarefa pausou com o progresso salvo. "
                        "Peça de novo para executar no PC ou, para "
                        "listar/comparar OS Hisense/HQ, peça a "
