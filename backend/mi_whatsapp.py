@@ -913,6 +913,82 @@ def _approved_hash_block(action: Dict[str, Any],
         "submit), sem alterar nada.")
 
 
+
+# --- Conversa aberta: conferir destinatário e bloqueio -------------------
+_AUTOMATION_BLOCK_RE = re.compile(
+    r"(automated|automation|automacao|automatizado|rob[oô]|bot\b|"
+    r"spam|temporariamente (bloqueado|restrito)|temporarily (blocked|restricted)|"
+    r"conta (foi )?(restrita|bloqueada|banida)|account (restricted|blocked|banned)|"
+    r"viol(a|ou) (nossos|os) termos|violat(es|ed) our terms|"
+    r"atividade (suspeita|incomum)|suspicious activity|unusual activity)",
+    re.IGNORECASE)
+
+
+def automation_block(observation):
+    """Bloqueio de automação nomeado, ou None. Nunca promete contorno."""
+    identity = _identity(observation or {})
+    if not _AUTOMATION_BLOCK_RE.search(identity):
+        return None
+    return {
+        "code": "whatsapp_automation_blocked",
+        "message": ("O WhatsApp bloqueou/restringiu o envio nesta "
+                    "sessão, provavelmente por detectar automação. "
+                    "Nada foi enviado. Próxima ação: abra o WhatsApp "
+                    "Web manualmente nesta janela, confira se a conta "
+                    "está liberada e tente de novo mais tarde, um "
+                    "envio por vez. A MI não contorna esse bloqueio."),
+        "retryable": False,
+    }
+
+
+def current_chat_name(observation):
+    """Nome da conversa aberta (cabeçalho estruturado), ou ''."""
+    observation = observation or {}
+    for key in ("current_chat", "current_conversation",
+                "conversa_atual", "chat", "whatsapp"):
+        current = observation.get(key)
+        if isinstance(current, dict):
+            name = str(current.get("name") or current.get("title")
+                       or "").strip()
+            if name:
+                return name
+    if observation.get("current_chat_name"):
+        return str(observation["current_chat_name"]).strip()
+    return ""
+
+
+def recipient_matches_open_chat(observation, spec):
+    """True/False/None: conversa aberta é do destinatário do spec?
+
+    None = não dá para afirmar (sem cabeçalho estruturado ou spec sem
+    contato); quem chama decide. False nunca digita/envia.
+    """
+    spec = spec or {}
+    wanted = str(spec.get("contact") or "").strip()
+    phone = re.sub(r"\D", "", str(spec.get("phone") or ""))
+    open_name = current_chat_name(observation)
+    if not open_name or (not wanted and not phone):
+        return None
+    if wanted and _match_score({"name": open_name}, wanted) >= 72.0:
+        return True
+    open_digits = re.sub(r"\D", "", open_name)
+    if phone and open_digits and phone[-8:] == open_digits[-8:]:
+        return True
+    return False
+
+
+def _recipient_block(observation, spec):
+    if recipient_matches_open_chat(observation, spec) is not False:
+        return None
+    wanted = recipient_label(spec)
+    return _guard_error(
+        "whatsapp_wrong_conversation",
+        f"A conversa aberta é '{current_chat_name(observation)}', "
+        f"não '{wanted}'. Não digite nem envie: abra a conversa de "
+        f"{wanted} com browser_open_whatsapp_chat e confira o "
+        "cabeçalho antes de escrever.")
+
+
 def action_guard(action: Dict[str, Any], observation: Dict[str, Any],
                  spec: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """Decide se uma ação do modelo no WhatsApp precisa de aprovação.
@@ -925,6 +1001,20 @@ def action_guard(action: Dict[str, Any], observation: Dict[str, Any],
     kind = action.get("action")
     ref = str(action.get("ref") or "")
     compose = compose_ref(observation)
+    if kind in ("type", "press", "click", "upload"):
+        blocked = automation_block(observation)
+        if blocked and (is_send_action(action, observation)
+                        or (kind == "type" and compose and ref == compose)):
+            return {"error": {"ok": False, "error": blocked}}
+        if spec.get("action") == "enviar" and (
+                is_send_action(action, observation)
+                or (kind == "type" and compose and ref == compose)):
+            # Grupo sem confirmação tem guarda própria logo abaixo;
+            # ela nomeia o problema certo antes do destinatário.
+            if not _group_block(observation, spec):
+                wrong = _recipient_block(observation, spec)
+                if wrong:
+                    return wrong
     if kind == "type" and compose and ref == compose:
         typed = str(action.get("text") or "")
         expected = str(spec.get("text") or "")

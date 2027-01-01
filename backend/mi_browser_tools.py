@@ -198,6 +198,12 @@ Regras:
   browser_screenshot para enxergar a tela.
 - Não repita a mesma ação no mesmo estado; se algo não mudou, mude de
   estratégia ou peça ajuda com browser_ask_user.
+- Ciclo obrigatório: observar (snapshot estruturado) → agir uma vez →
+  conferir o resultado na observação seguinte. Clique sem conferência
+  não é sucesso. No WhatsApp, abra a conversa com
+  browser_open_whatsapp_chat e só leia/digite com o cabeçalho
+  conferindo com o destinatário; se o WhatsApp bloquear o envio,
+  pare e relate o bloqueio, sem tentar contornar.
 - A tarefa já foi dividida em etapas pela MI. Trabalhe só na etapa atual
   indicada no contexto; ao concluí-la, chame browser_stage_done com o
   resumo e os dados/evidências coletados (ex.: linhas de cada página de
@@ -258,6 +264,13 @@ def browser_tools() -> List[Dict[str, Any]]:
               {"operation": {"type": "string", "enum": ["list", "switch", "close"]},
                "index": {"type": "integer"}}, ["operation"]),
         _tool("browser_screenshot", "Capturar screenshot quando a estrutura não basta.", {}),
+        _tool("browser_open_whatsapp_chat",
+              "WhatsApp Web: abrir a conversa do contato pelo nome/telefone "
+              "e conferir o cabeçalho. Use em vez de clicar na lista: "
+              "localiza tolerando acento/grafia, clica, espera e só "
+              "retorna sucesso com a conversa certa aberta.",
+              {"contact": {"type": "string"},
+               "phone": {"type": "string"}}, ["contact"]),
         _tool("browser_ask_user", "Pausar e pedir intervenção humana (login, MFA, CAPTCHA, dúvida).",
               {"question": {"type": "string"}}, ["question"]),
         _tool("browser_stage_done",
@@ -288,6 +301,7 @@ TOOL_TO_ACTION = {
     "browser_upload": "upload",
     "browser_tabs": "tabs",
     "browser_screenshot": "screenshot",
+    "browser_open_whatsapp_chat": "whatsapp_open_chat",
     "browser_ask_user": "ask_user",
     "browser_stage_done": "stage_done",
     "browser_finish": "finish",
@@ -346,6 +360,11 @@ def compact_observation(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     # para a guarda bloquear envio em grupo sem confirmação do usuário.
     if raw.get("is_group"):
         observation["is_group"] = True
+    current = raw.get("current_chat")
+    if isinstance(current, dict) and current.get("name"):
+        observation["current_chat"] = {
+            "name": str(current["name"])[:160],
+            "is_group": bool(current.get("is_group"))}
     if isinstance(raw.get("http_status"), int):
         observation["http_status"] = raw["http_status"]
     # Diagnóstico de 403/WAF: cabeçalhos só da allowlist fechada e URL

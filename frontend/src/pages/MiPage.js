@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
 import axios from 'axios';
 import { toast } from 'sonner';
-import { Plus, Send, Trash2, MessageSquare, Loader2, Sparkles, Paperclip, X, FileText, Check, Brain, Camera, Download, AlertCircle, Mic, Volume2, KeyRound, Eye, EyeOff, Pencil, LogIn, MessageCircle, Bell, BellRing, Pause, Play, RefreshCw, SlidersHorizontal, PanelLeft, Clock, Cloud, Pin, ChevronDown, ChevronUp, CheckCheck } from 'lucide-react';
+import { Plus, Send, Trash2, MessageSquare, Loader2, Sparkles, Paperclip, X, FileText, Check, Brain, Camera, Download, AlertCircle, Mic, Volume2, KeyRound, Eye, EyeOff, Pencil, LogIn, MessageCircle, Bell, BellRing, Pause, Play, RefreshCw, SlidersHorizontal, PanelLeft, Clock, Cloud, Pin, ChevronDown, ChevronUp, CheckCheck, Activity } from 'lucide-react';
 import DashboardLayout from '../components/DashboardLayout';
 import SyncProgress from '../components/SyncProgress';
 import { useAuth } from '../context/AuthContext';
@@ -1632,6 +1632,67 @@ const CloudSessionSection = ({ auth }) => {
   );
 };
 
+
+// --- Saúde do sistema (admin): estado, métricas e próxima ação -----------
+const HealthSection = ({ auth }) => {
+  const [panel, setPanel] = useState(null);
+  const [error, setError] = useState('');
+  const load = useCallback(async () => {
+    try {
+      const res = await axios.get(`${API}/mi/health`, auth());
+      setPanel(res.data); setError('');
+    } catch (e) {
+      setError(e?.response?.data?.detail || 'Não consegui carregar a saúde do sistema.');
+    }
+  }, [auth]);
+  useEffect(() => { load(); }, [load]);
+  const dot = (state) => state === 'ok' ? 'bg-green-500'
+    : state === 'down' ? 'bg-red-500' : 'bg-amber-500';
+  const when = (value) => value
+    ? new Date(value).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+    : 'sem registro ainda';
+  const m = panel?.metrics || {};
+  return (
+    <div className="space-y-2" data-testid="mi-health-panel">
+      {!panel && !error && <p className="text-[11px] text-gray-500">Consultando…</p>}
+      {error && <p className="text-[11px] text-red-700">{error}</p>}
+      {panel && (
+        <>
+          <div className="grid grid-cols-2 gap-1 text-[11px]" data-testid="mi-health-metrics">
+            <span>Tarefas hoje: <strong>{m.tasks_today_label || 'sem registro ainda'}</strong></span>
+            <span>Sucesso: <strong>{m.success_rate == null ? 'sem registro ainda' : `${m.success_rate}%`}</strong></span>
+            <span>Resposta média: <strong>{m.avg_response_ms == null ? 'sem registro ainda' : `${(m.avg_response_ms / 1000).toFixed(1)}s`}</strong></span>
+            <span>Custo do dia: <strong>{m.cost_label || 'sem registro ainda'}</strong></span>
+          </div>
+          <ul className="space-y-1.5">
+            {(panel.items || []).map(item => (
+              <li key={item.key} className="rounded-md border border-gray-100 px-2 py-1.5"
+                data-testid={`mi-health-${item.key}`}>
+                <div className="flex items-center gap-1.5 text-[11px]">
+                  <span className={`h-2 w-2 shrink-0 rounded-full ${dot(item.state)}`} />
+                  <strong className="text-gray-800">{item.label}</strong>
+                  <span className="ml-auto text-gray-500">{item.state_label}</span>
+                </div>
+                <p className="mt-0.5 text-[11px] text-gray-600">{item.detail}</p>
+                <p className="text-[10px] text-gray-400">Último sinal/uso: {when(item.last_at)}</p>
+                {item.last_error && <p className="text-[10px] text-red-700">{item.last_error}</p>}
+                {item.next_action && <p className="text-[10px] text-amber-800">{item.next_action}</p>}
+              </li>
+            ))}
+          </ul>
+          {panel.build && !panel.build.proven && (
+            <p className="text-[10px] text-amber-800" data-testid="mi-health-build-instruction">
+              {panel.build.instruction}
+            </p>
+          )}
+        </>
+      )}
+      <button type="button" onClick={load} className="text-[10px] text-gray-500 hover:text-gray-800"
+        data-testid="mi-health-refresh-btn">Atualizar saúde</button>
+    </div>
+  );
+};
+
 // Painel de ferramentas: recolhido por padrão, scroll interno quando
 // aberto; no celular é gaveta sobre o chat.
 const ToolsPanel = ({ auth, agentStatus, pairCode, bgTasks, tasksLimit,
@@ -1650,6 +1711,11 @@ const ToolsPanel = ({ auth, agentStatus, pairCode, bgTasks, tasksLimit,
       </button>
     </div>
     <div className="flex-1 min-h-0 space-y-3 overflow-y-auto p-3" data-testid="mi-tools-scroll">
+      <ToolsSection title="Saúde do sistema" testId="mi-tools-section-health"
+        icon={<Activity size={14} style={{ color: NAVY }} />}>
+        <HealthSection auth={auth} />
+      </ToolsSection>
+
       <ToolsSection title="Tarefas" testId="mi-tools-section-tasks"
         icon={<Clock size={14} style={{ color: NAVY }} />} defaultOpen>
         <BackgroundTasksSection auth={auth} tasks={bgTasks} limit={tasksLimit}
@@ -2339,7 +2405,7 @@ export default function MiPage() {
     }
     setRuns(prev => ({ ...prev, [requestId]: {
       id: requestId, conversationId: convId, title: msg.slice(0, 80),
-      confirmation: '', streamText: '', status: 'running',
+      confirmation: '', streamText: '', status: 'running', kind: 'simple',
       queue_position: 0, executor: null, error: null,
       progress: { id: requestId, status: 'running', events: [] },
     } }));
@@ -2440,10 +2506,13 @@ export default function MiPage() {
         if (!dataLine) continue;
         const data = JSON.parse(dataLine.slice(5).trim());
         const event = eventLine ? eventLine.slice(6).trim() : '';
-        if (event === 'task.confirmation') {
+        if (event === 'run.presentation') {
+          updateRun(requestId, { kind: data.kind || 'simple' });
+        }
+        else if (event === 'task.confirmation') {
           // Primeiro texto visível: confirmação de entendimento, antes
           // de qualquer ferramenta. Entra no histórico na hora.
-          updateRun(requestId, { title: data.title || undefined,
+          updateRun(requestId, { title: data.title || undefined, kind: 'task',
             confirmation: data.text || '', status: data.status || 'running',
             queue_position: data.queue_position || 0,
             executor: data.executor || null });
@@ -2474,7 +2543,7 @@ export default function MiPage() {
         }
         else if (event === 'status' || event === 'tool.started' || event === 'tool.finished') {
           const label = data.label || (event === 'tool.started' ? `Consultando ${data.name || 'o sistema'}…` : null);
-          if (label) updateRun(requestId, run => ({
+          if (label) updateRun(requestId, run => (run.kind !== 'task' ? run : {
             queue_position: data.queue_position ?? run.queue_position,
             executor: data.executor ?? run.executor,
             progress: { ...(run.progress || {}), id: requestId,
@@ -2579,6 +2648,7 @@ export default function MiPage() {
                     data-testid={`mi-run-card-${run.id}`}>
                     <MiAvatar size={32} status={VOICE_STATUS.THINKING} />
                     <div className="max-w-[80%] rounded-2xl px-4 py-3 bg-white border border-gray-200 rounded-bl-sm text-gray-800">
+                      {run.kind === 'task' && (<>
                       <p className="text-xs font-semibold text-gray-800"
                         data-testid={`mi-run-title-${run.id}`}>{run.title}</p>
                       <p className="text-[11px] text-gray-500"
@@ -2588,6 +2658,7 @@ export default function MiPage() {
                           executor: run.executor,
                           label: run.progress?.label })}
                       </p>
+                      </>)}
                       {run.streamText ? <MessageBody content={run.streamText} /> : (
                         <p className="flex items-center gap-2 text-sm text-gray-500">
                           <Loader2 size={15} className="animate-spin" style={{ color: RED }} />
@@ -2603,12 +2674,15 @@ export default function MiPage() {
                       {run.error && (
                         <p className="mt-1 text-xs text-red-600">{run.error}</p>
                       )}
-                      {run.progress?.events?.length > 0 && (
+                      {run.kind === 'task' && run.progress?.events?.length > 0 && (
                         <ProgressTimeline progress={run.progress} compact collapsed />
                       )}
+                      {run.kind === 'task' && (
                       <p className="mt-2 text-[11px] text-gray-500" data-testid="mi-background-note">
                         Pode fechar a tela ou mandar outra mensagem: continua em segundo plano e avisa no chat e por notificação.
                       </p>
+                      )}
+                      {run.kind === 'task' && (
                       <div className="mt-1 flex flex-wrap gap-2">
                         {run.status === 'running' || run.status === 'queued' ? (
                           <button type="button" onClick={() => pauseChatTask(run.id)}
@@ -2630,6 +2704,7 @@ export default function MiPage() {
                             data-testid={`mi-run-close-${run.id}`}>Fechar</button>
                         )}
                       </div>
+                      )}
                     </div>
                   </div>
                 ))}

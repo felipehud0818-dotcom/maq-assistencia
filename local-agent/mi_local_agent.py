@@ -31,7 +31,7 @@ try:
 except ImportError:  # pacote .zip antigo sem o módulo: segue sem auto-update
     agent_update = None
 
-AGENT_VERSION = "2.5.0"
+AGENT_VERSION = "2.6.0"
 CAPABILITIES = {
     "hybrid": True, "structured_snapshot": True, "downloads": True,
     "uploads": True, "tabs": True, "screenshot": True,
@@ -39,6 +39,7 @@ CAPABILITIES = {
     "login_wait": True, "login_session": True, "vault_fill": True,
     "persistent_browser": True, "task_checkpoint": True,
     "whatsapp_web": True, "whatsapp_monitor": True,
+    "whatsapp_open_chat": True, "action_verification": True,
 }
 LOGIN_WAIT_MESSAGE = (
     "Faça login na janela aberta do navegador e clique em "
@@ -707,6 +708,11 @@ class BrowserDriver:
             for i, p in enumerate(self.context.pages)
         ]
         data["dialogs"] = list(getattr(self, "_dialogs", []))[-5:]
+        if host_of(data.get("url") or "") == "web.whatsapp.com":
+            current = self.whatsapp_current_chat()
+            if current:
+                data["current_chat"] = current
+                data["is_group"] = bool(current.get("is_group"))
         return data
 
     def _locator(self, ref: str):
@@ -741,6 +747,10 @@ class BrowserDriver:
                 self.page.goto(url, wait_until="domcontentloaded", timeout=30000)
             elif kind == "snapshot":
                 pass
+            elif kind == "whatsapp_open_chat":
+                return self.whatsapp_open_chat(
+                    str(action.get("contact") or ""),
+                    str(action.get("phone") or ""))
             elif kind == "click":
                 self._locator(str(action["ref"])).click(timeout=10000)
                 self.page.wait_for_load_state("domcontentloaded", timeout=10000)
@@ -852,7 +862,8 @@ class BrowserDriver:
             else:
                 return _hybrid_error("unknown_action", f"Ação desconhecida: {kind}")
             self.validate_page()
-            return {"ok": True, "action": kind, "url": self.page.url}
+            return {"ok": True, "action": kind, "url": self.page.url,
+                    "verified": self._verify_action(kind, action)}
         except PermissionError as exc:
             return _hybrid_error("policy_blocked", str(exc))
         except LookupError as exc:
@@ -917,6 +928,166 @@ class BrowserDriver:
         return {"url": url, "has_password": has_password,
                 "closed": self.is_closed()}
 
+
+    def _verify_action(self, kind, action):
+        """Conferência pós-ação (observar→agir→conferir)."""
+        try:
+            if kind == "type" and not action.get("submit"):
+                value = self._locator(str(action["ref"])).input_value(timeout=2000)
+                return {"checked": "field_value",
+                        "ok": value == str(action.get("text") or "")}
+            if kind in ("click", "open", "press"):
+                return {"checked": "page_ready", "url": self.page.url}
+        except Exception:
+            return {"checked": "field_value", "ok": False}
+        return {"checked": "none", "ok": True}
+
+    def whatsapp_current_chat(self):
+        """Conversa aberta pelo cabeçalho #main (nome + grupo)."""
+        try:
+            return self.page.evaluate(
+                "() => { const h = document.querySelector('#main header');"
+                " if (!h) return null;"
+                " const t = h.querySelector('span[title]');"
+                " const name = t ? (t.getAttribute('title') || '').trim() : '';"
+                " if (!name) return null;"
+                " return {name, is_group: /participantes|participants/i"
+                ".test(h.innerText || '')}; }")
+        except Exception:
+            return None
+
+    @staticmethod
+    def _fold_name(text):
+        import unicodedata as _ud
+        return "".join(c for c in _ud.normalize(
+            "NFKD", str(text or "").lower()) if not _ud.combining(c)).strip()
+
+    def _whatsapp_wait_open(self, contact, phone, timeout_ms=8000):
+        """Espera a conversa certa abrir; retorna current_chat ou None."""
+        import difflib as _dl
+        deadline = time.time() + timeout_ms / 1000
+        wanted = self._fold_name(contact)
+        digits = re.sub(r"\D", "", phone or "")
+        while time.time() < deadline:
+            current = self.whatsapp_current_chat()
+            if current and current.get("name"):
+                opened = self._fold_name(current["name"])
+                opened_digits = re.sub(r"\D", "", current["name"])
+                if wanted and (opened == wanted or wanted in opened
+                               or _dl.SequenceMatcher(
+                                   None, wanted, opened).ratio() >= 0.82):
+                    return current
+                if digits and opened_digits and \
+                        digits[-8:] == opened_digits[-8:]:
+                    return current
+            self.page.wait_for_timeout(400)
+        return None
+
+    def whatsapp_open_chat(self, contact, phone=""):
+        """Abre a conversa pelo nome/telefone e confere o cabeçalho.
+
+        Rota 1: linha da lista (tolerante a acento/grafia). Rota 2:
+        busca do WhatsApp + Enter/clique no resultado. Só retorna ok
+        com a conversa certa aberta; senão erro nomeado, sem digitar.
+        """
+        if host_of(self.current_url) != "web.whatsapp.com":
+            self.page.goto(WHATSAPP_URL, wait_until="domcontentloaded",
+                           timeout=30000)
+        state = self.whatsapp_state()
+        if state != "connected":
+            return _hybrid_error(
+                "whatsapp_not_connected",
+                "WhatsApp Web não está conectado nesta janela "
+                f"(estado: {state}). Escaneie o QR code e tente de novo.",
+                retryable=True)
+        current = self._whatsapp_wait_open(contact, phone, 1200)
+        if current:
+            return {"ok": True, "action": "whatsapp_open_chat",
+                    "current_chat": current, "verified": True}
+        # Espera a lista de conversas ficar pronta.
+        try:
+            self.page.wait_for_selector(
+                '#pane-side [role="listitem"], #pane-side [role="row"], '
+                '[data-testid="cell-frame-container"]', timeout=10000)
+        except Exception:
+            pass
+        rows = []
+        try:
+            rows = self.page.evaluate(
+                "() => Array.from(document.querySelectorAll("
+                "'#pane-side [role=\"listitem\"], #pane-side [role=\"row\"], '"
+                "+ '[data-testid=\"cell-frame-container\"]'))"
+                ".map((row, i) => { row.setAttribute('data-mi-wa-row', i);"
+                " const t = row.querySelector('span[title]');"
+                " return {index: i, name: t ? "
+                "(t.getAttribute('title') || '').trim() : ''}; })"
+                ".filter(r => r.name)") or []
+        except Exception:
+            rows = []
+        import difflib as _dl
+        wanted = self._fold_name(contact)
+        digits = re.sub(r"\D", "", phone or "")
+        scored = []
+        for row in rows:
+            name = self._fold_name(row.get("name"))
+            score = _dl.SequenceMatcher(None, wanted, name).ratio() \
+                if wanted else 0
+            if wanted and (name == wanted or wanted in name):
+                score = max(score, 0.95)
+            row_digits = re.sub(r"\D", "", str(row.get("name") or ""))
+            if digits and row_digits and digits[-8:] == row_digits[-8:]:
+                score = 1.0
+            if score >= 0.72:
+                scored.append((score, row))
+        scored.sort(key=lambda item: item[0], reverse=True)
+        if len(scored) > 1 and scored[0][0] - scored[1][0] < 0.04:
+            names = ", ".join(str(r.get("name")) for _s, r in scored[:4])
+            return _hybrid_error(
+                "whatsapp_contact_ambiguous",
+                f"Mais de uma conversa parecida com '{contact}': {names}. "
+                "Pergunte ao usuário qual é a certa; não clique no escuro.",
+                retryable=False)
+        if scored:
+            index = scored[0][1]["index"]
+            try:
+                self.page.locator(
+                    f'[data-mi-wa-row="{index}"]').first.click(timeout=8000)
+            except Exception:
+                pass
+            current = self._whatsapp_wait_open(contact, phone)
+            if current:
+                return {"ok": True, "action": "whatsapp_open_chat",
+                        "current_chat": current, "verified": True}
+        # Rota alternativa legítima: busca interna + primeiro resultado.
+        try:
+            search = self.page.locator(
+                '#side [contenteditable="true"], '
+                '[data-testid="chat-list-search"] [contenteditable="true"], '
+                'div[title="Caixa de texto de pesquisa"], '
+                'div[title="Search input textbox"]').first
+            search.click(timeout=5000)
+            self.page.keyboard.press("Control+A")
+            self.page.keyboard.insert_text(contact or phone)
+            self.page.wait_for_timeout(1200)
+            result = self.page.locator(
+                '#pane-side [role="listitem"], #pane-side [role="row"], '
+                '[data-testid="cell-frame-container"]').first
+            result.click(timeout=5000)
+        except Exception:
+            pass
+        current = self._whatsapp_wait_open(contact, phone)
+        if current:
+            return {"ok": True, "action": "whatsapp_open_chat",
+                    "current_chat": current, "verified": True}
+        opened = self.whatsapp_current_chat() or {}
+        return _hybrid_error(
+            "whatsapp_chat_not_opened",
+            f"Não consegui abrir a conversa de '{contact or phone}' "
+            "no WhatsApp Web (a lista foi tentada e a busca também; "
+            f"conversa aberta agora: '{opened.get('name') or 'nenhuma'}'). "
+            "Nada foi digitado nem enviado. Confira se o contato "
+            "existe nesta conta e tente de novo.",
+            retryable=True)
 
     def whatsapp_state(self) -> str:
         # Estado local da sessão do WhatsApp (nunca vai ao modelo):

@@ -539,6 +539,13 @@ async def api_health():
 
 def _git_version_info():
     """Commit/branch from deploy env or the local .git directory. No secrets."""
+    try:
+        import mi_health as _health
+        _marker = _health.build_marker()
+        if _marker.get("proven"):
+            return _marker["commit"], _marker.get("branch") or "unknown"
+    except Exception:
+        pass
     commit = (os.environ.get("GIT_COMMIT_SHA")
               or os.environ.get("RAILWAY_GIT_COMMIT_SHA")
               or os.environ.get("VERCEL_GIT_COMMIT_SHA")
@@ -577,6 +584,12 @@ def _git_version_info():
 @api_router.get("/version")
 async def api_version():
     commit, branch = _git_version_info()
+    try:
+        import mi_health as _health
+        _build_marker = _health.build_marker()
+    except Exception:
+        _build_marker = {"source": None, "proven": False,
+                         "instruction": None}
     # Impressão digital segura da chave (hash curto + comprimento) para
     # comparar Emergent vs Railway sem expor o valor.
     try:
@@ -588,6 +601,9 @@ async def api_version():
         "service": "mastermaq-api",
         "commit": commit,
         "branch": branch,
+        "build_commit_proven": bool(_build_marker.get("proven")),
+        "build_marker_source": _build_marker.get("source"),
+        "build_marker_instruction": _build_marker.get("instruction"),
         "mi_provider": "meta",
         "mi_model": (os.environ.get("META_MUSE_MODEL") or "muse-spark-1.3").strip(),
         # Modelo/base URL efetivos para conferir Emergent vs Railway;
@@ -2934,39 +2950,89 @@ async def get_laudo_history(os_number: str, _: dict = Depends(verify_token)):
 
 
 # Background sync task
-async def run_background_sync(sync_id: str, days: int = 30):
-    """Roda run_sync_manual.py --source hisense e --source hq simultaneamente (2 subprocessos)."""
+# Registro vivo dos subprocessos p/ Pausar/Continuar/Cancelar. O estado
+# durável (checkpoint, contagens, pausa) fica em mi_sync_progress +
+# sync_logs: se o backend reiniciar com a sync pausada, Continuar
+# retoma das fontes que faltam (concluída nunca repete; a fonte
+# interrompida reroda o período, que é idempotente por OS+fonte).
+_SYNC_PROCS = {}
+
+
+def _sync_signal(proc, sig):
+    """Sinal no grupo do subprocesso (Linux); False se não der."""
+    import signal as _signal
+    try:
+        os.killpg(os.getpgid(proc.pid), sig)
+        return True
+    except Exception:
+        try:
+            proc.send_signal(sig)
+            return True
+        except Exception:
+            return False
+
+
+async def run_background_sync(sync_id: str, days: int = 30,
+                              resume: bool = False):
+    """Mesmo caminho do terminal: run_sync_manual.py sequencial.
+
+    Hisense e depois HQ, um subprocesso por fonte, cwd=backend e
+    ambiente sem TELECONTROL_* herdado (o script relê backend/.env,
+    igual ao terminal). Antes eram 2 subprocessos em paralelo
+    herdando o ambiente do backend: login com credencial velha e
+    duas sessões simultâneas no mesmo portal.
+    """
     import re
+    import signal as _signal
     from dateutil.relativedelta import relativedelta
+    import mi_sync_progress as _sp
     try:
         end_date = datetime.now()
-        # Padrão (30): 1 mês antes de hoje; outros valores do seletor continuam em dias.
         start_date = end_date - (relativedelta(months=1) if days == 30 else timedelta(days=days))
-        
         start_str = start_date.strftime("%d/%m/%Y")
         end_str = end_date.strftime("%d/%m/%Y")
-        
-        total_synced = 0
-        total_updated = 0
-        all_errors = []
-        
-        import mi_sync_progress as _sp
-        progress = _sp.new_progress(sync_id, start_str, end_str)
+        progress = None
+        if resume:
+            progress = await mongo_db["mi_sync_progress"].find_one(
+                {"sync_id": sync_id}, {"_id": 0})
+        if not progress:
+            progress = _sp.new_progress(sync_id, start_str, end_str)
+        else:
+            start_str, end_str = progress["date_range"].split(" - ")
+        progress["status"] = "running"
+        progress["checkpoint"] = _sp.checkpoint(progress)
+
         async def _save_progress():
+            progress["checkpoint"] = _sp.checkpoint(progress)
             try:
                 await mongo_db["mi_sync_progress"].update_one(
                     {"sync_id": sync_id}, {"$set": progress}, upsert=True)
             except Exception as exc:
                 logger.warning(f"progresso sync nao gravado: {exc}")
         await _save_progress()
-        async def _run(source):
-            # Mesmo caminho do terminal, com logs ao vivo (sem buffer):
-            # cada linha vira etapa/contagem visivel na tela e no chat.
-            env = {**os.environ, "PYTHONUNBUFFERED": "1"}
+        await db.sync_logs.update_one(
+            {"id": sync_id}, {"$set": {"status": "running"}})
+
+        total_synced = sum(int((progress["sources"].get(src) or {}).get("new") or 0)
+                           for src in _sp.SOURCES)
+        total_updated = sum(int((progress["sources"].get(src) or {}).get("updated") or 0)
+                            for src in _sp.SOURCES)
+        all_errors = []
+        cancelled = False
+        for source in _sp.remaining_sources(progress):
+            entry = progress["sources"][source]
+            entry["stage"] = "iniciando"
+            entry["error"] = ""
+            await _save_progress()
             proc = await asyncio.create_subprocess_exec(
-                sys.executable, "-u", "run_sync_manual.py", "--start", start_str, "--end", end_str, "--source", source,
-                cwd=str(ROOT_DIR), env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+                *_sp.terminal_command(sys.executable, start_str, end_str, source),
+                cwd=str(ROOT_DIR), env=_sp.terminal_env(os.environ),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+                start_new_session=True,
             )
+            _SYNC_PROCS[sync_id] = {"proc": proc, "source": source,
+                                    "paused": False, "cancelled": False}
             lines = []
             async for raw in proc.stdout:
                 line = raw.decode(errors="replace").rstrip()
@@ -2974,27 +3040,41 @@ async def run_background_sync(sync_id: str, days: int = 30):
                 _sp.apply_line(progress, source, line)
                 await _save_progress()
             await proc.wait()
+            state = _SYNC_PROCS.pop(sync_id, {})
             out = "\n".join(lines)
             logger.info(f"run_sync_manual --source {source} exit={proc.returncode}\n{out[-3000:]}")
-            return source, proc.returncode, out
-        
-        logger.info(f"Sync manual paralelo {start_str} a {end_str} (hisense + hq)")
-        for source, code, out in await asyncio.gather(_run("hisense"), _run("hq")):
-            tag = "Hisense" if source == "hisense" else "HQ"
+            if state.get("cancelled"):
+                cancelled = True
+                entry["stage"] = "cancelado"
+                break
             m = re.search(r"Concluído: (\d+) novas, (\d+) atualizadas, success=(\w+)", out)
-            if m:
-                total_synced += int(m.group(1))
-                total_updated += int(m.group(2))
-            if code != 0 or not m or m.group(3) != "True":
-                tail = " | ".join(ln.strip() for ln in out.strip().splitlines()[-6:])[-600:]
-                all_errors.append(f"[{tag}] falhou (exit={code}): {tail}")
-        
+            if m and m.group(3) == "True" and proc.returncode == 0:
+                entry["stage"] = "concluido"
+                total_synced = sum(int((progress["sources"].get(src) or {}).get("new") or 0)
+                                   for src in _sp.SOURCES)
+                total_updated = sum(int((progress["sources"].get(src) or {}).get("updated") or 0)
+                                    for src in _sp.SOURCES)
+            else:
+                entry["stage"] = "falhou"
+                if re.search(r"Login attempt|login", out, re.I):
+                    msg = _sp.login_error_message(source, out)
+                else:
+                    tag = _sp.SOURCE_LABELS[source]
+                    tail = " | ".join(ln.strip() for ln in out.strip().splitlines()[-4:])[-400:]
+                    msg = (f"[{tag}] Sincronização falhou na etapa "
+                           f"{entry.get('stage') or 'iniciando'} (exit={proc.returncode}): {tail} "
+                           "Próxima ação: confira Detalhes e sincronize de novo.")
+                entry["error"] = msg
+                all_errors.append(msg)
+            await _save_progress()
+
         total_in_db = await db.service_orders.count_documents({})
-        
+        final_status = ("cancelled" if cancelled else
+                        "completed_with_errors" if all_errors else "completed")
         await db.sync_logs.update_one(
             {"id": sync_id},
             {"$set": {
-                "status": "completed" if not all_errors else "completed_with_errors",
+                "status": final_status,
                 "orders_synced": total_synced,
                 "orders_updated": total_updated,
                 "total_in_db": total_in_db,
@@ -3002,27 +3082,32 @@ async def run_background_sync(sync_id: str, days: int = 30):
                 "date_range": f"{start_str} - {end_str}",
                 "errors": all_errors,
                 "completed_at": datetime.now(timezone.utc).isoformat()
-            }}
-        )
-        _sp.finish(progress, all_errors)
+            }})
+        if cancelled:
+            progress["status"] = "cancelled"
+            progress["errors"] = []
+            progress["completed_at"] = datetime.now(timezone.utc).isoformat()
+            progress["updated_at"] = progress["completed_at"]
+        else:
+            _sp.finish(progress, all_errors)
         progress["orders_synced"] = total_synced
         progress["orders_updated"] = total_updated
         await _save_progress()
-        logger.info(f"Dual sync completed: {total_synced} synced, {total_updated} updated, {total_in_db} total in DB")
-        
+        logger.info(f"Dual sync {final_status}: {total_synced} synced, {total_updated} updated, {total_in_db} total in DB")
     except Exception as e:
         import traceback
         error_details = traceback.format_exc()
         logger.error(f"Sync error: {e}")
         logger.error(f"Traceback: {error_details}")
+        _SYNC_PROCS.pop(sync_id, None)
         await db.sync_logs.update_one(
             {"id": sync_id},
             {"$set": {
                 "status": "failed",
-                "errors": [str(e), error_details],
+                "errors": [str(e)],
                 "completed_at": datetime.now(timezone.utc).isoformat()
-            }}
-        )
+            }})
+
 
 # Manual sync trigger with real Playwright scraping
 @api_router.post("/telecontrol/sync")
@@ -3051,7 +3136,8 @@ async def trigger_telecontrol_sync(
     days = min(max(days, 1), 365)
     
     # Check if sync is already running (auto-expire after 30 min)
-    running_sync = await db.sync_logs.find_one({"status": "running"})
+    running_sync = await db.sync_logs.find_one(
+        {"status": {"$in": ["running", "paused"]}})
     if running_sync:
         ts = running_sync.get("timestamp", "")
         try:
@@ -3063,9 +3149,12 @@ async def trigger_telecontrol_sync(
                 logger.warning(f"Marked stale sync log: {running_sync['id']}")
             else:
                 return {
-                    "message": "Sincronização já em andamento",
+                    "message": ("Sincronização pausada — toque em Continuar "
+                                "para retomar de onde parou."
+                                if running_sync.get("status") == "paused"
+                                else "Sincronização já em andamento"),
                     "sync_id": running_sync["id"],
-                    "status": "running"
+                    "status": running_sync.get("status") or "running"
                 }
         except Exception:
             await db.sync_logs.update_one({"id": running_sync["id"]}, {"$set": {"status": "stale"}})
@@ -3105,6 +3194,97 @@ async def get_latest_sync_status(_: dict = Depends(verify_token)):
     return {**prog, "percent": _sp.percent(prog)}
 
 
+@api_router.post("/telecontrol/sync/{sync_id}/pause")
+async def pause_telecontrol_sync(sync_id: str,
+                                 _: dict = Depends(verify_token)):
+    """Pausa sem perder o importado: congela o subprocesso (SIGSTOP)
+    e grava o checkpoint. Continuar retoma da mesma fonte/etapa."""
+    import signal as _signal
+    prog = await mongo_db["mi_sync_progress"].find_one(
+        {"sync_id": sync_id}, {"_id": 0})
+    if not prog or prog.get("status") != "running":
+        raise HTTPException(status_code=409,
+                            detail="Sincronização não está rodando.")
+    state = _SYNC_PROCS.get(sync_id)
+    if state and not _sync_signal(state["proc"], _signal.SIGSTOP):
+        raise HTTPException(
+            status_code=409,
+            detail="Não foi possível pausar neste servidor; a "
+                   "sincronização continua rodando.")
+    if state:
+        state["paused"] = True
+    import mi_sync_progress as _sp
+    prog["status"] = "paused"
+    prog["checkpoint"] = _sp.checkpoint(prog)
+    prog["updated_at"] = datetime.now(timezone.utc).isoformat()
+    await mongo_db["mi_sync_progress"].update_one(
+        {"sync_id": sync_id}, {"$set": prog}, upsert=True)
+    await db.sync_logs.update_one({"id": sync_id},
+                                  {"$set": {"status": "paused"}})
+    return {"sync_id": sync_id, "status": "paused",
+            "checkpoint": prog["checkpoint"],
+            "message": "Sincronização pausada. O que já entrou está "
+                       "salvo; Continuar retoma de onde parou."}
+
+
+@api_router.post("/telecontrol/sync/{sync_id}/resume")
+async def resume_telecontrol_sync(sync_id: str,
+                                  background_tasks: BackgroundTasks,
+                                  _: dict = Depends(verify_token)):
+    """Continua do checkpoint: descongela o subprocesso ou, se o
+    backend reiniciou, retoma das fontes que faltam."""
+    import signal as _signal
+    prog = await mongo_db["mi_sync_progress"].find_one(
+        {"sync_id": sync_id}, {"_id": 0})
+    if not prog or prog.get("status") != "paused":
+        raise HTTPException(status_code=409,
+                            detail="Sincronização não está pausada.")
+    state = _SYNC_PROCS.get(sync_id)
+    prog["status"] = "running"
+    prog["updated_at"] = datetime.now(timezone.utc).isoformat()
+    await mongo_db["mi_sync_progress"].update_one(
+        {"sync_id": sync_id}, {"$set": prog}, upsert=True)
+    await db.sync_logs.update_one({"id": sync_id},
+                                  {"$set": {"status": "running"}})
+    if state and state.get("paused"):
+        state["paused"] = False
+        _sync_signal(state["proc"], _signal.SIGCONT)
+    elif not state:
+        log = await db.sync_logs.find_one({"id": sync_id}, {"_id": 0}) or {}
+        background_tasks.add_task(run_background_sync, sync_id,
+                                  int(log.get("days_range") or 30),
+                                  resume=True)
+    return {"sync_id": sync_id, "status": "running",
+            "message": "Sincronização retomada de onde parou."}
+
+
+@api_router.post("/telecontrol/sync/{sync_id}/cancel")
+async def cancel_telecontrol_sync(sync_id: str,
+                                  _: dict = Depends(verify_token)):
+    """Finaliza a sincronização; o já importado permanece."""
+    import signal as _signal
+    prog = await mongo_db["mi_sync_progress"].find_one(
+        {"sync_id": sync_id}, {"_id": 0})
+    if not prog or prog.get("status") not in ("running", "paused"):
+        raise HTTPException(status_code=409,
+                            detail="Sincronização não está ativa.")
+    state = _SYNC_PROCS.get(sync_id)
+    if state:
+        state["cancelled"] = True
+        _sync_signal(state["proc"], _signal.SIGCONT)
+        _sync_signal(state["proc"], _signal.SIGTERM)
+    else:
+        prog["status"] = "cancelled"
+        prog["completed_at"] = datetime.now(timezone.utc).isoformat()
+        await mongo_db["mi_sync_progress"].update_one(
+            {"sync_id": sync_id}, {"$set": prog}, upsert=True)
+        await db.sync_logs.update_one(
+            {"id": sync_id}, {"$set": {"status": "cancelled"}})
+    return {"sync_id": sync_id, "status": "cancelled",
+            "message": "Sincronização finalizada. As ordens já "
+                       "importadas permanecem."}
+
+
 @api_router.get("/telecontrol/sync/{sync_id}")
 async def get_sync_status(sync_id: str, _: dict = Depends(verify_token)):
     sync_log = await db.sync_logs.find_one({"id": sync_id}, {"_id": 0}) or {}
@@ -3117,7 +3297,7 @@ async def get_sync_status(sync_id: str, _: dict = Depends(verify_token)):
     if prog:
         merged["percent"] = _sp.percent(prog)
         # Status final do registro vence o progresso em andamento.
-        if sync_log.get("status") in ("completed", "completed_with_errors", "failed"):
+        if sync_log.get("status") in ("completed", "completed_with_errors", "failed", "paused", "cancelled"):
             merged["status"] = sync_log["status"]
     return merged
 

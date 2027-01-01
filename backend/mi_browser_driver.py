@@ -209,7 +209,8 @@ class CloudBrowserDriver:
             (el) => el.removeAttribute('data-mi-ref'));
           const selector = 'a[href], button, input, select, textarea, '
             + '[role="button"], [role="link"], [role="tab"], [role="menuitem"], '
-            + '[role="checkbox"], [role="radio"], [contenteditable="true"]';
+            + '[role="checkbox"], [role="radio"], [role="listitem"], '
+            + '[role="option"], [contenteditable="true"]';
           const elements = [];
           let seq = 0;
           for (const el of document.querySelectorAll(selector)) {
@@ -422,7 +423,8 @@ class CloudBrowserDriver:
             else:
                 return _error("unknown_action", f"Ação desconhecida: {kind}")
             self.validate_page()
-            return {"ok": True, "action": kind, "url": self.page.url}
+            return {"ok": True, "action": kind, "url": self.page.url,
+                    "verified": self._verify_action(kind, action)}
         except PermissionError as exc:
             return _error("policy_blocked", str(exc))
         except LookupError as exc:
@@ -431,6 +433,19 @@ class CloudBrowserDriver:
             name = type(exc).__name__
             return _error("action_failed", f"{name}: {str(exc)[:500]}",
                           retryable=name in ("TimeoutError", "Timeout"))
+
+    def _verify_action(self, kind, action):
+        """Conferência pós-ação: campo digitado e página pronta."""
+        try:
+            if kind == "type" and not action.get("submit"):
+                value = self._locator(str(action["ref"])).input_value(timeout=2000)
+                return {"checked": "field_value",
+                        "ok": value == str(action.get("text") or "")}
+            if kind in ("click", "open", "press"):
+                return {"checked": "page_ready", "url": self.page.url}
+        except Exception:
+            return {"checked": "field_value", "ok": False}
+        return {"checked": "none", "ok": True}
 
     # -- takeover (dono assume a janela em nuvem) ---------------------------
     def takeover_frame(self) -> Optional[dict]:

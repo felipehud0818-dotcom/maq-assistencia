@@ -23,6 +23,7 @@ import mi_capabilities
 import mi_evals
 import mi_cloud
 import mi_cloud_api
+import mi_health
 import mi_config
 import mi_intent
 import mi_memory
@@ -894,6 +895,18 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
             "streaming": "full",
         }
 
+    @api_router.get("/mi/health")
+    async def mi_health_panel(payload: dict = Depends(require_admin)):
+        """Painel de saúde único (admin): estado, métricas e alertas.
+
+        Abrir o painel também avalia os alertas internos e grava os
+        avisos fixados sem duplicar (idempotente por condição/dia).
+        """
+        panel = await mi_health.collect_panel(mongo_db, payload["email"])
+        panel["alerts_recorded"] = await mi_health.record_health_alerts(
+            mongo_db, payload["email"], panel)
+        return panel
+
     @api_router.get("/mi/evals/summary")
     async def mi_evals_summary(_: dict = Depends(require_admin)):
         """Resumo de métricas das runs do orquestrador (latência/tokens/sucesso)."""
@@ -1602,8 +1615,15 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
         run_id = run_id or (body.request_id or str(uuid.uuid4()))[:64]
         _emitted_artifact_ids = set()
 
+        # Apresentação: conversa/pergunta simples responde direto, sem
+        # cartão nem mensagem de etapas (igual Muse/GPT). Etapas só
+        # em tarefa real. O registro interno de progresso continua.
+        _presentation = {"kind": "simple"}
+
         async def progress(stage, label, detail="", status="running"):
             await _emit_progress(run_id, email, cid, stage, label, detail, status=status)
+            if _presentation["kind"] != "task":
+                return
             snap = _tasks.update_stage(run_id, stage, label, detail)
             if snap:
                 await _persist_task(snap)
@@ -1771,6 +1791,11 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
         _request = mi_parallel.classify_request(
             text, intent, has_attachment=bool(attachments),
             is_fast_path=_is_fast)
+        _presentation["kind"] = _request["kind"]
+        if emit is not None:
+            await emit("run.presentation", {
+                "run_id": run_id, "kind": _request["kind"],
+                "show_steps": _request["kind"] == "task"})
         task_snap = None
         task_title_text = None
         confirmation_doc = None
@@ -1864,6 +1889,14 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
             if task_snap and task_snap["status"] in \
                     mi_parallel.TERMINAL_STATUSES:
                 raise asyncio.CancelledError()
+        async def _emit_filtered(event_type, data):
+            if emit is None:
+                return
+            if event_type in ("status", "tool.started", "tool.finished") \
+                    and _presentation["kind"] != "task":
+                return
+            await emit(event_type, data)
+
         await progress("received", "Solicitação recebida",
                        "A MI recebeu sua mensagem.")
         is_admin = payload.get("role") == "admin"
@@ -1926,7 +1959,7 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
                     tools=None,
                     max_output_tokens=1200,
                     reasoning_effort=intent["reasoning_effort"],
-                    emit=emit, run_id=run_id,
+                    emit=_emit_filtered, run_id=run_id,
                 )
             except muse.MuseConfigurationError as e:
                 await progress("error", "Meta Muse indisponível", str(e), status="error")
@@ -2136,7 +2169,7 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
                 tools=muse_tools,
                 max_output_tokens=cfg.max_output_tokens,
                 reasoning_effort=intent["reasoning_effort"],
-                emit=emit, run_id=run_id,
+                emit=_emit_filtered, run_id=run_id,
             )
             usage_total = _merge_usage(usage_total, response.get("usage"))
             rounds = 0
@@ -2160,7 +2193,7 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
                         instructions, tools=muse_tools,
                         max_output_tokens=cfg.max_output_tokens,
                         reasoning_effort=intent["reasoning_effort"],
-                        emit=emit, run_id=run_id,
+                        emit=_emit_filtered, run_id=run_id,
                         previous_response_id=response["response_id"])
                     usage_total = _merge_usage(
                         usage_total, response.get("usage"))
@@ -2182,7 +2215,7 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
                 async def _dispatch(call):
                     started_at = time.time()
                     if emit is not None:
-                        await emit("tool.started", {
+                        await _emit_filtered("tool.started", {
                             "run_id": run_id, "task_id": run_id,
                             "tool": call["name"], "name": call["name"],
                             "call_id": call.get("call_id"),
@@ -2190,7 +2223,7 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
                     result = await mi_tools.dispatch(
                         ctx, call["name"], call.get("arguments") or {})
                     if emit is not None:
-                        await emit("tool.finished", {
+                        await _emit_filtered("tool.finished", {
                             "run_id": run_id, "task_id": run_id,
                             "tool": call["name"], "name": call["name"],
                             "call_id": call.get("call_id"), "ok": _tool_result_ok(result),
@@ -2216,7 +2249,7 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
                     # raciocínio mínimo (tarefas multi-frente mantêm o nível da intenção).
                     reasoning_effort=("minimal" if intent.get("complexity", 2) <= 2
                                       else intent["reasoning_effort"]),
-                    emit=emit, run_id=run_id,
+                    emit=_emit_filtered, run_id=run_id,
                     previous_response_id=response["response_id"],
                     tool_outputs=outputs,
                 )
@@ -2234,7 +2267,7 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
                         instructions, tools=[],
                         max_output_tokens=min(16000,
                                               cfg.max_output_tokens * 2),
-                        reasoning_effort="medium", emit=emit, run_id=run_id,
+                        reasoning_effort="medium", emit=_emit_filtered, run_id=run_id,
                         previous_response_id=response["response_id"])
                     usage_total = _merge_usage(
                         usage_total, response.get("usage"))
@@ -2429,7 +2462,7 @@ def setup_mi_routes(api_router: APIRouter, db, mongo_db, require_admin):
         progress_doc = await progress_col.find_one({"id": run_id, "user_email": email}, {"_id": 0, "events": 1}) or {}
         done = datetime.now(timezone.utc).isoformat()
         reply = {"id": str(uuid.uuid4()), "conversation_id": cid, "role": "assistant", "content": answer,
-                 "actions": actions, "progress": progress_doc.get("events") or [], "created_at": done}
+                 "actions": actions, "progress": (progress_doc.get("events") or []) if _presentation["kind"] == "task" else [], "created_at": done}
         if task_snap is not None:
             reply["task_id"] = run_id
             reply["run_id"] = run_id

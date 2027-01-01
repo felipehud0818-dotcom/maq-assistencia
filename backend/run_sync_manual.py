@@ -18,6 +18,7 @@ se a OS existe (por os_number + source) antes de inserir, então não duplica
 
 import argparse
 import asyncio
+import sys
 import logging
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,7 +27,12 @@ from dotenv import load_dotenv
 import os
 
 ROOT_DIR = Path(__file__).parent
-load_dotenv(ROOT_DIR / '.env')
+# override=True: este script é a fonte da verdade do login, rode ele
+# do terminal ou pela tela/MI. Sem isso, variável velha herdada do
+# processo do backend vencia o .env e a tela falhava no login
+# enquanto o terminal passava. Sem .env, nada é sobrescrito e
+# valem os Secrets do painel.
+load_dotenv(ROOT_DIR / '.env', override=True)
 
 # CRÍTICO: usar o MESMO adapter que o server.py (Supabase). Antes usávamos
 # `AsyncIOMotorClient` (MongoDB local) — mas o app real vive no Supabase.
@@ -65,6 +71,7 @@ async def run_manual_sync(start_date: str, end_date: str, source: str):
 
     logger.info(f"Rodando sync manual de {start_date} a {end_date} para: {[t[0] for t in targets]}")
 
+    all_ok = True
     for label, scraper in targets:
         try:
             logger.info(f"--- Iniciando {label} ---")
@@ -74,11 +81,14 @@ async def run_manual_sync(start_date: str, end_date: str, source: str):
                 f"{result.get('orders_updated', 0)} atualizadas, "
                 f"success={result.get('success')}"
             )
+            if not result.get("success"):
+                all_ok = False
             if result.get("errors"):
                 logger.warning(f"[{label}] Erros durante o sync:")
                 for err in result["errors"]:
                     logger.warning(f"  - {err}")
         except Exception as e:
+            all_ok = False
             logger.error(f"[{label}] Falha ao rodar sync manual: {e}")
         finally:
             await scraper.close_browser()
@@ -96,6 +106,7 @@ async def run_manual_sync(start_date: str, end_date: str, source: str):
         })
     except Exception as e:  # noqa: BLE001
         logger.warning(f"Falha opcional ao registrar sync_log: {e}")
+    return all_ok
 
 
 if __name__ == "__main__":
@@ -105,4 +116,5 @@ if __name__ == "__main__":
     parser.add_argument("--source", choices=["hisense", "hq", "all"], default="all", help="Qual fonte sincronizar")
     args = parser.parse_args()
 
-    asyncio.run(run_manual_sync(args.start, args.end, args.source))
+    ok = asyncio.run(run_manual_sync(args.start, args.end, args.source))
+    sys.exit(0 if ok else 1)

@@ -1,12 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
 import axios from 'axios';
-import { RefreshCw, CheckCircle2, AlertTriangle, ChevronDown } from 'lucide-react';
+import { RefreshCw, CheckCircle2, AlertTriangle, ChevronDown, Pause, Play, X } from 'lucide-react';
 
 const API = `${process.env.REACT_APP_BACKEND_URL}/api`;
 const STAGE = {
   iniciando: 'Iniciando', login: 'Entrando no Telecontrol',
   buscando: 'Buscando ordens', lendo_paginas: 'Lendo páginas',
-  salvando: 'Salvando ordens', concluido: 'Concluído', falhou: 'Falhou',
+  salvando: 'Salvando ordens', pausado: 'Pausado', concluido: 'Concluído', falhou: 'Falhou', cancelado: 'Cancelado',
 };
 
 function elapsed(sync) {
@@ -36,7 +36,7 @@ export default function SyncProgress({ onFinished }) {
           { headers: { Authorization: `Bearer ${token}` } });
         if (!alive || !data || data.status === 'none') return;
         setSync(data);
-        if (data.status === 'running') {
+        if (data.status === 'running' || data.status === 'paused') {
           timer = setTimeout(load, 3000);
         } else if (finishedRef.current !== data.sync_id) {
           finishedRef.current = data.sync_id;
@@ -49,8 +49,19 @@ export default function SyncProgress({ onFinished }) {
     return () => { alive = false; clearTimeout(timer); clearInterval(clock); };
   }, [onFinished]);
 
+  const act = async (action) => {
+    try {
+      const token = localStorage.getItem('token');
+      const { data } = await axios.post(
+        `${API}/telecontrol/sync/${sync.sync_id}/${action}`, {},
+        { headers: { Authorization: `Bearer ${token}` } });
+      setSync((prev) => ({ ...prev, status: data.status }));
+    } catch (_) { /* próximo poll mostra o estado real */ }
+  };
+
   if (!sync) return null;
   const running = sync.status === 'running';
+  const paused = sync.status === 'paused';
   const failed = sync.status === 'failed' || sync.status === 'completed_with_errors';
   const sources = sync.sources || {};
   const line = (label, s) => s && (
@@ -73,11 +84,26 @@ export default function SyncProgress({ onFinished }) {
             ? <AlertTriangle size={13} className="text-amber-600 shrink-0" />
             : <CheckCircle2 size={13} className="text-emerald-600 shrink-0" />}
         <span className="font-medium text-gray-800">
-          {running ? 'Sincronizando Telecontrol' : failed ? 'Sincronização com erros' : 'Sincronização concluída'}
+          {running ? 'Sincronizando Telecontrol' : paused ? 'Sincronização pausada' : sync.status === 'cancelled' ? 'Sincronização finalizada' : failed ? 'Sincronização com erros' : 'Sincronização concluída'}
         </span>
         <span>{sync.date_range}</span>
         <span>· {elapsed(sync)}</span>
         <span className="flex gap-3 flex-wrap">{line('Hisense', sources.hisense)}{line('HQ', sources.hq)}</span>
+        {running && (
+          <button type="button" onClick={() => act('pause')}
+            className="flex items-center gap-0.5 rounded border border-gray-200 px-1.5 py-0.5 text-gray-600 hover:border-gray-400"
+            data-testid="sync-pause-btn"><Pause size={11} /> Pausar</button>
+        )}
+        {paused && (
+          <button type="button" onClick={() => act('resume')}
+            className="flex items-center gap-0.5 rounded border border-blue-200 bg-blue-50 px-1.5 py-0.5 text-blue-800"
+            data-testid="sync-resume-btn"><Play size={11} /> Continuar</button>
+        )}
+        {(running || paused) && (
+          <button type="button" onClick={() => act('cancel')}
+            className="flex items-center gap-0.5 rounded border border-gray-200 px-1.5 py-0.5 text-gray-500 hover:text-red-600"
+            data-testid="sync-cancel-btn"><X size={11} /> Finalizar</button>
+        )}
         <button type="button" onClick={() => setOpen(!open)}
           className="ml-auto flex items-center gap-0.5 text-gray-400 hover:text-gray-600"
           aria-label="Detalhes da sincronização">
@@ -88,6 +114,9 @@ export default function SyncProgress({ onFinished }) {
         <div className={`h-full rounded transition-all ${failed && !running ? 'bg-amber-500' : 'bg-blue-600'}`}
           style={{ width: `${sync.percent ?? (running ? 10 : 100)}%` }} />
       </div>
+      {paused && (
+        <p className="mt-1 text-gray-500">O que já entrou está salvo. Continuar retoma da fonte e etapa onde parou, sem recomeçar.</p>
+      )}
       {failed && (sync.errors || []).length > 0 && (
         <p className="mt-1 text-amber-700">{String(sync.errors[0]).slice(0, 240)}</p>
       )}
